@@ -6,7 +6,14 @@ import {
   type LocationData,
   type ApiCompatibleFilters,
 } from '@/lib/query/parse-inventory-query';
-import { createShoppingModelClient, SHOPPING_MODEL, shoppingGatewayCredential } from '@/lib/query/shopping-llm';
+import {
+  classifyProviderFailure,
+  completeShopperText,
+  createShopperOpenAIClient,
+  logProviderFailure,
+  shopperOpenAIKey,
+  shopperOpenAIModel,
+} from '@/lib/query/shopper-openai';
 
 import { type CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 
@@ -176,12 +183,11 @@ async function generateAssistantReply(
   groundingContext: string,
   total: number,
 ): Promise<string> {
-  if (!shoppingGatewayCredential()) {
-    // Graceful fallback — never block the response on AI generation
+  if (!shopperOpenAIKey()) {
     return '';
   }
 
-  const openai = createShoppingModelClient();
+  const openai = createShopperOpenAIClient();
 
   const systemPrompt = `You are Drevvy, a friendly AI car-shopping assistant embedded in a mobile app.
 The user just submitted a vehicle search. Given the search context and actual results found, write a helpful 1–2 sentence response that:
@@ -199,18 +205,21 @@ Rules:
 - If 0 results: suggest broadening search criteria (budget, radius, or body type)`;
 
   try {
-    const completion = await openai.chat.completions.create({
-      model: SHOPPING_MODEL,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: groundingContext },
-      ],
-      // Reasoning tokens count against this budget.
-      max_tokens: 800,
-    });
-    return completion.choices[0]?.message?.content?.trim() ?? '';
+    return (await completeShopperText(openai, {
+      model: shopperOpenAIModel(),
+      instructions: systemPrompt,
+      user: groundingContext,
+      maxOutputTokens: 800,
+    })).trim();
   } catch (error) {
-    console.error('[chat-search] AI reply generation failed:', error);
+    const failure = classifyProviderFailure(error);
+    logProviderFailure({
+      provider: 'openai',
+      model: shopperOpenAIModel(),
+      status: failure.status,
+      code: failure.code,
+      latencyMs: 0,
+    });
     return '';
   }
 }

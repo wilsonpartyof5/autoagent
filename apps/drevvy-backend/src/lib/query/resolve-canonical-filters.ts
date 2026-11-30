@@ -18,7 +18,7 @@
 
 import { callMcpTool, McpQuotaError, McpRateLimitError } from '@/lib/marketcheck/mcp-client';
 import type { ApiCompatibleFilters } from './parse-inventory-query';
-import { createShoppingModelClient, SHOPPING_MODEL, shoppingGatewayCredential } from './shopping-llm';
+import { completeShopperText, createShopperOpenAIClient, shopperOpenAIKey, shopperOpenAIModel } from './shopper-openai';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -39,6 +39,8 @@ export interface CanonicalFilters {
   exteriorColor?: string;
   powertrainType?: string;
   seatingCapacity?: number;
+  trim?: string;
+  fuelType?: string;
 }
 
 export interface ResolutionField {
@@ -211,14 +213,14 @@ async function resolveAllCategoricalFields(
   if (Object.keys(needsAI).length === 0) return results;
 
   // Pass 2: one shopping-model call for every field that did not match a facet.
-  if (!shoppingGatewayCredential()) {
+  if (!shopperOpenAIKey()) {
     for (const [field, intent] of Object.entries(needsAI)) {
       results[field] = { value: intent, source: 'fallback', confidence: 0.5 };
     }
     return results;
   }
 
-  const openai = createShoppingModelClient();
+  const openai = createShopperOpenAIClient();
 
   // Build a compact structured prompt
   const fieldLines = Object.entries(needsAI)
@@ -240,17 +242,14 @@ ${fieldLines}
 Return format: {"fieldName": "chosen value or null", ...}`;
 
   try {
-    const resp = await openai.chat.completions.create({
-      model: SHOPPING_MODEL,
-      messages: [{ role: 'user', content: prompt }],
-      // Luna is a reasoning model. The completion budget has to cover the
-      // short JSON answer after thinking, or the facet match comes back empty.
-      max_tokens: 2000,
-      temperature: 0,
-      response_format: { type: 'json_object' },
-    }, options?.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : undefined);
-
-    const content = resp.choices[0]?.message?.content?.trim();
+    const content = (await completeShopperText(openai, {
+      model: shopperOpenAIModel(),
+      instructions: 'Return valid JSON only.',
+      user: prompt,
+      maxOutputTokens: 2000,
+      jsonObject: true,
+      signal: options?.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined,
+    })).trim();
     const parsed: Record<string, string | null> = content ? JSON.parse(content) : {};
 
     for (const [field, intent] of Object.entries(needsAI)) {
@@ -373,6 +372,8 @@ export async function resolveCanonicalFilters(
     ...(apiFilters.model && { model: apiFilters.model }),
     ...(apiFilters.bodyType && { bodyType: apiFilters.bodyType }),
     ...(apiFilters.powertrainType && { powertrainType: apiFilters.powertrainType }),
+    ...(apiFilters.trim && { trim: apiFilters.trim }),
+    ...(apiFilters.fuelType && { fuelType: apiFilters.fuelType }),
   };
 
   // Identify which categorical fields we actually have intent for

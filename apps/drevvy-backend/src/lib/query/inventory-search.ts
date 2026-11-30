@@ -143,6 +143,8 @@ export async function searchResolvedInventory(input: {
     ...(explicitSet.has('exteriorColor') && apiCompatibleFilters.exteriorColor !== undefined ? { exteriorColor: apiCompatibleFilters.exteriorColor } : {}),
     ...(explicitSet.has('seatingCapacity') && apiCompatibleFilters.seatingCapacity !== undefined ? { seatingCapacity: apiCompatibleFilters.seatingCapacity } : {}),
     ...(explicitSet.has('powertrainType') && apiCompatibleFilters.powertrainType !== undefined ? { powertrainType: apiCompatibleFilters.powertrainType } : {}),
+    ...(explicitSet.has('trim') && apiCompatibleFilters.trim !== undefined ? { trim: apiCompatibleFilters.trim } : {}),
+    ...(explicitSet.has('fuelType') && apiCompatibleFilters.fuelType !== undefined ? { fuelType: apiCompatibleFilters.fuelType } : {}),
   };
 
   if (!input.quiet) {
@@ -183,6 +185,8 @@ export async function searchResolvedInventory(input: {
   if (canonicalFilters.bodyType) searchFilters.bodyType = canonicalFilters.bodyType;
   if (canonicalFilters.seatingCapacity) searchFilters.seatingCapacity = canonicalFilters.seatingCapacity;
   if (canonicalFilters.powertrainType) searchFilters.powertrainType = canonicalFilters.powertrainType;
+  if (canonicalFilters.trim) searchFilters.trim = canonicalFilters.trim;
+  if (canonicalFilters.fuelType) searchFilters.fuelType = canonicalFilters.fuelType;
   if (canonicalFilters.exteriorColor) searchFilters.exteriorColor = canonicalFilters.exteriorColor;
 
   const subject = input.subjectUserId

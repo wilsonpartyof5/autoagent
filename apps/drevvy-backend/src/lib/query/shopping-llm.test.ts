@@ -13,7 +13,7 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-test('Ask/Shop uses the cheapest interactive GPT-6 on the AI Gateway', () => {
+test('the unused gateway helper is not the Ask or Discovery model', () => {
   assert.equal(SHOPPING_MODEL, 'openai/gpt-6-luna');
   assert.equal(SHOPPING_GATEWAY_BASE_URL, 'https://ai-gateway.vercel.sh/v1');
   assert.equal(SHOPPING_MODEL.includes('-batch'), false);
@@ -30,17 +30,19 @@ test('shopping auth is the gateway credential, not the dealer brain key', () => 
   );
 });
 
-test('the shopper parse, facet match, and reply all call the shopping model', () => {
+test('Ask and Discovery call OpenAI direct', () => {
   const files = [
     join(here, 'parse-inventory-query.ts'),
     join(here, 'resolve-canonical-filters.ts'),
     join(here, '../../app/api/query/chat-search/route.ts'),
+    join(here, '../shopper/ask-model.ts'),
   ];
   for (const file of files) {
     const source = readFileSync(file, 'utf8');
-    assert.match(source, /SHOPPING_MODEL/);
-    assert.equal(source.includes('gpt-5-mini'), false);
-    assert.equal(source.includes('gpt-4o-mini'), false);
-    assert.equal(source.includes('gpt-6-astra'), false);
+    assert.equal(source.includes('SHOPPING_MODEL'), false, file);
+    assert.equal(source.includes('createShoppingModelClient'), false, file);
+    assert.equal(source.includes('gpt-5-mini'), false, file);
+    assert.equal(source.includes('gpt-4o-mini'), false, file);
+    assert.match(source, /shopperOpenAIModel|completeShopperText|OPENAI_API_KEY/);
   }
 });

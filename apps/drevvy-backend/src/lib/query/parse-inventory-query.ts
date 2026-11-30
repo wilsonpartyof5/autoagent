@@ -12,7 +12,12 @@
 
 import type OpenAI from 'openai';
 
-import { createShoppingModelClient, SHOPPING_MODEL } from './shopping-llm';
+import {
+  completeShopperText,
+  createShopperOpenAIClient,
+  shopperOpenAIModel,
+} from './shopper-openai';
+import { canonicalModelName } from './vehicle-lexicon';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -60,6 +65,8 @@ export interface ApiCompatibleFilters {
   exteriorColor?: string;
   seatingCapacity?: number;
   powertrainType?: string;
+  trim?: string;
+  fuelType?: string;
 }
 
 export interface ParseOpenAIResult {
@@ -113,7 +120,12 @@ const MAKE_ALIASES: Record<string, string> = {
   volkswagen: 'Volkswagen',
   mercedes: 'Mercedes-Benz',
   benz: 'Mercedes-Benz',
+  merc: 'Mercedes-Benz',
   'mercedes-benz': 'Mercedes-Benz',
+  bimmer: 'BMW',
+  beemer: 'BMW',
+  infinity: 'INFINITI',
+  volkswagon: 'Volkswagen',
   landrover: 'Land Rover',
   'land rover': 'Land Rover',
   caddy: 'Cadillac',
@@ -180,8 +192,9 @@ function normalizeModel(model: string, make?: string): string {
   const trimmed = model.trim();
   const lower = trimmed.toLowerCase();
 
-  // Check model alias map first
   if (MODEL_ALIASES[lower]) return MODEL_ALIASES[lower];
+  const catalog = canonicalModelName(trimmed, make);
+  if (catalog) return catalog;
 
   // BMW: map trim numbers to series (e.g. "330i" → "3 Series")
   if (make && make.toUpperCase() === 'BMW' && BMW_TRIM_TO_SERIES[lower]) {
@@ -192,6 +205,8 @@ function normalizeModel(model: string, make?: string): string {
   if (FORD_F_SERIES.test(trimmed)) {
     return `F-${trimmed.slice(1)}`;
   }
+
+  if (/^[A-Z0-9][A-Z0-9-]{1,6}$/.test(trimmed)) return trimmed;
 
   return trimmed.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
 }
@@ -364,6 +379,7 @@ export function validateAndNormalize(
 
   if (explicitSet.has('trim') && normalized.trim) {
     normalized.trim = normalizeModel(normalized.trim);
+    apiCompatible.trim = normalized.trim;
     parsedFields.push('trim');
   } else { normalized.trim = undefined; }
 
@@ -372,6 +388,9 @@ export function validateAndNormalize(
   } else { normalized.drivetrain = undefined; }
 
   if (explicitSet.has('fuelType') && normalized.fuelType) {
+    normalized.fuelType = normalizeModel(normalized.fuelType);
+    if (normalized.fuelType.toLowerCase() === 'diesel') normalized.fuelType = 'Diesel';
+    apiCompatible.fuelType = normalized.fuelType;
     parsedFields.push('fuelType');
   } else { normalized.fuelType = undefined; }
 
@@ -475,46 +494,60 @@ export async function geocodeLocation(
 // parseQueryWithOpenAI
 // ---------------------------------------------------------------------------
 
-const RESPONSE_SCHEMA = {
+const FILTER_FIELDS = [
+  'minPrice', 'maxPrice', 'make', 'model', 'year', 'minYear', 'maxYear', 'condition', 'maxMiles',
+  'bodyType', 'exteriorColor', 'interiorColor', 'trim', 'drivetrain', 'fuelType', 'seatingCapacity',
+  'powertrainType', 'locationText',
+] as const;
+
+function nullableType(type: 'string' | 'number', description: string): Record<string, unknown> {
+  return { type: [type, 'null'], description };
+}
+
+/** Strict structured-output schema. `nullable` is rejected by the current API. */
+export const VEHICLE_FILTER_SCHEMA: Record<string, unknown> = {
   type: 'object',
+  additionalProperties: false,
   properties: {
     filters: {
       type: 'object',
-      properties: {
-        minPrice: { type: 'number', nullable: true, description: 'Minimum price in USD. Return null if not mentioned.' },
-        maxPrice: { type: 'number', nullable: true, description: 'Maximum price in USD. Return null if not mentioned.' },
-        make: { type: 'string', nullable: true, description: 'Vehicle make. Return null if not mentioned.' },
-        model: { type: 'string', nullable: true, description: 'Vehicle model. Return null if not mentioned.' },
-        year: { type: 'number', nullable: true, description: 'Exact year. Return null if not mentioned.' },
-        minYear: { type: 'number', nullable: true, description: 'Minimum year in a range. Return null if not mentioned.' },
-        maxYear: { type: 'number', nullable: true, description: 'Maximum year in a range. Return null if not mentioned.' },
-        condition: { type: 'string', enum: ['new', 'used', 'certified'], nullable: true, description: 'Vehicle condition. Return null if not mentioned.' },
-        maxMiles: { type: 'number', nullable: true, description: 'Maximum mileage. Return null if not mentioned.' },
-        bodyType: { type: 'string', nullable: true, description: 'Body type (SUV, Sedan, Truck, etc.). Return null if not mentioned.' },
-        exteriorColor: { type: 'string', nullable: true, description: 'Exterior color. Return null if not mentioned.' },
-        interiorColor: { type: 'string', nullable: true, description: 'Interior color. Return null if not mentioned.' },
-        trim: { type: 'string', nullable: true, description: 'Trim level. Return null if not mentioned.' },
-        drivetrain: { type: 'string', nullable: true, description: 'Drivetrain (AWD, FWD, etc.). Return null if not mentioned.' },
-        fuelType: { type: 'string', nullable: true, description: 'Fuel type (electric, hybrid, etc.). Return null if not mentioned.' },
-        seatingCapacity: { type: 'number', nullable: true, description: 'Number of seats explicitly mentioned (e.g. "7-seat", "seats 8", "fits 5"). Return null if not mentioned.' },
-        powertrainType: { type: 'string', nullable: true, description: 'Powertrain type. Map "electric"/"EV" to "BEV", "hybrid" to "HEV", "plug-in hybrid"/"PHEV" to "PHEV", "gas"/"gasoline" to "Combustion". Return null if not mentioned.' },
-        locationText: { type: 'string', nullable: true, description: 'Location from query (city, ZIP, etc.). Return null if not mentioned.' },
-      },
-      required: ['minPrice', 'maxPrice', 'make', 'model', 'year', 'minYear', 'maxYear', 'condition', 'maxMiles', 'bodyType', 'exteriorColor', 'interiorColor', 'trim', 'drivetrain', 'fuelType', 'seatingCapacity', 'powertrainType', 'locationText'],
       additionalProperties: false,
+      properties: {
+        minPrice: nullableType('number', 'Minimum price in USD. Return null if not mentioned.'),
+        maxPrice: nullableType('number', 'Maximum price in USD. Return null if not mentioned.'),
+        make: nullableType('string', 'Vehicle make. Return null if not mentioned.'),
+        model: nullableType('string', 'Vehicle model. Return null if not mentioned.'),
+        year: nullableType('number', 'Exact year. Return null if not mentioned.'),
+        minYear: nullableType('number', 'Minimum year in a range. Return null if not mentioned.'),
+        maxYear: nullableType('number', 'Maximum year in a range. Return null if not mentioned.'),
+        condition: {
+          anyOf: [
+            { type: 'string', enum: ['new', 'used', 'certified'] },
+            { type: 'null' },
+          ],
+          description: 'Vehicle condition. Return null if not mentioned.',
+        },
+        maxMiles: nullableType('number', 'Maximum mileage. Return null if not mentioned.'),
+        bodyType: nullableType('string', 'Body type (SUV, Sedan, Truck, etc.). Return null if not mentioned.'),
+        exteriorColor: nullableType('string', 'Exterior color. Return null if not mentioned.'),
+        interiorColor: nullableType('string', 'Interior color. Return null if not mentioned.'),
+        trim: nullableType('string', 'Trim level. Return null if not mentioned.'),
+        drivetrain: nullableType('string', 'Drivetrain (AWD, FWD, etc.). Return null if not mentioned.'),
+        fuelType: nullableType('string', 'Fuel type (electric, hybrid, diesel). Return null if not mentioned.'),
+        seatingCapacity: nullableType('number', 'Number of seats explicitly mentioned. Return null if not mentioned.'),
+        powertrainType: nullableType('string', 'Powertrain. Map electric/EV to BEV, hybrid to HEV, plug-in hybrid to PHEV, gas to Combustion. Return null if not mentioned.'),
+        locationText: nullableType('string', 'Location from query (city, ZIP). Return null if not mentioned.'),
+      },
+      required: [...FILTER_FIELDS],
     },
     explicitFields: {
       type: 'array',
-      items: {
-        type: 'string',
-        enum: ['minPrice', 'maxPrice', 'make', 'model', 'year', 'minYear', 'maxYear', 'condition', 'maxMiles', 'bodyType', 'exteriorColor', 'interiorColor', 'trim', 'drivetrain', 'fuelType', 'seatingCapacity', 'powertrainType', 'locationText'],
-      },
+      items: { type: 'string', enum: [...FILTER_FIELDS] },
       description: 'Fields explicitly mentioned by the user. Empty array if no constraints.',
     },
   },
   required: ['filters', 'explicitFields'],
-  additionalProperties: false,
-} as const;
+};
 
 const SYSTEM_PROMPT = `You are a vehicle search query parser. Extract structured filter information from natural language queries about vehicle inventory.
 
@@ -543,6 +576,25 @@ Rules for explicitFields:
 - "7-seat hybrid" → ["seatingCapacity", "powertrainType"]
 - "just show me cars" → []`;
 
+class SchemaParseError extends Error {
+  readonly code = 'schema_parse_failed';
+
+  constructor() {
+    super('schema_parse_failed');
+    this.name = 'SchemaParseError';
+  }
+}
+
+function definedFilters(value: unknown): ParsedFilters | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const filters: ParsedFilters = {};
+  for (const [key, field] of Object.entries(value as Record<string, unknown>)) {
+    if (field == null || field === '') continue;
+    filters[key as keyof ParsedFilters] = field as never;
+  }
+  return filters;
+}
+
 export async function parseQueryWithOpenAI(
   query: string,
   options?: {
@@ -555,43 +607,36 @@ export async function parseQueryWithOpenAI(
     preserveError?: boolean;
   },
 ): Promise<ParseOpenAIResult> {
-  const openai = options?.client ?? createShoppingModelClient();
-
-  interface ParsedResponse { filters: ParsedFilters; explicitFields: string[] }
+  const openai = options?.client ?? createShopperOpenAIClient();
+  const model = options?.model ?? shopperOpenAIModel();
 
   try {
-    const completion = await openai.beta.chat.completions.parse({
-      model: options?.model ?? SHOPPING_MODEL,
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: query },
-      ],
-      ...(options?.maxTokens ? { max_tokens: options.maxTokens } : {}),
-      response_format: {
-        type: 'json_schema',
-        json_schema: { name: 'vehicle_filters', strict: true, schema: RESPONSE_SCHEMA as any },
-      },
-    }, options?.signal ? { signal: options.signal } : undefined);
-
-    let parsed = completion.choices[0]?.message?.parsed as ParsedResponse | null | undefined;
-
-    if (!parsed) {
-      const content = completion.choices[0]?.message?.content;
-      if (content) {
-        parsed = JSON.parse(content) as ParsedResponse;
+    const content = await completeShopperText(openai, {
+      model,
+      instructions: SYSTEM_PROMPT,
+      user: query,
+      ...(options?.maxTokens ? { maxOutputTokens: options.maxTokens } : {}),
+      schema: { name: 'vehicle_filters', schema: VEHICLE_FILTER_SCHEMA },
+      signal: options?.signal,
+    });
+    let parsed: { filters?: unknown; explicitFields?: unknown } | null = null;
+    if (content) {
+      try {
+        parsed = JSON.parse(content) as { filters?: unknown; explicitFields?: unknown };
+      } catch {
+        parsed = null;
       }
     }
-
-    if (!parsed?.filters || !Array.isArray(parsed.explicitFields)) {
-      throw new Error('Invalid response format from OpenAI');
-    }
-
-    const explicitCount = parsed.explicitFields.length;
-    const confidence = explicitCount > 0 ? Math.min(0.95, 0.5 + explicitCount * 0.1) : 0.3;
-
-    return { filters: parsed.filters, explicitFields: parsed.explicitFields, confidence };
+    const filters = definedFilters(parsed?.filters);
+    if (!filters || !Array.isArray(parsed?.explicitFields)) throw new SchemaParseError();
+    const explicitFields = parsed.explicitFields.filter((field): field is string => {
+      return typeof field === 'string' && FILTER_FIELDS.includes(field as typeof FILTER_FIELDS[number])
+        && filters[field as keyof ParsedFilters] != null;
+    });
+    const confidence = explicitFields.length > 0 ? Math.min(0.95, 0.5 + explicitFields.length * 0.1) : 0.3;
+    return { filters, explicitFields, confidence };
   } catch (error) {
     if (options?.preserveError) throw error;
-    throw new Error(`Failed to parse query with OpenAI: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    throw new Error('Failed to parse query with OpenAI');
   }
 }
