@@ -1,22 +1,21 @@
 /**
- * Ask-only model chain. Chat-search stays on the gateway client.
+ * Ask model chain. OpenAI direct only.
  *
- * 1. Vercel AI Gateway (AI_GATEWAY_API_KEY, else VERCEL_OIDC_TOKEN) with
- *    openai/gpt-6-luna.
- * 2. When that credential is missing, or the gateway call fails with 401,
- *    403, or a network error, OpenAI at https://api.openai.com/v1 using
- *    OPENAI_API_KEY. The model is OPENAI_MODEL, or the deal-brain production
- *    default gpt-6-astra (DEFAULT_OPENAI_MODEL in brain/config.ts).
- * 3. The caller keeps the deterministic parser when both are missing or both fail.
+ * OPENAI_API_KEY at https://api.openai.com/v1. The model is OPENAI_MODEL, or
+ * gpt-6-astra when that is unset. A missing key or a failed call keeps the
+ * deterministic parser. The gateway is not used.
  */
 
 import OpenAI from 'openai';
 
-import { DEFAULT_OPENAI_MODEL } from '@/lib/brain/config';
+import {
+  classifyProviderFailure,
+  logProviderFailure,
+  shopperOpenAIModel,
+  SHOPPER_OPENAI_BASE_URL,
+} from '../query/shopper-openai';
 
-import { SHOPPING_GATEWAY_BASE_URL, SHOPPING_MODEL, shoppingGatewayCredential } from '../query/shopping-llm';
-
-export const ASK_OPENAI_BASE_URL = 'https://api.openai.com/v1';
+export const ASK_OPENAI_BASE_URL = SHOPPER_OPENAI_BASE_URL;
 export const ASK_PARSE_MAX_TOKENS = 800;
 
 export type AskModelProvider = 'gateway' | 'openai';
@@ -38,34 +37,21 @@ export type AskModelContext = {
 
 export type AskModelResult<T> =
   | { ok: true; value: T; provider: AskModelProvider }
-  | { ok: false };
+  | { ok: false; reason: 'unavailable' | 'failed'; provider: AskModelProvider | 'parser' };
 
 export function askNativeModel(env: Record<string, string | undefined>): string {
-  const configured = env.OPENAI_MODEL?.trim();
-  return configured || DEFAULT_OPENAI_MODEL;
+  return shopperOpenAIModel(env);
 }
 
 export function askProviderPlan(env: Record<string, string | undefined>): AskProviderChoice[] {
-  const plan: AskProviderChoice[] = [];
-  const gateway = shoppingGatewayCredential(env);
-  if (gateway) {
-    plan.push({
-      provider: 'gateway',
-      apiKey: gateway,
-      baseURL: SHOPPING_GATEWAY_BASE_URL,
-      model: SHOPPING_MODEL,
-    });
-  }
   const openaiKey = env.OPENAI_API_KEY?.trim();
-  if (openaiKey) {
-    plan.push({
-      provider: 'openai',
-      apiKey: openaiKey,
-      baseURL: ASK_OPENAI_BASE_URL,
-      model: askNativeModel(env),
-    });
-  }
-  return plan;
+  if (!openaiKey) return [];
+  return [{
+    provider: 'openai',
+    apiKey: openaiKey,
+    baseURL: ASK_OPENAI_BASE_URL,
+    model: askNativeModel(env),
+  }];
 }
 
 /** Auth and connection failures may try the next provider. A timeout does not. */
@@ -98,11 +84,13 @@ export async function callAskModel<T>(
 ): Promise<AskModelResult<T>> {
   const plan = askProviderPlan(env);
   const timeoutMs = options?.timeoutMs ?? 8_000;
+  if (plan.length === 0) return { ok: false, reason: 'unavailable', provider: 'parser' };
   for (let index = 0; index < plan.length; index += 1) {
     const choice = plan[index];
     const client = options?.createClient
       ? options.createClient({ apiKey: choice.apiKey, baseURL: choice.baseURL })
       : new OpenAI({ apiKey: choice.apiKey, baseURL: choice.baseURL });
+    const started = Date.now();
     try {
       const value = await run({
         provider: choice.provider,
@@ -113,10 +101,18 @@ export async function callAskModel<T>(
       });
       return { ok: true, value, provider: choice.provider };
     } catch (error) {
+      const failure = classifyProviderFailure(error);
+      logProviderFailure({
+        provider: choice.provider,
+        model: choice.model,
+        status: failure.status,
+        code: failure.code,
+        latencyMs: Date.now() - started,
+      });
       const another = index < plan.length - 1;
       if (another && isAskProviderFallback(error)) continue;
-      return { ok: false };
+      return { ok: false, reason: 'failed', provider: choice.provider };
     }
   }
-  return { ok: false };
+  return { ok: false, reason: 'unavailable', provider: 'parser' };
 }

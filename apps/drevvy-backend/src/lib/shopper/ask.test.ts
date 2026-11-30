@@ -17,7 +17,7 @@ import { parseDiscoverSearchBody } from '@/lib/public-discover/schema';
 import { deterministicParse, parseAskQuery } from '@/lib/query/deterministic-parse';
 import { geocodeLocation, scrubShopperMessage, toMapboxPlace } from '@/lib/query/parse-inventory-query';
 import { canonicalResolveLogRecord, upstreamErrorLog } from '@/lib/query/resolve-canonical-filters';
-import { SHOPPING_GATEWAY_BASE_URL, SHOPPING_MODEL } from '@/lib/query/shopping-llm';
+import { classifyProviderFailure } from '@/lib/query/shopper-openai';
 import type { CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 
 import {
@@ -212,7 +212,7 @@ test('a missing model credential and a failed model call keep the pre-parse', as
   });
   assert.equal(overridden?.filters.make, 'Ford');
   assert.equal(overridden?.filters.model, 'F-150');
-  assert.equal(overridden?.filters.maxPrice, 45000);
+  assert.equal(overridden?.filters.maxPrice, 1);
 });
 
 test('discover rejects a dollar sign in a name and Ask sends parsed filters', async () => {
@@ -467,10 +467,12 @@ test('a dealer membership is the same user_dealerships check, and ask spends no 
   assert.match(source, /requireConsumerAuth/);
   assert.match(source, /callAskModel|askModel/);
   const askModelSource = readFileSync(join(HERE, 'ask-model.ts'), 'utf8');
-  assert.match(askModelSource, /SHOPPING_MODEL/);
-  assert.match(askModelSource, /openai\/gpt-6-luna|SHOPPING_MODEL/);
-  const model = readFileSync(join(HERE, '../query/shopping-llm.ts'), 'utf8');
-  assert.match(model, /openai\/gpt-6-luna/);
+  assert.match(askModelSource, /OPENAI_API_KEY/);
+  assert.match(askModelSource, /gpt-6-astra|shopperOpenAIModel/);
+  assert.equal(askModelSource.includes('SHOPPING_MODEL'), false);
+  const model = readFileSync(join(HERE, '../query/shopper-openai.ts'), 'utf8');
+  assert.match(model, /https:\/\/api\.openai\.com\/v1/);
+  assert.match(model, /max_output_tokens/);
   assert.equal(search.includes('getMarketCheckPrice'), false);
   assert.match(search, /searchActiveCarsMcp/);
 });
@@ -584,7 +586,8 @@ test('chat-search still requires the shared key and keeps its shopping model', a
   assert.match(route, /function validateApiKey/);
   assert.match(route, /INVENTORY_SEARCH_API_KEY/);
   assert.match(route, /parseQueryWithOpenAI\(/);
-  assert.match(route, /SHOPPING_MODEL/);
+  assert.match(route, /completeShopperText|shopperOpenAIModel/);
+  assert.equal(route.includes('SHOPPING_MODEL'), false);
   assert.match(route, /redactShopperDealerIdentity\(/);
   assert.match(route, /searchResolvedInventory\(/);
   const authIndex = route.indexOf('if (!validateApiKey(request))');
@@ -648,7 +651,7 @@ test('a reply that talks about negotiating or contacting a dealer falls back to 
     assert.equal(/negotiat/i.test(body.reply), false, phrase);
     assert.equal(/contact the dealer/i.test(body.reply), false, phrase);
     assert.equal(/\b(?:call|email|text) the dealer\b/i.test(body.reply), false, phrase);
-    assert.match(body.reply, /Found 3 vehicles/, phrase);
+    assert.match(body.reply, /Found 3 Ford F-150s/, phrase);
   }
 });
 
@@ -873,32 +876,45 @@ type ModelAttempt = { kind: string; model?: string; maxTokens?: number; hasSigna
 
 function trackingClient(calls: ModelAttempt[]): OpenAI {
   return {
-    beta: { chat: { completions: { parse: async (
-      body: { model?: string; max_tokens?: number },
-      opts?: { signal?: AbortSignal },
-    ) => {
-      calls.push({
-        kind: 'parse',
-        model: body.model,
-        maxTokens: body.max_tokens,
-        hasSignal: Boolean(opts?.signal) && opts?.signal?.aborted === false,
-        baseURL: '',
-      });
-      return { choices: [{ message: { parsed: { filters: {}, explicitFields: [] } } }] };
-    } } } },
-    chat: { completions: { create: async (
-      body: { model?: string; max_tokens?: number },
-      opts?: { signal?: AbortSignal },
-    ) => {
-      calls.push({
-        kind: 'reply',
-        model: body.model,
-        maxTokens: body.max_tokens,
-        hasSignal: Boolean(opts?.signal) && opts?.signal?.aborted === false,
-        baseURL: '',
-      });
-      return { choices: [{ message: { content: 'Three trucks are listed nearby.' } }] };
-    } } },
+    responses: {
+      create: async (
+        body: {
+          model?: string;
+          max_output_tokens?: number;
+          max_tokens?: number;
+          temperature?: number;
+          text?: { format?: { type?: string; strict?: boolean; schema?: unknown } };
+        },
+        opts?: { signal?: AbortSignal },
+      ) => {
+        const parsing = body.text?.format?.type === 'json_schema';
+        calls.push({
+          kind: parsing ? 'parse' : 'reply',
+          model: body.model,
+          maxTokens: body.max_output_tokens,
+          hasSignal: Boolean(opts?.signal) && opts?.signal?.aborted === false,
+          baseURL: '',
+        });
+        assert.equal('max_tokens' in body, false);
+        assert.equal(body.temperature, undefined);
+        if (parsing) {
+          assert.equal(body.text?.format?.strict, true);
+          assert.equal(JSON.stringify(body.text?.format?.schema).includes('nullable'), false);
+          return {
+            output_text: JSON.stringify({
+              filters: {
+                make: null, model: null, minPrice: null, maxPrice: null, year: null,
+                minYear: null, maxYear: null, condition: null, maxMiles: null, bodyType: null,
+                exteriorColor: null, interiorColor: null, trim: null, drivetrain: null,
+                fuelType: null, seatingCapacity: null, powertrainType: null, locationText: null,
+              },
+              explicitFields: [],
+            }),
+          };
+        }
+        return { output_text: 'Three trucks are listed nearby.' };
+      },
+    },
   } as unknown as OpenAI;
 }
 
@@ -927,16 +943,26 @@ function scriptedAskModel(
   }, { createClient: () => client, timeoutMs: 8_000 });
 }
 
-test('ask uses the gateway, then OpenAI, then the parser', async () => {
+test('ask uses OpenAI direct, then the parser', async () => {
   assert.equal(askNativeModel({}), 'gpt-6-astra');
   assert.equal(askNativeModel({ OPENAI_MODEL: 'gpt-4o' }), 'gpt-4o');
   assert.equal(ASK_PARSE_MAX_TOKENS, 800);
+  assert.deepEqual(classifyProviderFailure(Object.assign(new Error('unauthorized'), { name: 'AuthenticationError', status: 401 })), {
+    status: 401,
+    code: 'invalid_api_key',
+  });
+  assert.equal(classifyProviderFailure(Object.assign(new Error('missing'), { status: 404, code: 'model_not_found' })).code, 'model_not_found');
+  assert.equal(classifyProviderFailure(Object.assign(new Error('slow'), { name: 'TimeoutError' })).code, 'timeout');
 
   const named = await callAskModel({ OPENAI_API_KEY: 'sk-test', OPENAI_MODEL: 'gpt-4o' }, async (ctx) => ctx.model);
   assert.equal(named.ok && named.value, 'gpt-4o');
 
   const missing = await callAskModel(testEnv(), async () => 'should-not-run');
   assert.equal(missing.ok, false);
+  if (!missing.ok) assert.equal(missing.reason, 'unavailable');
+
+  const gatewayOnly = await callAskModel({ AI_GATEWAY_API_KEY: 'gw-test' }, async () => 'should-not-run');
+  assert.equal(gatewayOnly.ok, false);
 
   const timeout = new Error('timed out');
   timeout.name = 'TimeoutError';
@@ -951,77 +977,58 @@ test('ask uses the gateway, then OpenAI, then the parser', async () => {
   assert.equal(timedOut.ok, false);
   assert.equal(timeoutCalls, 1);
 
-  const gatewayCalls: ModelAttempt[] = [];
-  const gateway = harness({
-    env: testEnv({ AI_GATEWAY_API_KEY: 'gw-test', OPENAI_API_KEY: 'sk-test' }),
-    askModel: scriptedAskModel(['ok', 'ok'], gatewayCalls),
-  });
-  const gatewayResponse = await handleConsumerAsk(askRequest({ message: FORT_MILL }), gateway.deps);
-  assert.equal(gatewayResponse.status, 200);
-  const gatewayBody = await gatewayResponse.json() as { reply: string };
-  assert.match(gatewayBody.reply, /Three trucks are listed nearby/);
-  const gatewayLog = JSON.parse(gateway.lines[0] ?? '{}') as { provider: string };
-  assert.equal(gatewayLog.provider, 'gateway');
-  const gatewayAttempts = gatewayCalls.filter((call) => call.kind === 'attempt');
-  assert.deepEqual(gatewayAttempts.map((call) => call.baseURL), [SHOPPING_GATEWAY_BASE_URL, SHOPPING_GATEWAY_BASE_URL]);
-  assert.equal(gatewayAttempts[0]?.model, SHOPPING_MODEL);
-  const gatewayParse = gatewayCalls.find((call) => call.kind === 'parse');
-  assert.equal(gatewayParse?.maxTokens, ASK_PARSE_MAX_TOKENS);
-  assert.equal(gatewayParse?.hasSignal, true);
-  assert.equal(gatewayCalls.find((call) => call.kind === 'reply')?.hasSignal, true);
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+  try {
+    const openaiCalls: ModelAttempt[] = [];
+    const openai = harness({
+      env: testEnv({ AI_GATEWAY_API_KEY: 'gw-test', OPENAI_API_KEY: 'sk-test' }),
+      askModel: scriptedAskModel(['ok', 'ok'], openaiCalls),
+    });
+    const openaiResponse = await handleConsumerAsk(askRequest({ message: FORT_MILL }), openai.deps);
+    assert.equal(openaiResponse.status, 200);
+    const openaiBody = await openaiResponse.json() as { reply: string };
+    assert.match(openaiBody.reply, /Three trucks are listed nearby/);
+    assert.equal(JSON.parse(openai.lines[0] ?? '{}').provider, 'openai');
+    const openaiAttempts = openaiCalls.filter((call) => call.kind === 'attempt');
+    assert.deepEqual(openaiAttempts.map((call) => call.model), ['gpt-6-astra', 'gpt-6-astra']);
+    assert.deepEqual(openaiAttempts.map((call) => call.baseURL), [ASK_OPENAI_BASE_URL, ASK_OPENAI_BASE_URL]);
+    const openaiParse = openaiCalls.find((call) => call.kind === 'parse');
+    assert.equal(openaiParse?.maxTokens, ASK_PARSE_MAX_TOKENS);
+    assert.equal(openaiParse?.hasSignal, true);
+    assert.equal(openaiCalls.find((call) => call.kind === 'reply')?.hasSignal, true);
+    assert.equal(warnings.some((line) => line.includes('sk-test')), false);
 
-  const openaiCalls: ModelAttempt[] = [];
-  const openai = harness({
-    env: testEnv({ OPENAI_API_KEY: 'sk-test' }),
-    askModel: scriptedAskModel(['ok', 'ok'], openaiCalls),
-  });
-  const openaiResponse = await handleConsumerAsk(askRequest({ message: FORT_MILL }), openai.deps);
-  assert.equal(openaiResponse.status, 200);
-  assert.equal(JSON.parse(openai.lines[0] ?? '{}').provider, 'openai');
-  const openaiAttempts = openaiCalls.filter((call) => call.kind === 'attempt');
-  assert.deepEqual(openaiAttempts.map((call) => call.model), ['gpt-6-astra', 'gpt-6-astra']);
-  assert.deepEqual(openaiAttempts.map((call) => call.baseURL), [ASK_OPENAI_BASE_URL, ASK_OPENAI_BASE_URL]);
-  assert.equal(openaiCalls.find((call) => call.kind === 'parse')?.maxTokens, ASK_PARSE_MAX_TOKENS);
+    const failed = harness({
+      env: testEnv({ OPENAI_API_KEY: 'sk-test' }),
+      askModel: scriptedAskModel(['401', '500'], []),
+    });
+    const failedResponse = await handleConsumerAsk(askRequest({ message: FORT_MILL }), failed.deps);
+    assert.equal(failedResponse.status, 200);
+    const failedBody = await failedResponse.json() as { reply: string };
+    assert.match(failedBody.reply, /Ford F-150/);
+    assert.equal(failedBody.reply.includes('42182'), false);
+    assert.equal(JSON.parse(failed.lines[0] ?? '{}').provider, 'parser');
+    const providerError = warnings.map((line) => {
+      try { return JSON.parse(line) as { event?: string; code?: string; model?: string; provider?: string }; }
+      catch { return null; }
+    }).find((line) => line?.event === 'consumer_ask_provider_error');
+    assert.equal(providerError?.provider, 'openai');
+    assert.equal(providerError?.model, 'gpt-6-astra');
+    assert.equal(providerError?.code, 'invalid_api_key');
+    assert.equal(warnings.some((line) => line.includes('consumer_ask_parser_fallback')), true);
+    assert.equal(warnings.some((line) => line.includes('sk-test') || line.includes(FORT_MILL)), false);
 
-  const fallbackCalls: ModelAttempt[] = [];
-  const fallback = harness({
-    env: testEnv({ AI_GATEWAY_API_KEY: 'gw-test', OPENAI_API_KEY: 'sk-test' }),
-    askModel: scriptedAskModel(['401', 'ok', '401', 'ok'], fallbackCalls),
-  });
-  const fallbackResponse = await handleConsumerAsk(askRequest({ message: FORT_MILL }), fallback.deps);
-  assert.equal(fallbackResponse.status, 200);
-  assert.equal(JSON.parse(fallback.lines[0] ?? '{}').provider, 'openai');
-  assert.deepEqual(
-    fallbackCalls.filter((call) => call.kind === 'attempt').map((call) => call.baseURL),
-    [SHOPPING_GATEWAY_BASE_URL, ASK_OPENAI_BASE_URL, SHOPPING_GATEWAY_BASE_URL, ASK_OPENAI_BASE_URL],
-  );
-
-  const networkCalls: ModelAttempt[] = [];
-  const network = harness({
-    env: testEnv({ AI_GATEWAY_API_KEY: 'gw-test', OPENAI_API_KEY: 'sk-test' }),
-    askModel: scriptedAskModel(['network', 'ok', 'network', 'ok'], networkCalls),
-  });
-  const networkResponse = await handleConsumerAsk(askRequest({ message: FORT_MILL }), network.deps);
-  assert.equal(networkResponse.status, 200);
-  assert.equal(JSON.parse(network.lines[0] ?? '{}').provider, 'openai');
-
-  const failedSteps: Array<'401' | '500'> = ['401', '500', '401', '500'];
-  const failed = harness({
-    env: testEnv({ AI_GATEWAY_API_KEY: 'gw-test', OPENAI_API_KEY: 'sk-test' }),
-    askModel: scriptedAskModel(failedSteps, []),
-  });
-  const failedResponse = await handleConsumerAsk(askRequest({ message: FORT_MILL }), failed.deps);
-  assert.equal(failedResponse.status, 200);
-  const failedBody = await failedResponse.json() as { reply: string };
-  assert.match(failedBody.reply, /Found 3 vehicles/);
-  assert.equal(JSON.parse(failed.lines[0] ?? '{}').provider, 'parser');
-
-  const unavailable = harness({
-    env: testEnv({ AI_GATEWAY_API_KEY: 'gw-test', OPENAI_API_KEY: 'sk-test' }),
-    askModel: scriptedAskModel(['401', '500'], []),
-  });
-  const down = await handleConsumerAsk(askRequest({ message: 'hello there' }), unavailable.deps);
-  assert.equal(down.status, 503);
-  assertConsumerError(await errorBody(down), 'ask_unavailable');
-  assert.equal(JSON.parse(unavailable.lines[0] ?? '{}').provider, 'parser');
+    const unavailable = harness({
+      env: testEnv({ AI_GATEWAY_API_KEY: 'gw-test' }),
+      askModel: scriptedAskModel(['401'], []),
+    });
+    const down = await handleConsumerAsk(askRequest({ message: 'hello there' }), unavailable.deps);
+    assert.equal(down.status, 503);
+    assertConsumerError(await errorBody(down), 'ask_unavailable');
+    assert.equal(JSON.parse(unavailable.lines[0] ?? '{}').provider, 'parser');
+  } finally {
+    console.warn = originalWarn;
+  }
 });

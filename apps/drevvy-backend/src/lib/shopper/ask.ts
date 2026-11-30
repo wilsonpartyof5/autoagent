@@ -35,6 +35,7 @@ import { discoverFiltersSchema, type DiscoverFiltersInput } from '@/lib/public-d
 import { searchResolvedInventory, type InventorySearchFailure } from '@/lib/query/inventory-search';
 import { parseAskQuery } from '@/lib/query/deterministic-parse';
 import { geocodeLocation, toMapboxPlace, type LocationData, type ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
+import { completeShopperText, logParserFallback } from '@/lib/query/shopper-openai';
 import type { CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 import { createAdminClient } from '@/lib/supabase/admin';
 
@@ -456,6 +457,8 @@ export function publicAskFilters(canonical: CanonicalFilters, location?: string)
     ['bodyType', canonical.bodyType],
     ['exteriorColor', canonical.exteriorColor],
     ['powertrainType', canonical.powertrainType],
+    ['fuelType', canonical.fuelType],
+    ['trim', canonical.trim],
     ['seatingCapacity', canonical.seatingCapacity],
   ];
   for (const [key, value] of entries) {
@@ -467,13 +470,61 @@ export function publicAskFilters(canonical: CanonicalFilters, location?: string)
   return filters;
 }
 
-function fallbackReply(total: number, location?: string): string {
-  const place = location?.replace(/^near\s+/i, '').trim();
-  const where = place ? ` near ${place}` : '';
-  if (total === 0) {
-    return `No vehicles matched${where}. Try a wider budget or a nearby city.`;
+const ASK_POWERTRAINS = new Set(['BEV', 'HEV', 'PHEV', 'MHEV', 'FCEV', 'EREV', 'Combustion']);
+const ASK_FUELS = new Set(['Diesel']);
+
+function pluralWord(value: string): string {
+  if (/s$/i.test(value)) return value;
+  if (/\d$/.test(value)) return `${value}s`;
+  return `${value}s`;
+}
+
+function money(value: number): string {
+  return `$${value.toLocaleString('en-US')}`;
+}
+
+function describeAskSearch(filters: Record<string, string | number>, location?: string): string | null {
+  const parts: string[] = [];
+  if (typeof filters.condition === 'string') parts.push(filters.condition);
+  if (typeof filters.year === 'number') parts.push(String(filters.year));
+  else if (typeof filters.minYear === 'number' && typeof filters.maxYear === 'number') {
+    parts.push(`${filters.minYear}-${filters.maxYear}`);
+  } else if (typeof filters.minYear === 'number') parts.push(`${filters.minYear} or newer`);
+  else if (typeof filters.maxYear === 'number') parts.push(`${filters.maxYear} or older`);
+  if (typeof filters.make === 'string') parts.push(filters.make);
+  if (typeof filters.model === 'string') parts.push(pluralWord(filters.model));
+  else if (typeof filters.make === 'string') parts[parts.length - 1] = pluralWord(filters.make);
+  if (typeof filters.trim === 'string') parts.push(filters.trim);
+  if (filters.powertrainType === 'BEV') parts.push('electric');
+  else if (filters.powertrainType === 'HEV') parts.push('hybrid');
+  else if (filters.powertrainType === 'PHEV') parts.push('plug-in hybrid');
+  if (filters.fuelType === 'Diesel') parts.push('diesel');
+  if (typeof filters.bodyType === 'string' && typeof filters.model !== 'string') {
+    parts.push(pluralWord(filters.bodyType.toLowerCase()));
   }
-  return `Found ${total} vehicle${total === 1 ? '' : 's'}${where}.`;
+  if (typeof filters.maxPrice === 'number') parts.push(`under ${money(filters.maxPrice)}`);
+  else if (typeof filters.minPrice === 'number') parts.push(`over ${money(filters.minPrice)}`);
+  if (typeof filters.maxMiles === 'number') parts.push(`under ${filters.maxMiles.toLocaleString('en-US')} miles`);
+  const place = (location ?? (typeof filters.location === 'string' ? filters.location : ''))
+    .replace(/^near\s+/i, '')
+    .trim();
+  if (place) parts.push(`near ${place}`);
+  const vehicleKeys = Object.keys(filters).filter((key) => key !== 'location');
+  if (vehicleKeys.length === 0) return null;
+  return parts.join(' ');
+}
+
+function fallbackReply(total: number, location: string | undefined, filters: Record<string, string | number>): string {
+  const place = location?.replace(/^near\s+/i, '').trim();
+  const described = describeAskSearch(filters, place);
+  if (!described) {
+    const where = place ? ` near ${place}` : '';
+    return `What make or model should I look for${where}?`;
+  }
+  if (total === 0) {
+    return `No ${described} matched. Try a wider budget or a nearby city.`;
+  }
+  return `Found ${total} ${described}.`;
 }
 
 const DEALER_CONTACT_REPLY = /\b(?:contact|call|e-?mail|text)(?:\/(?:call|e-?mail|text)){0,2}\b(?:\s+\w+){0,4}\s+dealers?\b/i;
@@ -503,7 +554,10 @@ async function groundedReply(input: {
   complete?: (context: string) => Promise<string>;
   askModel?: AskModelCaller;
 }): Promise<{ text: string; provider: AskProvider }> {
-  const fallback = fallbackReply(input.total, input.location);
+  const fallback = fallbackReply(input.total, input.location, input.filters);
+  if (!describeAskSearch(input.filters, input.location)) {
+    return { text: fallback, provider: 'parser' };
+  }
   const env = input.env ?? process.env;
   const lines = input.vehicles.slice(0, 3).map((vehicle) => {
     const price = vehicle.price > 0 ? `$${vehicle.price.toLocaleString('en-US')}` : 'price unavailable';
@@ -522,20 +576,18 @@ async function groundedReply(input: {
       text = await input.complete(context);
     } else {
       const called = await (input.askModel ?? defaultAskModel)(env, async (ctx) => {
-        const completion = await ctx.client.chat.completions.create({
+        return completeShopperText(ctx.client, {
           model: ctx.model,
-          messages: [
-            {
-              role: 'system',
-              content: 'You are Drevvy. Write one or two sentences about these inventory matches. Use only the counts and prices given. Do not mention dealership names, phone numbers, email addresses, or websites. Do not tell the shopper to contact, call, email, or text a dealer.',
-            },
-            { role: 'user', content: context },
-          ],
-          max_tokens: 800,
-        }, { signal: ctx.signal });
-        return completion.choices[0]?.message?.content?.trim() ?? '';
+          instructions: 'You are Drevvy. Write one or two sentences about these inventory matches. Use only the counts and prices given. Do not mention dealership names, phone numbers, email addresses, or websites. Do not tell the shopper to contact, call, email, or text a dealer.',
+          user: context,
+          maxOutputTokens: 800,
+          signal: ctx.signal,
+        });
       });
-      if (!called.ok) return { text: fallback, provider: 'parser' };
+      if (!called.ok) {
+        logParserFallback('reply_failed');
+        return { text: fallback, provider: 'parser' };
+      }
       text = called.value;
       provider = called.provider;
     }
@@ -715,6 +767,10 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
         : undefined,
       search: async (params) => {
         const safe = discoverSafeFilters(params.filters);
+        const powertrain = params.filters?.powertrainType;
+        if (powertrain && ASK_POWERTRAINS.has(powertrain)) safe.powertrainType = powertrain;
+        const fuel = params.filters?.fuelType;
+        if (fuel && ASK_FUELS.has(fuel)) safe.fuelType = fuel;
         const result = await (deps.search ?? searchActiveCarsMcp)({ ...params, filters: safe });
         return {
           vehicles: result.vehicles,

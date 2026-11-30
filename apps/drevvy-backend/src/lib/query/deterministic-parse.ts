@@ -1,33 +1,25 @@
 /**
  * Deterministic shopper-ask parse.
  *
- * Runs before the model and again when the gateway and direct OpenAI calls
- * are both missing or both fail. It does not call a network API. City and
- * ZIP text is geocoded later by geocodeLocation.
+ * Safety net for the OpenAI parse. It fills fields the model omitted and
+ * covers a missing key or a failed call. It does not call a network API.
+ * City and ZIP text is geocoded later by geocodeLocation.
  */
 
 import type { ParsedFilters, ParseOpenAIResult } from './parse-inventory-query';
 import { parseQueryWithOpenAI, scrubShopperMessage, toMapboxPlace } from './parse-inventory-query';
+import { logParserFallback } from './shopper-openai';
+import {
+  matchVehicle,
+  sameCatalogMake,
+  sameCatalogModel,
+} from './vehicle-lexicon';
 import {
   ASK_PARSE_MAX_TOKENS,
   callAskModel,
   type AskModelContext,
   type AskModelResult,
 } from '../shopper/ask-model';
-
-const TRUCKS: Array<{ pattern: RegExp; make: string; model: string }> = [
-  { pattern: /\bf[-\s]?350s?\b/i, make: 'Ford', model: 'F-350' },
-  { pattern: /\b350s\b/i, make: 'Ford', model: 'F-350' },
-  { pattern: /\bf[-\s]?250s?\b/i, make: 'Ford', model: 'F-250' },
-  { pattern: /\b250s\b/i, make: 'Ford', model: 'F-250' },
-  { pattern: /\bf[-\s]?150s?\b/i, make: 'Ford', model: 'F-150' },
-  { pattern: /\b150s\b/i, make: 'Ford', model: 'F-150' },
-  { pattern: /\bram\s*3500s?\b/i, make: 'RAM', model: '3500' },
-  { pattern: /\bram\s*2500s?\b/i, make: 'RAM', model: '2500' },
-  { pattern: /\brams?\b/i, make: 'RAM', model: '1500' },
-  { pattern: /\bsilverados?\b/i, make: 'Chevrolet', model: 'Silverado' },
-  { pattern: /\btundras?\b/i, make: 'Toyota', model: 'Tundra' },
-];
 
 const STATE_ABBR: Record<string, string> = {
   alabama: 'AL',
@@ -154,11 +146,26 @@ function titleCase(value: string): string {
     .join(' ');
 }
 
-function parseTruck(text: string): { make: string; model: string } | null {
-  for (const truck of TRUCKS) {
-    if (truck.pattern.test(text)) return { make: truck.make, model: truck.model };
-  }
-  return null;
+function moneyAmount(raw: string, kilo: string | undefined): number | undefined {
+  let amount = Number(raw.replace(/,/g, ''));
+  if (!Number.isFinite(amount) || amount <= 0) return undefined;
+  if (kilo) amount *= 1000;
+  amount = Math.round(amount);
+  if (amount <= 0 || amount > 500_000) return undefined;
+  return amount;
+}
+
+function parseMiles(text: string): { maxMiles?: number; masked: string } {
+  const pattern = /\b(?:under|below|less than|at most|up to|max(?:imum)?)\s+\$?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(\s*[kK])?\s*(?:miles|mi)\b/gi;
+  let maxMiles: number | undefined;
+  const masked = text.replace(pattern, (full, raw: string, kilo?: string) => {
+    if (maxMiles == null) {
+      const amount = moneyAmount(raw, kilo);
+      if (amount != null && amount <= 400_000) maxMiles = amount;
+    }
+    return ' '.repeat(full.length);
+  });
+  return { maxMiles, masked };
 }
 
 function parsePrices(text: string): { minPrice?: number; maxPrice?: number } {
@@ -171,17 +178,14 @@ function parsePrices(text: string): { minPrice?: number; maxPrice?: number } {
     const kilo = match[3];
     const index = match.index ?? 0;
     const prefix = text.slice(Math.max(0, index - 16), index);
+    const suffix = text.slice(index + (match[0]?.length ?? 0), index + (match[0]?.length ?? 0) + 12);
     if (/^\d{5}$/.test(raw) && /(?:\bnear|\bin)\s+$/i.test(prefix)) continue;
+    if (/^\s*(?:miles|mi)\b/i.test(suffix)) continue;
     const hasMoneyMark = Boolean(kilo) || raw.includes(',') || (match[0] ?? '').includes('$');
-    if (!hasMoneyMark && !direction) {
-      const bare = Number(raw);
-      if (bare < 1000 || (bare >= 1900 && bare <= 2035)) continue;
-    }
-    let amount = Number(raw.replace(/,/g, ''));
-    if (!Number.isFinite(amount) || amount <= 0) continue;
-    if (kilo) amount *= 1000;
-    amount = Math.round(amount);
-    if (amount <= 0 || amount > 500_000) continue;
+    if (!hasMoneyMark && !direction) continue;
+    const amount = moneyAmount(raw, kilo);
+    if (amount == null) continue;
+    if (amount >= 1900 && amount <= 2035 && !kilo && !(match[0] ?? '').includes('$')) continue;
     const isMin = direction === 'over' || direction === 'above' || direction === 'more than' || direction === 'at least';
     if (isMin) {
       if (minPrice == null) minPrice = amount;
@@ -190,6 +194,58 @@ function parsePrices(text: string): { minPrice?: number; maxPrice?: number } {
     }
   }
   return { minPrice, maxPrice };
+}
+
+function parseYears(text: string): { year?: number; minYear?: number; maxYear?: number } {
+  const range = text.match(/\b((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})\b/);
+  if (range) {
+    let minYear = Number(range[1]);
+    let maxYear = Number(range[2]);
+    if (minYear > maxYear) [minYear, maxYear] = [maxYear, minYear];
+    return { minYear, maxYear };
+  }
+  const plus = text.match(/\b((?:19|20)\d{2})\s*\+/);
+  if (plus) return { minYear: Number(plus[1]) };
+  const orNewer = text.match(/\b((?:19|20)\d{2})\s+or\s+(?:newer|later)\b/i);
+  if (orNewer) return { minYear: Number(orNewer[1]) };
+  const newerThan = text.match(/\b(?:newer|later)\s+than\s+((?:19|20)\d{2})\b/i);
+  if (newerThan) return { minYear: Number(newerThan[1]) + 1 };
+  const olderThan = text.match(/\b(?:older|earlier)\s+than\s+((?:19|20)\d{2})\b/i);
+  if (olderThan) return { maxYear: Number(olderThan[1]) - 1 };
+  const orOlder = text.match(/\b((?:19|20)\d{2})\s+or\s+(?:older|earlier)\b/i);
+  if (orOlder) return { maxYear: Number(orOlder[1]) };
+  const exact = text.match(/\b((?:19|20)\d{2})\b/);
+  if (exact) return { year: Number(exact[1]) };
+  return {};
+}
+
+function parseBody(text: string): string | undefined {
+  if (/\bcargo\s+vans?\b/i.test(text)) return 'Cargo Van';
+  if (/\bpassenger\s+vans?\b/i.test(text)) return 'Passenger Van';
+  if (/\bmini[\s-]?vans?\b/i.test(text)) return 'Minivan';
+  if (/\bconvertibles?\b|\bcabriolets?\b|\broadsters?\b/i.test(text)) return 'Convertible';
+  if (/\bcoupes?\b/i.test(text)) return 'Coupe';
+  if (/\bsedans?\b/i.test(text)) return 'Sedan';
+  if (/\bwagons?\b/i.test(text)) return 'Wagon';
+  if (/\bsport\s+utilit(?:y|ies)\b|\b(?:suvs?|crossovers?|cuvs?)\b/i.test(text)) return 'SUV';
+  if (/\b(?:pickups?|trucks?)\b/i.test(text)) return 'Pickup';
+  if (/\bvans?\b/i.test(text)) return 'Minivan';
+  return undefined;
+}
+
+function parseFuel(text: string): { powertrainType?: string; fuelType?: string } {
+  if (/\bplug[\s-]?in\s+hybrids?\b|\bphevs?\b/i.test(text)) return { powertrainType: 'PHEV' };
+  if (/\bhybrids?\b/i.test(text)) return { powertrainType: 'HEV' };
+  if (/\belectric\b|\bevs?\b|\bbevs?\b|\ball[\s-]?electric\b/i.test(text)) return { powertrainType: 'BEV' };
+  if (/\bdiesels?\b/i.test(text)) return { fuelType: 'Diesel' };
+  return {};
+}
+
+function parseCondition(text: string): ParsedFilters['condition'] | undefined {
+  if (/\b(?:certified|cpo)\b/i.test(text) || /pre[-\s]?owned/i.test(text)) return 'certified';
+  if (/\bused\b(?!\s+to\b)/i.test(text)) return 'used';
+  if (/\bnew\b(?!\s+(?:york|jersey|mexico|hampshire|orleans|england|zealand)\b)/i.test(text)) return 'new';
+  return undefined;
 }
 
 function parseLocation(text: string): string | undefined {
@@ -203,34 +259,51 @@ function parseLocation(text: string): string | undefined {
   return undefined;
 }
 
+function putFilter(filters: ParsedFilters, explicitFields: string[], key: keyof ParsedFilters, value: string | number | undefined) {
+  if (value == null || value === '') return;
+  filters[key] = value as never;
+  explicitFields.push(key);
+}
+
 export function deterministicParse(message: string): ParseOpenAIResult {
   const text = message.trim();
   const filters: ParsedFilters = {};
   const explicitFields: string[] = [];
 
-  const truck = parseTruck(text);
-  if (truck) {
-    filters.make = truck.make;
-    filters.model = truck.model;
-    filters.bodyType = 'Pickup';
-    explicitFields.push('make', 'model', 'bodyType');
+  const vehicle = matchVehicle(text);
+  if (vehicle) {
+    putFilter(filters, explicitFields, 'make', vehicle.make);
+    putFilter(filters, explicitFields, 'model', vehicle.model);
+    putFilter(filters, explicitFields, 'trim', vehicle.trim);
+    putFilter(filters, explicitFields, 'bodyType', vehicle.bodyType);
   }
 
-  const prices = parsePrices(text);
-  if (prices.minPrice != null) {
-    filters.minPrice = prices.minPrice;
-    explicitFields.push('minPrice');
-  }
-  if (prices.maxPrice != null) {
-    filters.maxPrice = prices.maxPrice;
-    explicitFields.push('maxPrice');
+  const body = parseBody(text);
+  if (body) {
+    filters.bodyType = body;
+    if (!explicitFields.includes('bodyType')) explicitFields.push('bodyType');
   }
 
-  const locationText = parseLocation(text);
-  if (locationText) {
-    filters.locationText = locationText;
-    explicitFields.push('locationText');
-  }
+  const condition = parseCondition(text);
+  putFilter(filters, explicitFields, 'condition', condition);
+
+  const fuel = parseFuel(text);
+  putFilter(filters, explicitFields, 'powertrainType', fuel.powertrainType);
+  putFilter(filters, explicitFields, 'fuelType', fuel.fuelType);
+
+  const years = parseYears(text);
+  putFilter(filters, explicitFields, 'year', years.year);
+  putFilter(filters, explicitFields, 'minYear', years.minYear);
+  putFilter(filters, explicitFields, 'maxYear', years.maxYear);
+
+  const miles = parseMiles(text);
+  putFilter(filters, explicitFields, 'maxMiles', miles.maxMiles);
+
+  const prices = parsePrices(miles.masked);
+  putFilter(filters, explicitFields, 'minPrice', prices.minPrice);
+  putFilter(filters, explicitFields, 'maxPrice', prices.maxPrice);
+
+  putFilter(filters, explicitFields, 'locationText', parseLocation(text));
 
   const confidence = explicitFields.length > 0
     ? Math.min(0.9, 0.4 + explicitFields.length * 0.1)
@@ -238,21 +311,55 @@ export function deterministicParse(message: string): ParseOpenAIResult {
   return { filters, explicitFields, confidence };
 }
 
+function llmHas(filters: ParsedFilters, explicit: Set<string>, field: string): boolean {
+  if (!explicit.has(field)) return false;
+  const value = filters[field as keyof ParsedFilters];
+  return value != null && value !== '';
+}
+
+/**
+ * OpenAI is the primary parse. Deterministic fields fill gaps and cover a
+ * failed model. A make or model is replaced only when the text plainly names
+ * a different vehicle.
+ */
 export function mergeAskParses(
   deterministic: ParseOpenAIResult,
   llm: ParseOpenAIResult | null,
+  options?: { provider?: string },
 ): ParseOpenAIResult | null {
   if (!llm && deterministic.explicitFields.length === 0) return null;
   if (!llm) return deterministic;
 
   const filters: ParsedFilters = { ...llm.filters };
   const explicit = new Set(llm.explicitFields);
+  const conflicts: string[] = [];
   for (const field of deterministic.explicitFields) {
     const key = field as keyof ParsedFilters;
     const value = deterministic.filters[key];
     if (value == null || value === '') continue;
+    if (!llmHas(filters, explicit, field)) {
+      filters[key] = value as never;
+      explicit.add(field);
+      continue;
+    }
+    if (field !== 'make' && field !== 'model') continue;
+    const current = String(filters[key]);
+    const same = field === 'make'
+      ? sameCatalogMake(current, String(value))
+      : sameCatalogModel(current, String(value), String(filters.make ?? value));
+    if (same) {
+      filters[key] = value as never;
+      continue;
+    }
     filters[key] = value as never;
-    explicit.add(field);
+    conflicts.push(field);
+  }
+  if (conflicts.length > 0) {
+    console.warn(JSON.stringify({
+      event: 'ask_parse_conflict',
+      provider: options?.provider ?? 'openai',
+      fields: conflicts,
+    }));
   }
   if (explicit.size === 0) return null;
   return {
@@ -263,9 +370,8 @@ export function mergeAskParses(
 }
 
 /**
- * Pre-parse with the deterministic rules, then fill from the gateway or,
- * when that credential is missing or rejects the call, from OpenAI directly.
- * Model failures keep the pre-parse.
+ * OpenAI is the primary parse. Deterministic fields fill gaps. A failed or
+ * missing model keeps the deterministic parse.
  */
 export async function parseAskQuery(
   message: string,
@@ -285,9 +391,10 @@ export async function parseAskQuery(
   if (options.parseWithModel) {
     try {
       const llm = await options.parseWithModel(forModel);
-      return placeSafeParse(mergeAskParses(deterministic, llm));
+      return placeSafeParse(mergeAskParses(deterministic, llm, { provider: 'openai' }));
     } catch {
       options.onProvider?.('parser');
+      logParserFallback('parse_failed');
       return placeSafeParse(mergeAskParses(deterministic, null));
     }
   }
@@ -300,8 +407,13 @@ export async function parseAskQuery(
     model: ctx.model,
     preserveError: true,
   }));
-  options.onProvider?.(called.ok ? called.provider : 'parser');
-  return placeSafeParse(mergeAskParses(deterministic, called.ok ? called.value : null));
+  if (!called.ok) {
+    options.onProvider?.('parser');
+    logParserFallback(called.reason === 'unavailable' ? 'llm_unavailable' : 'parse_failed');
+    return placeSafeParse(mergeAskParses(deterministic, null));
+  }
+  options.onProvider?.(called.provider);
+  return placeSafeParse(mergeAskParses(deterministic, called.value, { provider: called.provider }));
 }
 
 function placeSafeParse(parsed: ParseOpenAIResult | null): ParseOpenAIResult | null {

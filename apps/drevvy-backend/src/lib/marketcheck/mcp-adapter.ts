@@ -157,6 +157,7 @@ export interface LiveSearchFilters {
   exteriorColor?: string;
   seatingCapacity?: number;
   powertrainType?: string;
+  fuelType?: string;
 }
 
 export interface LiveSearchParams {
@@ -595,6 +596,7 @@ function buildSearchArgs(params: LiveSearchParams, rows: number, start: number):
   if (f.bodyType) args.body_type = f.bodyType;
   if (f.seatingCapacity) args.seating_capacity = f.seatingCapacity;
   if (f.powertrainType) args.powertrain_type = f.powertrainType;
+  if (f.fuelType) args.fuel_type = f.fuelType;
   // Broad color intent maps to base_ext_color (e.g. "Black", "White").
   // Reserve exterior_color for exact paint names (e.g. "Agate Black Metallic").
   if (f.exteriorColor) args.base_ext_color = f.exteriorColor;
