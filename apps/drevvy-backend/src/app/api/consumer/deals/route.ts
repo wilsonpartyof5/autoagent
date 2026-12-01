@@ -23,7 +23,13 @@ import { createAdminClient } from '@/lib/supabase/admin';
  *
  * Creating a deal spends a dealer-conversation key only when the listing matches
  * an onboarded rooftop. Off-network listings return 409 off_network — use
- * POST /api/consumer/otd-requests. Market details and save are a separate key.
+ * POST /api/consumer/otd-requests. `listingUrl` is accepted and ignored.
+ * Matching uses the MarketCheck listing only. A miss or lookup error is
+ * off-network. Car facts come only from that listing; the body is not copied.
+ * A listing without year, make, model, and price is 409 listing_incomplete
+ * and does not spend a key. The native app should not rely on `listingUrl`
+ * or the body vehicle.
+ * Market details and save are a separate key.
  * Fair price uses the onboarded rooftop ZIP (`dealerships.marketcheck_zip`),
  * then the shopper profile ZIP. A zip on the body is ignored and is not
  * stored. Listing detail is not fetched to learn the ZIP. Listing deals

@@ -17,6 +17,12 @@ import { createAdminClient } from '@/lib/supabase/admin';
  * receive 409 off_network — use POST /api/consumer/otd-requests instead.
  *
  * Body: { "listingId": "mc-listing-1", "vehicle": { "year", "make", "model", "price" }, "listingUrl"?, "zip"? }
+ *
+ * `listingUrl` is accepted and ignored. Rooftop matching uses only the
+ * MarketCheck listing. The deal's car facts come only from that listing.
+ * The request body is not copied onto the car. A listing without year, make,
+ * model, and price is 409 listing_incomplete and does not spend a key.
+ * The native app should not rely on `listingUrl` or the body vehicle.
  */
 
 export const dynamic = 'force-dynamic';
