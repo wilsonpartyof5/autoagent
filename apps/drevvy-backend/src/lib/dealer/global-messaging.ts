@@ -251,13 +251,23 @@ export function toGlobalSources(input: {
     });
 }
 
+const PRIVATE_NO_STORE = { 'Cache-Control': 'private, no-store' };
+
+function globalJson(body: unknown, status = 200): NextResponse {
+  return NextResponse.json(body, { status, headers: PRIVATE_NO_STORE });
+}
+
 function globalErrorResponse(error: unknown): NextResponse {
-  if (error instanceof DealerAuthError) return dealerAuthErrorResponse(error);
+  if (error instanceof DealerAuthError) {
+    const response = dealerAuthErrorResponse(error);
+    response.headers.set('Cache-Control', 'private, no-store');
+    return response;
+  }
   console.error(JSON.stringify({
     event: 'global_messaging_failed',
     message: error instanceof Error ? error.message : 'unknown',
   }));
-  return NextResponse.json({ error: 'internal_error' }, { status: 500 });
+  return globalJson({ error: 'internal_error' }, 500);
 }
 
 export async function handleListGlobalThreads(
@@ -271,8 +281,8 @@ export async function handleListGlobalThreads(
   }
   try {
     const listed = await deps.listThreads();
-    if (!listed) return NextResponse.json({ error: 'unavailable' }, { status: 503 });
-    return NextResponse.json({
+    if (!listed) return globalJson({ error: 'unavailable' }, 503);
+    return globalJson({
       source: 'live',
       threads: listed.threads,
       capped: listed.capped,
@@ -293,17 +303,17 @@ export async function handleReadGlobalThread(
     return globalErrorResponse(error);
   }
   if (!DEAL_ID.test(dealId)) {
-    return NextResponse.json({ error: 'not_found' }, { status: 404 });
+    return globalJson({ error: 'not_found' }, 404);
   }
   try {
     const result = await deps.readThread(dealId);
     if (result.status === 'unavailable') {
-      return NextResponse.json({ error: 'unavailable' }, { status: 503 });
+      return globalJson({ error: 'unavailable' }, 503);
     }
     if (result.status === 'not_found') {
-      return NextResponse.json({ error: 'not_found' }, { status: 404 });
+      return globalJson({ error: 'not_found' }, 404);
     }
-    return NextResponse.json({ source: 'live', thread: result.thread });
+    return globalJson({ source: 'live', thread: result.thread });
   } catch (error) {
     return globalErrorResponse(error);
   }

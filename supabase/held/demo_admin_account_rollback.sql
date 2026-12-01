@@ -1,0 +1,32 @@
+-- HELD. NOT APPLIED.
+-- Do not move this file into supabase/migrations.
+-- Do not run it as part of the grant. The grant file has no rollback, so
+-- running supabase/held/demo_admin_account.sql top to bottom cannot demote
+-- the account.
+--
+-- Every statement in this file is commented. Uncomment one statement only
+-- when the owner approves a rollback, after replacing <PRIOR_ROLE> with the
+-- prior_role value captured by the grant file's step A SELECT.
+-- <PRIOR_ROLE> must be dealer_user or platform_admin, the two values the
+-- column check allows. Do not write email.
+--
+-- Placeholders only. Do not commit a real email or user id.
+
+-- update public.profiles p
+-- set
+--   platform_role = '<PRIOR_ROLE>',
+--   updated_at = timezone('utc', now())
+-- where p.id = '<ADMIN_USER_ID>'::uuid
+--   and lower(p.email) = lower('<ADMIN_EMAIL>')
+--   and p.platform_role = 'platform_admin'
+--   and exists (
+--     select 1
+--     from auth.users u
+--     where u.id = p.id
+--       and lower(u.email) = lower('<ADMIN_EMAIL>')
+--   );
+
+-- Uncomment only if the optional user_dealerships insert was applied.
+-- delete from public.user_dealerships
+-- where user_id = '<ADMIN_USER_ID>'::uuid
+--   and dealership_id = '<DEALERSHIP_ID>'::uuid;

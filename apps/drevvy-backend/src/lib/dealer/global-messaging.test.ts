@@ -101,6 +101,10 @@ function sources(): GlobalConversationSource[] {
   });
 }
 
+function assertPrivateNoStore(response: Response) {
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+}
+
 function assertNoSentinels(value: unknown) {
   const json = JSON.stringify(value);
   for (const sentinel of SENTINELS) {
@@ -163,6 +167,7 @@ test('unauthenticated global messaging is 401 and reads no threads', async () =>
   const request = new Request('https://desk.example/api/dealer/v1/global/threads');
   const listed = await handleListGlobalThreads(request, deps);
   assert.equal(listed.status, 401);
+  assertPrivateNoStore(listed);
   const body = await listed.json() as { error: string };
   assert.equal(body.error, 'unauthorized');
   assert.equal(reads.list, 0);
@@ -170,6 +175,7 @@ test('unauthenticated global messaging is 401 and reads no threads', async () =>
 
   const detail = await handleReadGlobalThread(request, NORTH, deps);
   assert.equal(detail.status, 401);
+  assertPrivateNoStore(detail);
   assert.equal(reads.list, 0);
   assert.equal(reads.detail, 0);
 });
@@ -183,6 +189,7 @@ test('a non-admin dealer gets 403 and no rows', async () => {
   const request = new Request('https://desk.example/api/dealer/v1/global/threads');
   const listed = await handleListGlobalThreads(request, deps);
   assert.equal(listed.status, 403);
+  assertPrivateNoStore(listed);
   const body = await listed.json() as { error: string; threads?: unknown };
   assert.equal(body.error, 'forbidden');
   assert.equal(body.threads, undefined);
@@ -190,6 +197,7 @@ test('a non-admin dealer gets 403 and no rows', async () => {
 
   const detail = await handleReadGlobalThread(request, NORTH, deps);
   assert.equal(detail.status, 403);
+  assertPrivateNoStore(detail);
   const detailBody = await detail.json() as { thread?: unknown };
   assert.equal(detailBody.thread, undefined);
   assert.equal(reads.detail, 0);
@@ -202,6 +210,7 @@ test('a platform admin sees threads from more than one dealership', async () => 
   const request = new Request('https://desk.example/api/dealer/v1/global/threads');
   const listed = await handleListGlobalThreads(request, deps);
   assert.equal(listed.status, 200);
+  assertPrivateNoStore(listed);
   const body = await listed.json() as {
     source: string;
     threads: Array<{ dealershipName: string; shopperFirstName: string }>;
@@ -214,6 +223,7 @@ test('a platform admin sees threads from more than one dealership', async () => 
 
   const detail = await handleReadGlobalThread(request, NORTH, deps);
   assert.equal(detail.status, 200);
+  assertPrivateNoStore(detail);
   const thread = await detail.json() as {
     thread: { messages: Array<{ id: string; body: string }>; shopperFirstName: string };
   };
@@ -245,6 +255,7 @@ test('global messaging selects no shopper contact columns and checks admin befor
   const pageLoader = source.slice(source.indexOf('export async function loadGlobalThreadListForCurrentAdmin'));
   assert.ok(pageLoader.indexOf('requirePlatformAdminApi') < pageLoader.indexOf('readGlobalThreadSummaries'));
   assert.match(source, /platform_role/);
+  assert.match(source, /private, no-store/);
   assert.equal(source.includes('ADMIN_EMAILS'), false);
 
   const listRoute = readFileSync(join(HERE, '../../app/api/dealer/v1/global/threads/route.ts'), 'utf8');
@@ -286,5 +297,6 @@ test('an invalid thread id is not found only after the admin check', async () =>
     deps,
   );
   assert.equal(missing.status, 404);
+  assertPrivateNoStore(missing);
   assert.equal(reads.detail, 0);
 });
