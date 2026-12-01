@@ -73,7 +73,7 @@ export async function POST(request: NextRequest) {
         rooftops: supabaseRooftopDirectory(supabase),
       }),
     );
-    return NextResponse.json({
+    return shopperPrivateJson({
       success: true,
       data: result.deal,
       credits: result.credits,
@@ -86,6 +86,6 @@ export async function POST(request: NextRequest) {
       },
     });
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return shopperPrivateError(error);
   }
 }

@@ -9,7 +9,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { shopperFirstNameOnly } from '@/lib/dealer/rooftop-match';
-import { loadRooftopPublicDealer, type ShopperDealerDisplay } from './dealer-display';
+import { loadRooftopPublicDealer, revealShopperDealer, type ShopperDealerDisplay } from './dealer-display';
 import { ShopperDealError } from './deals';
 import { qaShopperIsActive } from './qa-shopper';
 import {
@@ -105,7 +105,7 @@ async function dealerForRow(
   row: ConversationRow,
 ): Promise<ShopperDealerDisplay | null> {
   if (!row.rooftop_id) return null;
-  return loadRooftopPublicDealer(supabase, row.rooftop_id);
+  return revealShopperDealer(await loadRooftopPublicDealer(supabase, row.rooftop_id), null);
 }
 
 async function loadMessages(supabase: SupabaseClient, dealId: string): Promise<ShopperThreadMessage[]> {

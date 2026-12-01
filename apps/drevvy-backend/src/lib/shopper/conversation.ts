@@ -24,6 +24,7 @@ import {
   ListingCarRateLimited,
 } from '@/lib/marketcheck/listing-car-limit';
 import { addShopperCar, type CreditSummary, type DealDeps } from './deal-actions';
+import { loadOwnedDealDealers, revealShopperDealer } from './dealer-display';
 import { checkCanAddCar, dealerConversationAlreadyCharged } from './credits';
 import { ShopperDealError, isShopperListingId, readCreateDealInput } from './deals';
 import { enforceDealPostLimit } from './off-network-lookup-limit';
@@ -103,7 +104,7 @@ export async function startDealerConversation(
           'conversation_unreadable',
         );
       }
-      const stored = await loadStoredInNetworkMatch(deps.supabase, existing.id);
+      const stored = await loadStoredInNetworkMatch(deps.supabase, userId, existing.id);
       if (stored.status === 'unreadable') {
         throw new ShopperDealError(
           'Drevvy could not open that chat. Try again in a minute.',
@@ -177,9 +178,11 @@ export async function startDealerConversation(
     rooftopId: match.rooftop.id,
     unpricedSnapshot: match.method === 'qa_allowlist' && !('price' in vehicle),
   }, deps);
+  let deal = result.deal;
   if (deps.supabase && listingId) {
+    const dealId = openDealId ?? result.deal.id;
     const wrote = await recordInNetworkConversation(deps.supabase, {
-      dealId: openDealId ?? result.deal.id,
+      dealId,
       userId,
       listingId,
       match: namedMatch,
@@ -195,8 +198,16 @@ export async function startDealerConversation(
         'conversation_unrecorded',
       );
     }
+    const owned = await loadOwnedDealDealers(deps.supabase, userId, [dealId]);
+    deal = {
+      ...deal,
+      dealer: revealShopperDealer(owned.get(dealId) ?? null, {
+        dealerRevealed: false,
+        offerForwardedAt: null,
+      }),
+    };
   }
-  return { ...result, match: namedMatch, shopperFirstName };
+  return { ...result, deal, match: namedMatch, shopperFirstName };
 }
 
 /**
@@ -355,7 +366,7 @@ async function recordInNetworkConversation(
   },
 ): Promise<boolean> {
   if (input.match.method === 'qa_allowlist') {
-    const existing = await loadStoredInNetworkMatch(supabase, input.dealId);
+    const existing = await loadStoredInNetworkMatch(supabase, input.userId, input.dealId);
     if (existing.status === 'unreadable') return false;
     if (qaMustKeepRealThread('allow', existing)) {
       console.error(JSON.stringify({
@@ -410,18 +421,23 @@ function qaMustKeepRealThread(decision: QaShopperDecision, stored: StoredConvers
 
 async function loadStoredInNetworkMatch(
   supabase: SupabaseClient,
+  userId: string,
   dealId: string,
 ): Promise<StoredConversation> {
   const { data, error } = await supabase
     .from('shopper_dealer_conversations')
-    .select('rooftop_id, match_method, opener')
+    .select('rooftop_id, match_method, opener, consumer_user_id')
     .eq('deal_id', dealId)
+    .eq('consumer_user_id', userId)
     .maybeSingle();
   if (error) {
     console.error(JSON.stringify({ event: 'open_deal_match_unreadable', dealId, message: error.message }));
     return { status: 'unreadable' };
   }
   if (!data) return { status: 'missing' };
+  if (typeof data.consumer_user_id === 'string' && data.consumer_user_id !== userId) {
+    return { status: 'missing' };
+  }
   const rawMethod = typeof data.match_method === 'string' ? data.match_method : null;
   const rooftopId = typeof data.rooftop_id === 'string' ? data.rooftop_id : '';
   const method = MATCH_METHODS.find((item) => item === data.match_method);

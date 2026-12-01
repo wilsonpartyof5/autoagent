@@ -1,11 +1,11 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 
 import { supabaseRooftopDirectory } from '@/lib/dealer/rooftop-store';
 import { withListingCarLimits } from '@/lib/marketcheck/listing-car-limit';
 import { discoverClientIp } from '@/lib/public-discover/client-ip';
 import { startDealerConversation } from '@/lib/shopper/conversation';
 import { readRequestJson, shopperDeps } from '@/lib/shopper/deal-actions';
-import { shopperDealErrorResponse } from '@/lib/shopper/deals';
+import { shopperPrivateError, shopperPrivateJson } from '@/lib/shopper/deals';
 import { requireShopperAuth } from '@/lib/shopper/session';
 import { createAdminClient } from '@/lib/supabase/admin';
 
@@ -45,7 +45,7 @@ export async function POST(request: NextRequest) {
         rooftops: supabaseRooftopDirectory(supabase),
       }),
     );
-    return NextResponse.json({
+    return shopperPrivateJson({
       success: true,
       data: result.deal,
       credits: result.credits,
@@ -59,6 +59,6 @@ export async function POST(request: NextRequest) {
       },
     });
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return shopperPrivateError(error);
   }
 }

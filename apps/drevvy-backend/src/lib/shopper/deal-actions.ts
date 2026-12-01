@@ -13,7 +13,7 @@ import type { ShopperPush } from '@/lib/push/events';
 import { planShopperPush, type PushIdentity, type PushTrigger } from '@/lib/push/triggers';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-import { loadOwnedDealDealers, loadRooftopPublicDealer } from './dealer-display';
+import { dealerRevealTiming, loadOwnedDealDealers, revealShopperDealer, type DealerRevealTiming } from './dealer-display';
 import { supabaseShopperDealRepository } from './deal-store';
 import {
   ShopperDealError,
@@ -154,7 +154,7 @@ export async function addShopperCar(
             input.rooftopId,
           ),
           deps,
-          input.rooftopId,
+          dealerRevealTiming(findRecord(records, deal.id)),
         ),
         credits: await creditSummaryFor(supabase, userId),
       };
@@ -182,22 +182,21 @@ export async function addShopperCar(
   if (!findRecord(records, provisioned.deal.id)) {
     await deps.lifecycle.save(blankLifecycle(provisioned.deal, userId));
   }
+  const createdRecord = (await deps.lifecycle.get(userId, provisioned.deal.id))
+    ?? blankLifecycle(provisioned.deal, userId);
 
   return {
     deal: await presentedWithDealer(
       userId,
       await withFairPrice(
         userId,
-        presentDeal(
-          provisioned.deal,
-          (await deps.lifecycle.get(userId, provisioned.deal.id)) ?? blankLifecycle(provisioned.deal, userId),
-        ),
+        presentDeal(provisioned.deal, createdRecord),
         'unlock_with_agent',
         deps,
         input.rooftopId,
       ),
       deps,
-      input.rooftopId,
+      dealerRevealTiming(createdRecord),
     ),
     credits: await creditSummaryFor(supabase, userId),
   };
@@ -218,8 +217,9 @@ export async function listShopperCars(
     : [];
   const noticeFor = new Map(notices);
   const presented = deals.map((deal) => presentDeal(deal, findRecord(records, deal.id), noticeFor.get(deal.id) ?? null));
+  const timing = new Map(records.map((record) => [record.dealId, dealerRevealTiming(record)]));
   return {
-    deals: await presentedWithDealers(userId, presented, deps),
+    deals: await presentedWithDealers(userId, presented, deps, timing),
     credits: await creditSummaryFor(supabase, userId),
   };
 }
@@ -236,6 +236,7 @@ export async function getShopperCar(
     userId,
     await withFairPrice(userId, presentDeal(deal, record, notice), 'open_deal', deps),
     deps,
+    dealerRevealTiming(record),
   );
 }
 
@@ -369,7 +370,7 @@ export async function forwardOffer(
       identity: { dealerName: revealedDealerName },
     });
   }
-  return presentedWithDealer(userId, presentDeal(deal, revealed), deps);
+  return presentedWithDealer(userId, presentDeal(deal, revealed), deps, dealerRevealTiming(revealed));
 }
 
 export async function exitGeofence(userId: string, dealId: string, deps: DealDeps) {
@@ -419,7 +420,7 @@ export async function answerOutcome(
   const closed = await getShopperDeal(deps.deals, userId, deal.id);
   const outcome = buyOutcome(answered);
   if (!outcome) throw new ShopperDealError('Drevvy could not save this answer.', 500, 'outcome_unreadable');
-  return { outcome, deal: await presentedWithDealer(userId, presentDeal(closed ?? deal, answered), deps) };
+  return { outcome, deal: await presentedWithDealer(userId, presentDeal(closed ?? deal, answered), deps, dealerRevealTiming(answered)) };
 }
 
 export async function setLocationAccess(userId: string, dealId: string, granted: boolean, deps: DealDeps): Promise<void> {
@@ -578,24 +579,24 @@ async function presentedWithDealer(
   userId: string,
   deal: PresentedDeal,
   deps: DealDeps,
-  rooftopId?: string | null,
+  timing?: DealerRevealTiming | null,
 ): Promise<PresentedDeal> {
-  const supabase = getAdminClient(deps);
-  if (rooftopId) {
-    return { ...deal, dealer: await loadRooftopPublicDealer(supabase, rooftopId) };
-  }
-  const owned = await loadOwnedDealDealers(supabase, userId, [deal.id]);
-  return { ...deal, dealer: owned.get(deal.id) ?? null };
+  const owned = await loadOwnedDealDealers(getAdminClient(deps), userId, [deal.id]);
+  return { ...deal, dealer: revealShopperDealer(owned.get(deal.id) ?? null, timing) };
 }
 
 async function presentedWithDealers(
   userId: string,
   deals: PresentedDeal[],
   deps: DealDeps,
+  timing?: Map<string, DealerRevealTiming | null>,
 ): Promise<PresentedDeal[]> {
   if (deals.length === 0) return deals;
   const owned = await loadOwnedDealDealers(getAdminClient(deps), userId, deals.map((deal) => deal.id));
-  return deals.map((deal) => ({ ...deal, dealer: owned.get(deal.id) ?? null }));
+  return deals.map((deal) => ({
+    ...deal,
+    dealer: revealShopperDealer(owned.get(deal.id) ?? null, timing?.get(deal.id) ?? null),
+  }));
 }
 
 async function withFairPrice(
