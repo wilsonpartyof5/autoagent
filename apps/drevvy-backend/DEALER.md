@@ -92,7 +92,7 @@ A rooftop is onboarded when:
 
 ## `matchOnboardedRooftop`
 
-Pure function in `src/lib/dealer/rooftop-match.ts`. Inputs are listing identity (server-fetched MarketCheck dealer id / website / VDP URL, plus an optional client listing URL) and the onboarded rooftop list.
+Pure function in `src/lib/dealer/rooftop-match.ts`. Inputs are the server-fetched MarketCheck listing identity (dealer id, dealer website, VDP URL) and the onboarded rooftop list. A client `listingUrl` is not identity and is ignored. A MarketCheck miss, error, or empty listing is off-network.
 
 Normalization:
 

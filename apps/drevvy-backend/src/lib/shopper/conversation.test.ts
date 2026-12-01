@@ -1,12 +1,22 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import type { OnboardedRooftop } from '@/lib/dealer/rooftop-match';
+import {
+  resolveRooftopMatch,
+  vehicleFactsFromMarketCheckListing,
+  type RooftopDirectory,
+} from '@/lib/dealer/rooftop-store';
 import { ShopperDealConflict, ShopperDealError, type ShopperDealRepository, type ShopperDealRow } from './deals';
 import { requireInNetworkMatch, startDealerConversation } from './conversation';
 import { createMemoryLifecycleRepository } from './lifecycle-store';
 import type { DealDeps } from './deal-actions';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
 
 const HONDA: OnboardedRooftop = {
   id: 'roof-honda',
@@ -199,4 +209,302 @@ test('off-network listings cannot start a dealer conversation', async () => {
     ),
     (error: unknown) => error instanceof ShopperDealError && error.code === 'off_network',
   );
+});
+
+const TOYOTA: OnboardedRooftop = {
+  id: 'roof-toyota',
+  name: 'Toyota of Rock Hill',
+  marketcheckDealerId: '1002003',
+  websiteUrl: 'https://www.toyotarockhill.com',
+};
+
+const TOYOTA_VDP = 'https://www.toyotarockhill.com/new/Camry/123';
+const LYING_VEHICLE = {
+  year: 1999,
+  make: 'Fake',
+  model: 'Car',
+  price: 1,
+  trim: 'Lie',
+  miles: 9,
+  vin: 'JH4KA8260MC000000',
+  city: 'Rock Hill',
+};
+const FETCHED_FACTS = {
+  year: 2021,
+  make: 'Honda',
+  model: 'Civic',
+  trim: 'EX',
+  price: 21950,
+  miles: 14000,
+  vin: '1HGCM82633A004352',
+};
+
+function chatDeps(rooftops: RooftopDirectory, calls: string[]) {
+  const book = credits(2);
+  const rpc = book.rpc.bind(book);
+  book.rpc = async (fnName: string, params: { p_deal_id?: string; p_vdp_match_id?: string | null }) => {
+    calls.push(fnName);
+    return rpc(fnName, params);
+  };
+  const deals = memoryDeals();
+  const deps: DealDeps & { rooftops: typeof rooftops } = {
+    deals,
+    lifecycle: createMemoryLifecycleRepository(),
+    now: new Date('2026-10-27T16:00:00.000Z'),
+    live: false,
+    supabase: book as unknown as DealDeps['supabase'],
+    rooftops,
+  };
+  return { deps, deals, book };
+}
+
+async function expectOffNetwork(run: () => Promise<unknown>, calls: string[]) {
+  await assert.rejects(
+    run,
+    (error: unknown) => error instanceof ShopperDealError
+      && error.status === 409
+      && error.code === 'off_network',
+  );
+  assert.equal(calls.includes('consume_credit_atomic'), false);
+  const lookupAt = calls.indexOf('lookup');
+  const consumeAt = calls.indexOf('consume_credit_atomic');
+  if (lookupAt >= 0 && consumeAt >= 0) {
+    assert.equal(lookupAt < consumeAt, true);
+  }
+}
+
+test('a fake listing id plus a rooftop website URL is off-network and spends no key', async () => {
+  const calls: string[] = [];
+  const { deps, deals } = chatDeps({
+    listOnboardedRooftops: async () => [TOYOTA, HONDA],
+    loadListingIdentity: async () => {
+      calls.push('lookup');
+      return { listingId: 'fake-listing-1' };
+    },
+  }, calls);
+
+  await expectOffNetwork(
+    () => startDealerConversation('shopper-1', {
+      listingId: 'fake-listing-1',
+      listingUrl: TOYOTA_VDP,
+      vehicle: LYING_VEHICLE,
+    }, deps),
+    calls,
+  );
+  assert.equal(deals.rows.length, 0);
+  assert.deepEqual(calls, ['lookup']);
+});
+
+test('a MarketCheck lookup throw is off-network and spends no key', async () => {
+  const calls: string[] = [];
+  const { deps, deals } = chatDeps({
+    listOnboardedRooftops: async () => [TOYOTA],
+    lookupListingIdentity: async () => {
+      calls.push('lookup');
+      throw new Error('socket hang up');
+    },
+  }, calls);
+
+  await expectOffNetwork(
+    () => startDealerConversation('shopper-1', {
+      listingId: 'mc-throw-1',
+      listingUrl: TOYOTA_VDP,
+      vehicle: LYING_VEHICLE,
+    }, deps),
+    calls,
+  );
+  assert.equal(deals.rows.length, 0);
+  assert.deepEqual(calls, ['lookup']);
+});
+
+test('a not-found lookup is off-network, including the cached miss, and spends no key', async () => {
+  const calls: string[] = [];
+  let lookups = 0;
+  const rooftops = {
+    listOnboardedRooftops: async () => [TOYOTA],
+    lookupListingIdentity: async () => {
+      lookups += 1;
+      calls.push('lookup');
+      return { status: 'unavailable' as const, reason: 'not_found' as const };
+    },
+  };
+  const { deps, deals } = chatDeps(rooftops, calls);
+  const body = {
+    listingId: 'mc-missing-url',
+    listingUrl: TOYOTA_VDP,
+    vehicle: LYING_VEHICLE,
+  };
+
+  await expectOffNetwork(() => startDealerConversation('shopper-1', body, deps), calls);
+  await expectOffNetwork(() => startDealerConversation('shopper-1', body, deps), calls);
+  assert.equal(lookups, 1);
+  assert.equal(deals.rows.length, 0);
+  assert.equal(calls.includes('consume_credit_atomic'), false);
+});
+
+test('a valid MarketCheck dealer id matches in-network and the fetched car wins', async () => {
+  const calls: string[] = [];
+  const { deps, deals, book } = chatDeps({
+    listOnboardedRooftops: async () => [HONDA, TOYOTA],
+    lookupListingIdentity: async () => {
+      calls.push('lookup');
+      return {
+        status: 'found',
+        identity: {
+          listingId: 'mc-valid-dealer',
+          marketcheckDealerId: '1038994',
+          listingUrl: 'https://www.hondacarsorockhill.com/used/civic',
+        },
+        vehicle: FETCHED_FACTS,
+      };
+    },
+  }, calls);
+
+  const started = await startDealerConversation('shopper-1', {
+    listingId: 'mc-valid-dealer',
+    listingUrl: TOYOTA_VDP,
+    vehicle: LYING_VEHICLE,
+  }, deps);
+
+  assert.equal(started.match.network, 'in_network');
+  assert.equal(started.match.method, 'marketcheck_dealer_id');
+  assert.equal(started.match.rooftop.id, HONDA.id);
+  assert.equal(started.deal.vehicle.year, 2021);
+  assert.equal(started.deal.vehicle.make, 'Honda');
+  assert.equal(started.deal.vehicle.model, 'Civic');
+  assert.equal(started.deal.vehicle.trim, 'EX');
+  assert.equal(started.deal.vehicle.price, 21950);
+  assert.equal(started.deal.vehicle.miles, 14000);
+  assert.equal(started.deal.vehicle.vin, '1HGCM82633A004352');
+  assert.equal(started.deal.vehicle.city, 'Rock Hill');
+  assert.equal(calls[0], 'lookup');
+  assert.equal(calls.indexOf('lookup') < calls.indexOf('consume_credit_atomic'), true);
+  assert.equal(deals.rows.length, 1);
+  const stored = deals.rows[0]?.vehicle as { price?: number; make?: string };
+  assert.equal(stored.price, 21950);
+  assert.equal(stored.make, 'Honda');
+  assert.equal(book.vdpMatches[0]?.url_domain, 'hondacarsorockhill.com');
+  assert.equal(JSON.stringify(book.vdpMatches).includes('toyotarockhill'), false);
+});
+
+test('a cached in-network identity still takes car facts from a fresh listing read', async () => {
+  const now = new Date('2026-10-27T18:00:00.000Z');
+  let lookups = 0;
+  let vehicleReads = 0;
+  const rooftops = {
+    listOnboardedRooftops: async () => [HONDA],
+    lookupListingIdentity: async () => {
+      lookups += 1;
+      return {
+        status: 'found' as const,
+        identity: { listingId: 'mc-cached-facts', marketcheckDealerId: '1038994' },
+      };
+    },
+    loadListingVehicle: async () => {
+      vehicleReads += 1;
+      return FETCHED_FACTS;
+    },
+  };
+  await resolveRooftopMatch(
+    { listingId: 'mc-cached-facts', listingUrl: TOYOTA_VDP },
+    rooftops,
+    { nowMs: now.getTime() },
+  );
+  const book = credits(2);
+  const deals = memoryDeals();
+  const started = await startDealerConversation('shopper-cached', {
+    listingId: 'mc-cached-facts',
+    listingUrl: TOYOTA_VDP,
+    vehicle: LYING_VEHICLE,
+  }, {
+    deals,
+    lifecycle: createMemoryLifecycleRepository(),
+    now,
+    live: false,
+    supabase: book as unknown as DealDeps['supabase'],
+    rooftops,
+  });
+
+  assert.equal(lookups, 1);
+  assert.equal(vehicleReads, 1);
+  assert.equal(started.match.rooftop.id, HONDA.id);
+  assert.equal(started.deal.vehicle.price, 21950);
+  assert.equal(started.deal.vehicle.model, 'Civic');
+  assert.equal(book.spends.length, 1);
+});
+
+test('a found off-network dealer id cannot be pulled in-network by a client URL', async () => {
+  const calls: string[] = [];
+  const { deps, deals } = chatDeps({
+    listOnboardedRooftops: async () => [TOYOTA],
+    lookupListingIdentity: async () => {
+      calls.push('lookup');
+      return {
+        status: 'found',
+        identity: {
+          listingId: 'mc-other-dealer',
+          marketcheckDealerId: '999000',
+          dealerWebsite: 'https://independent.example',
+        },
+      };
+    },
+  }, calls);
+
+  await expectOffNetwork(
+    () => startDealerConversation('shopper-1', {
+      listingId: 'mc-other-dealer',
+      listingUrl: TOYOTA_VDP,
+      vehicle: VEHICLE,
+    }, deps),
+    calls,
+  );
+  assert.equal(deals.rows.length, 0);
+});
+
+test('MarketCheck listing facts map year, price, vin, and miles and drop the dealer name', () => {
+  const facts = vehicleFactsFromMarketCheckListing({
+    id: 'mc-raw',
+    vin: '1hgcm82633a004352',
+    price: 21950,
+    msrp: 25000,
+    miles: 14000,
+    dom: 12,
+    inventory_type: 'used',
+    build: { year: 2021, make: 'Honda', model: 'Civic', trim: 'EX', body_type: 'Sedan' },
+    dealer: {
+      id: 1038994,
+      website: 'https://www.hondacarsorockhill.com',
+      city: 'Rock Hill',
+      state: 'SC',
+    },
+    media: { primary_photo_url: 'https://cdn.example/civic.jpg' },
+  });
+  assert.deepEqual(facts, {
+    year: 2021,
+    make: 'Honda',
+    model: 'Civic',
+    trim: 'EX',
+    price: 21950,
+    msrp: 25000,
+    miles: 14000,
+    bodyType: 'Sedan',
+    city: 'Rock Hill',
+    state: 'SC',
+    daysOnMarket: 12,
+    vin: '1HGCM82633A004352',
+    condition: 'used',
+    thumbnailUrl: 'https://cdn.example/civic.jpg',
+  });
+  assert.equal(vehicleFactsFromMarketCheckListing(null), null);
+});
+
+test('listings/network ignores listingUrl and both chat routes use the shared matcher', () => {
+  const network = readFileSync(join(HERE, 'vdp-ctas.ts'), 'utf8');
+  const deals = readFileSync(join(HERE, '../../app/api/consumer/deals/route.ts'), 'utf8');
+  const keys = readFileSync(join(HERE, '../../app/api/consumer/keys/conversation/route.ts'), 'utf8');
+  assert.match(network, /matchOnboardedRooftop\(looked\.identity, rooftops\)/);
+  assert.equal(network.includes('mergeListingIdentity'), false);
+  assert.match(network, /The client listing URL is not identity/);
+  assert.match(deals, /startDealerConversation/);
+  assert.match(keys, /startDealerConversation/);
 });

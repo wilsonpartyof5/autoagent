@@ -629,8 +629,11 @@ test('listing identity stays cached 15 minutes when in network and 6 hours when 
       return { status: 'unavailable', reason: 'not_found' };
     },
   };
-  await resolveRooftopMatch({ listingId: 'mc-missing' }, missing, { nowMs: t0 });
-  await resolveRooftopMatch({ listingId: 'mc-missing' }, missing, { nowMs: t0 + 60_000 });
+  const clientUrl = { listingUrl: 'https://www.hondacarsofcrockhill.com/inventory/used/1' };
+  const missed = await resolveRooftopMatch({ listingId: 'mc-missing', ...clientUrl }, missing, { nowMs: t0 });
+  const missedAgain = await resolveRooftopMatch({ listingId: 'mc-missing', ...clientUrl }, missing, { nowMs: t0 + 60_000 });
+  assert.equal(missed.matched, false);
+  assert.equal(missedAgain.matched, false);
   assert.equal(misses, 1);
 
   let errors = 0;
@@ -641,9 +644,24 @@ test('listing identity stays cached 15 minutes when in network and 6 hours when 
       return { status: 'unavailable', reason: 'error' };
     },
   };
-  await resolveRooftopMatch({ listingId: 'mc-error' }, broken, { nowMs: t0 });
-  await resolveRooftopMatch({ listingId: 'mc-error' }, broken, { nowMs: t0 + 1_000 });
+  const errored = await resolveRooftopMatch({ listingId: 'mc-error', ...clientUrl }, broken, { nowMs: t0 });
+  const erroredAgain = await resolveRooftopMatch({ listingId: 'mc-error', ...clientUrl }, broken, { nowMs: t0 + 1_000 });
+  assert.equal(errored.matched, false);
+  assert.equal(erroredAgain.matched, false);
   assert.equal(errors, 2);
+
+  const exploded = await resolveRooftopMatch(
+    { listingId: 'mc-throw', ...clientUrl },
+    {
+      listOnboardedRooftops: async () => [HONDA],
+      lookupListingIdentity: async () => {
+        throw new Error('socket hang up');
+      },
+    },
+    { nowMs: t0 },
+  );
+  assert.equal(exploded.matched, false);
+  assert.equal(exploded.network, 'off_network');
 });
 
 async function requireOff(rooftops: RooftopDirectory, nowMs: number) {
