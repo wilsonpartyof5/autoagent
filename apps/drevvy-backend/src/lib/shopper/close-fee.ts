@@ -56,6 +56,26 @@ export async function recordDealerCloseFee(
   return { recorded: false, alreadyRecorded: false };
 }
 
+export async function matchMethodForDeal(
+  supabase: SupabaseClient,
+  dealId: string,
+): Promise<string | null> {
+  const { data, error } = await supabase
+    .from('shopper_dealer_conversations')
+    .select('match_method')
+    .eq('deal_id', dealId)
+    .maybeSingle();
+  if (error) {
+    console.error(JSON.stringify({
+      event: 'close_fee_match_method_lookup_failed',
+      dealId,
+      message: error.message,
+    }));
+    return null;
+  }
+  return typeof data?.match_method === 'string' ? data.match_method : null;
+}
+
 export async function rooftopIdForDeal(
   supabase: SupabaseClient,
   dealId: string,

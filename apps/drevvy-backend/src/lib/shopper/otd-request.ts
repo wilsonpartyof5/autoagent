@@ -22,6 +22,7 @@ import {
   recordSubmittedAnalyticsSafely,
   type OtdAnalytics,
 } from './otd-analytics';
+import { qaShopperIsActive } from './qa-shopper';
 import { readListingIdentityBody } from './vdp-ctas';
 
 export type OffNetworkOtdRequest = {
@@ -128,8 +129,16 @@ export async function requestOffNetworkOtd(
     analytics?: OtdAnalytics;
     rateLimitStore?: RateLimitStore;
     rateLimitEnv?: NodeJS.ProcessEnv;
+    qaEnv?: NodeJS.ProcessEnv;
   },
 ): Promise<OtdRequestResult> {
+  if (qaShopperIsActive(userId, deps.qaEnv)) {
+    throw new ShopperDealError(
+      'This shopper cannot request an out-the-door number from a dealership.',
+      409,
+      'qa_shopper',
+    );
+  }
   const identity = readListingIdentityBody(body);
   const listingId = identity.listingId;
   if (!listingId || !isShopperListingId(listingId)) {

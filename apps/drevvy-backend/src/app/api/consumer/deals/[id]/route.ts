@@ -1,11 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-import { getShopperCar, removeShopperCar, shopperDeps } from '@/lib/shopper/deal-actions';
-import { shopperDealErrorResponse } from '@/lib/shopper/deals';
+import {
+  getShopperCar,
+  readHiddenBody,
+  readRequestJson,
+  removeShopperCar,
+  setShopperDealHidden,
+  shopperDeps,
+} from '@/lib/shopper/deal-actions';
+import { shopperDealErrorResponse, shopperPrivateError, shopperPrivateJson } from '@/lib/shopper/deals';
 import { requireShopperAuth } from '@/lib/shopper/session';
 
 /**
  * GET /api/consumer/deals/[id]
+ * PATCH /api/consumer/deals/[id]
  * DELETE /api/consumer/deals/[id]
  *
  * Returns one deal owned by the signed-in shopper. Another shopper's deal
@@ -30,9 +38,25 @@ export async function GET(
     const { id } = await params;
     const deps = await shopperDeps(auth.userId);
     const data = await getShopperCar(auth.userId, id, deps);
-    return NextResponse.json({ success: true, data });
+    return shopperPrivateJson({ success: true, data });
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return shopperPrivateError(error);
+  }
+}
+
+export async function PATCH(
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> },
+) {
+  try {
+    const auth = await requireShopperAuth(request);
+    const { id } = await params;
+    const hidden = readHiddenBody(await readRequestJson(request));
+    const deps = await shopperDeps(auth.userId);
+    const result = await setShopperDealHidden(auth.userId, id, hidden, deps);
+    return shopperPrivateJson({ success: true, data: result });
+  } catch (error) {
+    return shopperPrivateError(error);
   }
 }
 

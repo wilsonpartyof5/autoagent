@@ -22,7 +22,8 @@ export type VehicleSnapshot = {
   year: number;
   make: string;
   model: string;
-  price: number;
+  /** Absent only when a QA lookup had year, make, and model and no price. */
+  price?: number;
   trim?: string;
   msrp?: number;
   miles?: number;
@@ -56,6 +57,8 @@ export type ShopperDealRow = {
   vehicle: unknown;
   createdAt: string;
   updatedAt: string;
+  /** Set when the shopper hid the deal. Absent means the column was not read. */
+  shopperHiddenAt?: string | null;
 };
 
 export type NewShopperDeal = {
@@ -69,10 +72,14 @@ export type NewShopperDeal = {
 export interface ShopperDealRepository {
   findOpen(consumerUserId: string, listingId: string): Promise<ShopperDealRow | null>;
   insert(deal: NewShopperDeal): Promise<ShopperDealRow>;
-  list(consumerUserId: string): Promise<ShopperDealRow[]>;
+  list(consumerUserId: string, options?: { includeHidden?: boolean }): Promise<ShopperDealRow[]>;
   get(consumerUserId: string, dealId: string): Promise<ShopperDealRow | null>;
   close(consumerUserId: string, dealId: string): Promise<ShopperDealRow | null>;
   discard(consumerUserId: string, dealId: string): Promise<void>;
+  /** Sets status to accepted. Already-accepted rows are returned unchanged. */
+  accept?(consumerUserId: string, dealId: string): Promise<ShopperDealRow | null>;
+  /** Sets or clears shopper_hidden_at. Status stays as it is. */
+  setHidden?(consumerUserId: string, dealId: string, hiddenAt: string | null): Promise<ShopperDealRow | null>;
 }
 
 export class ShopperDealError extends Error {
@@ -140,10 +147,10 @@ export function readCreateDealInput(body: unknown): { listingId: unknown; vehicl
 
 export async function provisionShopperDeal(
   repo: ShopperDealRepository,
-  input: { consumerUserId: string; listingId: unknown; vehicle: unknown },
+  input: { consumerUserId: string; listingId: unknown; vehicle: unknown; unpricedSnapshot?: boolean },
 ): Promise<{ deal: ShopperDeal; created: boolean }> {
   const listingId = parseListingId(input.listingId);
-  const vehicle = parseVehicleSnapshot(input.vehicle, 'request');
+  const vehicle = parseVehicleSnapshot(input.vehicle, input.unpricedSnapshot ? 'listing_lookup' : 'request');
   const existing = await repo.findOpen(input.consumerUserId, listingId);
   if (existing) return { deal: toShopperDeal(existing), created: false };
 
@@ -175,9 +182,11 @@ export async function createShopperDeal(
 export async function listShopperDeals(
   repo: ShopperDealRepository,
   consumerUserId: string,
+  options?: { includeHidden?: boolean },
 ): Promise<ShopperDeal[]> {
-  const rows = await repo.list(consumerUserId);
-  return rows.map((row) => toShopperDeal(row));
+  const rows = await repo.list(consumerUserId, options);
+  const visible = options?.includeHidden ? rows : rows.filter((row) => !row.shopperHiddenAt);
+  return visible.map((row) => toShopperDeal(row));
 }
 
 export async function getShopperDeal(
@@ -207,6 +216,19 @@ export function toShopperDeal(row: ShopperDealRow): ShopperDeal {
   };
   assertNoDealerIdentity(deal);
   return deal;
+}
+
+const SHOPPER_PRIVATE_NO_STORE = { 'Cache-Control': 'private, no-store' };
+
+/** Deal JSON that must not be stored by a shared cache. */
+export function shopperPrivateJson(body: unknown, status = 200): NextResponse {
+  return NextResponse.json(body, { status, headers: SHOPPER_PRIVATE_NO_STORE });
+}
+
+export function shopperPrivateError(error: unknown): NextResponse {
+  const response = shopperDealErrorResponse(error);
+  response.headers.set('Cache-Control', 'private, no-store');
+  return response;
 }
 
 export function shopperDealErrorResponse(error: unknown): NextResponse {
@@ -240,7 +262,7 @@ function parseListingId(value: unknown): string {
   return value;
 }
 
-function parseVehicleSnapshot(value: unknown, source: 'request' | 'stored'): VehicleSnapshot {
+function parseVehicleSnapshot(value: unknown, source: 'request' | 'stored' | 'listing_lookup'): VehicleSnapshot {
   const fail = (message: string): never => {
     throw new ShopperDealError(
       message,
@@ -256,7 +278,8 @@ function parseVehicleSnapshot(value: unknown, source: 'request' | 'stored'): Veh
   const make = requiredText(record.make, 40);
   const model = requiredText(record.model, 60);
   const price = requiredInt(record.price, 0, 10_000_000);
-  if (year == null || make == null || model == null || price == null) {
+  const priceRequired = source === 'request';
+  if (year == null || make == null || model == null || (priceRequired && price == null)) {
     throw new ShopperDealError(
       source === 'request' ? 'Vehicle year, make, model, and price are required.' : 'This deal could not be read.',
       source === 'request' ? 400 : 500,
@@ -264,7 +287,8 @@ function parseVehicleSnapshot(value: unknown, source: 'request' | 'stored'): Veh
     );
   }
 
-  const snapshot: VehicleSnapshot = { year, make, model, price };
+  const snapshot: VehicleSnapshot = { year, make, model };
+  if (price != null) snapshot.price = price;
   const trim = optionalText(record.trim, 60);
   const bodyType = optionalText(record.bodyType, 40);
   const city = optionalText(record.city, 80);

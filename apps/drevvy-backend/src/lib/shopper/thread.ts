@@ -9,6 +9,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { shopperFirstNameOnly } from '@/lib/dealer/rooftop-match';
 import { ShopperDealError } from './deals';
+import { qaShopperIsActive } from './qa-shopper';
 import {
   enforceShopperMessageLimit,
   enforceShopperReadLimit,
@@ -16,6 +17,19 @@ import {
 } from './thread-rate-limit';
 
 const MESSAGE_LIMIT = 2000;
+
+const THREAD_AUTHORS = ['drevvy', 'shopper', 'salesperson'] as const;
+const THREAD_KINDS = ['chat', 'opener', 'numbers'] as const;
+
+/**
+ * shopper_dealer_messages allows drevvy, shopper, and salesperson, and
+ * chat, opener, and numbers. A system line needs an author or kind the
+ * check constraint does not have, so this stays false.
+ */
+export function threadSupportsSystemLine(): boolean {
+  return (THREAD_AUTHORS as readonly string[]).includes('system')
+    || (THREAD_KINDS as readonly string[]).includes('system');
+}
 
 export type ShopperThreadMessage = {
   id: string;
@@ -39,6 +53,7 @@ type ConversationRow = {
   shopper_first_name: string | null;
   opener: string | null;
   channel: string | null;
+  match_method?: string | null;
 };
 
 function present(row: ConversationRow, messages: ShopperThreadMessage[]): ShopperThread {
@@ -59,7 +74,7 @@ async function ownedConversation(
 ): Promise<ConversationRow> {
   const loaded = await supabase
     .from('shopper_dealer_conversations')
-    .select('deal_id, consumer_user_id, shopper_first_name, opener, channel')
+    .select('deal_id, consumer_user_id, shopper_first_name, opener, channel, match_method')
     .eq('deal_id', dealId)
     .maybeSingle();
   if (loaded.error) {
@@ -142,6 +157,15 @@ export async function postShopperThreadMessage(
   if (!text) throw new ShopperDealError('Write a message first.', 400, 'empty_message');
   if (text.length > MESSAGE_LIMIT) throw new ShopperDealError('That message is too long.', 400, 'message_too_long');
   const row = await ownedConversation(supabase, userId, dealId);
+  // An active QA shopper does not post onto a real rooftop thread. Nothing
+  // is inserted, so the desk does not see a new shopper line.
+  if (qaShopperIsActive(userId, limits?.env) && row.match_method !== 'qa_allowlist') {
+    throw new ShopperDealError(
+      'This conversation stays with the dealership.',
+      409,
+      'qa_shopper_real_thread',
+    );
+  }
   await enforceShopperMessageLimit({
     userId,
     dealId,

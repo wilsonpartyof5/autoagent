@@ -1,4 +1,5 @@
 import { ShopperDealError, isShopperListingId } from './deals';
+import { qaShopperDecision } from './qa-shopper';
 import {
   type ListingIdentityLookup,
   type RooftopDirectory,
@@ -100,8 +101,26 @@ export function readListingIdentityBody(body: unknown): ListingDealerIdentity {
 export async function resolveVdpCtas(
   body: unknown,
   deps: NetworkLookupDeps,
+  options?: { userId?: string; env?: NodeJS.ProcessEnv },
 ): Promise<ShopperNetworkLookup> {
   const request = readListingIdentityBody(body);
+  const normal = await classifyListingNetwork(request, deps);
+  const decision = options?.userId
+    ? qaShopperDecision(options.userId, request.listingId, options.env)
+    : 'off';
+  if (decision === 'allow' && request.listingId) {
+    return { state: 'in_network', ctas: [MARKET_INTEL, CONVERSATION] };
+  }
+  if (decision === 'block_real' && normal.state === 'in_network') {
+    return { state: 'off_network', ctas: [MARKET_INTEL, OTD_REQUEST] };
+  }
+  return normal;
+}
+
+async function classifyListingNetwork(
+  request: ListingDealerIdentity,
+  deps: NetworkLookupDeps,
+): Promise<ShopperNetworkLookup> {
   if (!request.listingId) return closedNetwork('unknown');
 
   let looked: ListingIdentityLookup;

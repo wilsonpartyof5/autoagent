@@ -49,7 +49,8 @@ import {
   type PresentedDeal,
 } from './lifecycle';
 import { getLifecycleRepository, type LifecycleRepository } from './lifecycle-store';
-import { closeFeeForPurchase, recordDealerCloseFee, rooftopIdForDeal } from './close-fee';
+import { closeFeeForPurchase, matchMethodForDeal, recordDealerCloseFee, rooftopIdForDeal } from './close-fee';
+import { threadSupportsSystemLine } from './thread';
 import { shouldRefundCredit } from './quota';
 import {
   checkCanAddCar,
@@ -128,6 +129,8 @@ export async function addShopperCar(
     zip?: unknown;
     vdpMatchId?: string | null;
     rooftopId?: string | null;
+    /** QA lookup with year, make, and model and no fetched price. */
+    unpricedSnapshot?: boolean;
   },
   deps: DealDeps,
 ): Promise<{ deal: PresentedDeal; credits: CreditSummary }> {
@@ -165,6 +168,7 @@ export async function addShopperCar(
     consumerUserId: userId,
     listingId: input.listingId,
     vehicle: input.vehicle,
+    unpricedSnapshot: input.unpricedSnapshot,
   });
   await chargeDeal(supabase, userId, provisioned.deal.id, provisioned.created, deps, input.vdpMatchId);
 
@@ -191,10 +195,11 @@ export async function addShopperCar(
 export async function listShopperCars(
   userId: string,
   deps: DealDeps,
+  options?: { includeHidden?: boolean },
 ): Promise<{ deals: PresentedDeal[]; credits: CreditSummary }> {
   const supabase = getAdminClient(deps);
   const [deals, records] = await Promise.all([
-    listShopperDeals(deps.deals, userId),
+    listShopperDeals(deps.deals, userId, options),
     deps.lifecycle.listForShopper(userId),
   ]);
   const notices = deps.trimNotice
@@ -237,6 +242,72 @@ export async function removeShopperCar(
     credits: await creditSummaryFor(supabase, userId),
     refunded: false,
   };
+}
+
+/**
+ * Owner accepts the deal. Status becomes `accepted`. A second call returns
+ * the same row. The $300 close fee stays on outcome bought. The thread
+ * table has no system author or kind, so no thread line is written.
+ */
+export async function acceptShopperDeal(
+  userId: string,
+  dealId: string,
+  deps: DealDeps,
+): Promise<PresentedDeal> {
+  const deal = await requireDeal(userId, dealId, deps);
+  if (deal.status === 'closed') {
+    throw new ShopperDealError('This deal is closed.', 409, 'deal_closed');
+  }
+  let current = deal;
+  if (deal.status !== 'accepted') {
+    if (!deps.deals.accept) {
+      throw new ShopperDealError('Drevvy could not save this deal.', 500, 'storage_failed');
+    }
+    const row = await deps.deals.accept(userId, deal.id);
+    if (!row || row.status !== 'accepted') {
+      throw new ShopperDealError('Drevvy could not save this acceptance.', 500, 'storage_failed');
+    }
+    current = toShopperDeal(row);
+  }
+  if (threadSupportsSystemLine()) {
+    console.info(JSON.stringify({ event: 'accept_system_line_unwired', dealId: current.id }));
+  }
+  const record = await deps.lifecycle.get(userId, current.id);
+  return presentDeal(current, record);
+}
+
+/**
+ * Shopper-side hide. Status, dealer stage, messages, and notifications stay
+ * as they are. hidden true sets shopper_hidden_at. hidden false clears it.
+ */
+export async function setShopperDealHidden(
+  userId: string,
+  dealId: string,
+  hidden: boolean,
+  deps: DealDeps,
+): Promise<{ id: string; hidden: boolean; status: ShopperDeal['status'] }> {
+  const deal = await requireDeal(userId, dealId, deps);
+  if (!deps.deals.setHidden) {
+    throw new ShopperDealError('Drevvy could not save this deal.', 500, 'storage_failed');
+  }
+  const hiddenAt = hidden ? deps.now.toISOString() : null;
+  const row = await deps.deals.setHidden(userId, deal.id, hiddenAt);
+  if (!row) throw new ShopperDealError('Deal not found.', 404, 'not_found');
+  if (row.status !== deal.status) {
+    throw new ShopperDealError('Drevvy could not save this deal.', 500, 'storage_failed');
+  }
+  return { id: row.id, hidden, status: deal.status };
+}
+
+export function readHiddenBody(body: unknown): boolean {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new ShopperDealError('Send hidden true or false.', 400, 'invalid_request');
+  }
+  const hidden = (body as { hidden?: unknown }).hidden;
+  if (hidden !== true && hidden !== false) {
+    throw new ShopperDealError('Send hidden true or false.', 400, 'invalid_request');
+  }
+  return hidden;
 }
 
 export async function similarForDeal(
@@ -310,12 +381,15 @@ export async function answerOutcome(
   await deps.lifecycle.save(answered);
 
   if (input.bought) {
-    const rooftopId = await rooftopIdForDeal(supabase, deal.id);
-    await recordDealerCloseFee(supabase, closeFeeForPurchase({
-      dealId: deal.id,
-      rooftopId,
-      at: answered.outcomeAnsweredAt ?? deps.now.toISOString(),
-    }));
+    const matchMethod = await matchMethodForDeal(supabase, deal.id);
+    if (matchMethod !== 'qa_allowlist') {
+      const rooftopId = await rooftopIdForDeal(supabase, deal.id);
+      await recordDealerCloseFee(supabase, closeFeeForPurchase({
+        dealId: deal.id,
+        rooftopId,
+        at: answered.outcomeAnsweredAt ?? deps.now.toISOString(),
+      }));
+    }
   }
 
   if (answered.endState !== 'open') {
@@ -692,7 +766,7 @@ async function listedPrice(
   try {
     const row = await deps.deals.get(userId, dealId);
     if (!row) return null;
-    return toShopperDeal(row).vehicle.price;
+    return toShopperDeal(row).vehicle.price ?? null;
   } catch (error) {
     console.error(JSON.stringify({
       event: 'shopper_push_vehicle_unreadable',

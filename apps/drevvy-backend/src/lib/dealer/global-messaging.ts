@@ -31,7 +31,7 @@ const MESSAGE_ROW_LIMIT = 5000;
 const PREVIEW_LENGTH = 140;
 const DEAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export const GLOBAL_CONVERSATION_COLUMNS = 'deal_id, rooftop_id, shopper_first_name, opener, created_at, first_reply_at, stated_price_cents, dealer_marked_sold_at, otd_itemized_at';
+export const GLOBAL_CONVERSATION_COLUMNS = 'deal_id, rooftop_id, shopper_first_name, opener, created_at, first_reply_at, stated_price_cents, dealer_marked_sold_at, otd_itemized_at, match_method';
 export const GLOBAL_MESSAGE_COLUMNS = 'id, deal_id, author, body, sent_at';
 export const GLOBAL_DEALERSHIP_COLUMNS = 'id, name';
 export const GLOBAL_DEAL_COLUMNS = 'id, status';
@@ -54,6 +54,8 @@ export type GlobalThreadSummary = {
   stageLabel: string;
   /** No per-user read cursor exists. True when the latest message still needs a salesperson reply. */
   needsReply: boolean;
+  /** True when the conversation was opened with match_method qa_allowlist. */
+  qa: boolean;
 };
 
 export type GlobalThreadDetail = GlobalThreadSummary & {
@@ -90,6 +92,7 @@ export type GlobalConversationSource = {
   dealStatus: string | null;
   endState: string | null;
   bought: boolean | null;
+  matchMethod: string | null;
   messages: GlobalMessageSource[];
 };
 
@@ -103,6 +106,7 @@ type ConversationRow = {
   stated_price_cents: number | null;
   dealer_marked_sold_at: string | null;
   otd_itemized_at: string | null;
+  match_method?: string | null;
 };
 
 type MessageRow = {
@@ -181,6 +185,7 @@ export function projectGlobalThread(source: GlobalConversationSource): GlobalThr
     stage,
     stageLabel: STAGE_LABEL[stage],
     needsReply,
+    qa: source.matchMethod === 'qa_allowlist',
     messages,
   };
 }
@@ -198,6 +203,7 @@ export function projectGlobalThreads(sources: readonly GlobalConversationSource[
         stage: detail.stage,
         stageLabel: detail.stageLabel,
         needsReply: detail.needsReply,
+        qa: detail.qa,
       };
       return summary;
     })
@@ -246,6 +252,7 @@ export function toGlobalSources(input: {
         dealStatus: deals.get(row.deal_id) ?? null,
         endState: life?.end_state ?? null,
         bought: life?.bought ?? null,
+        matchMethod: typeof row.match_method === 'string' ? row.match_method : null,
         messages: messages.get(row.deal_id) ?? [],
       };
     });

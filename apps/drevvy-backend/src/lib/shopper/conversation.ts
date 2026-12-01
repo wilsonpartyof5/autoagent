@@ -18,6 +18,7 @@ import {
   type RooftopMatch,
 } from '@/lib/dealer/rooftop-match';
 import { recordInNetworkVdpMatch } from '@/lib/dealer/vdp-match';
+import { applyQaShopperOverlay, qaShopperDecision, type QaShopperDecision } from './qa-shopper';
 import {
   ListingCarLimitUnavailable,
   ListingCarRateLimited,
@@ -66,6 +67,8 @@ type ConversationDeps = DealDeps & {
   rooftops: RooftopDirectory;
   rateLimitStore?: RateLimitStore;
   rateLimitEnv?: NodeJS.ProcessEnv;
+  /** Defaults to process.env. Tests pass a private object. */
+  qaEnv?: NodeJS.ProcessEnv;
 };
 
 export async function startDealerConversation(
@@ -108,14 +111,27 @@ export async function startDealerConversation(
           'conversation_unreadable',
         );
       }
+      // A real conversation stays with its dealership. The QA override does
+      // not rewrite match_method, and this returns before a key is spent.
+      const decision = qaShopperDecision(userId, listingId, deps.qaEnv);
+      if (qaMustKeepRealThread(decision, stored)) {
+        throw new ShopperDealError(
+          'This shopper already has a dealer conversation. The QA desk does not replace it.',
+          409,
+          'qa_shopper_has_real_thread',
+        );
+      }
       if (stored.status === 'ready') {
-        const shopperFirstName = await loadShopperFirstName(deps.supabase, userId);
-        const result = await addShopperCar(userId, { ...input, rooftopId: stored.match.rooftop.id }, deps);
-        return {
-          ...result,
-          match: { ...stored.match, opener: inNetworkOpener(shopperFirstName) },
-          shopperFirstName,
-        };
+        const resumeStored = decision === 'off' || stored.match.method === 'qa_allowlist';
+        if (resumeStored) {
+          const shopperFirstName = await loadShopperFirstName(deps.supabase, userId);
+          const result = await addShopperCar(userId, { ...input, rooftopId: stored.match.rooftop.id }, deps);
+          return {
+            ...result,
+            match: { ...stored.match, opener: inNetworkOpener(shopperFirstName) },
+            shopperFirstName,
+          };
+        }
       }
     }
   }
@@ -131,12 +147,23 @@ export async function startDealerConversation(
     }
   }
 
-  const resolved = await inNetworkListing({ listingId }, deps.rooftops, { nowMs }).catch(rethrowListingCap);
-  const match = resolved.match;
-  const vehicle = await vehicleForInNetworkDeal(listingId, resolved, deps.rooftops);
+  let resolved: ResolvedRooftop;
+  try {
+    // listingUrl is not passed. Matching uses the MarketCheck listing only.
+    resolved = await resolveRooftopListing({ listingId }, deps.rooftops, { nowMs });
+  } catch (error) {
+    rethrowListingCap(error);
+  }
+  // The shared listing cache is written inside resolveRooftopListing from the
+  // real identity. The overlay runs after that write and does not call it.
+  const match = applyQaShopperOverlay(userId, listingId, resolved.match, deps.qaEnv);
+  if (!match.matched) throw offNetwork();
+  const vehicle = match.method === 'qa_allowlist'
+    ? await vehicleForQaDeal(listingId, resolved, deps.rooftops)
+    : await vehicleForInNetworkDeal(listingId, resolved, deps.rooftops);
   const shopperFirstName = deps.supabase ? await loadShopperFirstName(deps.supabase, userId) : null;
   const namedMatch = { ...match, opener: inNetworkOpener(shopperFirstName) };
-  const vdpMatchId = deps.supabase && listingId
+  const vdpMatchId = deps.supabase && listingId && match.method !== 'qa_allowlist'
     ? await recordInNetworkVdpMatch(deps.supabase, {
       listingId,
       listingUrl: resolved.listingUrl,
@@ -148,6 +175,7 @@ export async function startDealerConversation(
     vehicle,
     vdpMatchId,
     rooftopId: match.rooftop.id,
+    unpricedSnapshot: match.method === 'qa_allowlist' && !('price' in vehicle),
   }, deps);
   if (deps.supabase && listingId) {
     const wrote = await recordInNetworkConversation(deps.supabase, {
@@ -182,6 +210,35 @@ async function vehicleForInNetworkDeal(
   resolved: { vehicle: ListingVehicleFacts | null; listingFetched: boolean },
   rooftops: RooftopDirectory,
 ): Promise<Record<string, unknown>> {
+  return vehicleSnapshotFromFacts(await loadDealFacts(listingId, resolved, rooftops));
+}
+
+/**
+ * QA glass-desk snapshot. The request body is still not copied.
+ * When the lookup has year, make, model, and price, those fetched facts are
+ * stored, including VIN and thumbnail from the lookup.
+ * When the lookup has no price, only year, make, and model from that lookup
+ * are stored. Client price, VIN, and thumbnail are not advertised facts.
+ * Missing year, make, or model is listing_incomplete, before a key is spent.
+ */
+async function vehicleForQaDeal(
+  listingId: string | null,
+  resolved: { vehicle: ListingVehicleFacts | null; listingFetched: boolean },
+  rooftops: RooftopDirectory,
+): Promise<Record<string, unknown>> {
+  const facts = await loadDealFacts(listingId, resolved, rooftops);
+  if (facts?.year != null && facts.make && facts.model && facts.price != null) {
+    return vehicleSnapshotFromFacts(facts);
+  }
+  if (facts?.year == null || !facts.make || !facts.model) throw listingIncomplete();
+  return { year: facts.year, make: facts.make, model: facts.model };
+}
+
+async function loadDealFacts(
+  listingId: string | null,
+  resolved: { vehicle: ListingVehicleFacts | null; listingFetched: boolean },
+  rooftops: RooftopDirectory,
+): Promise<ListingVehicleFacts | null> {
   let facts = normalizeListingVehicle(resolved.vehicle);
   if (!facts && !resolved.listingFetched && listingId && rooftops.loadListingVehicle) {
     try {
@@ -193,7 +250,7 @@ async function vehicleForInNetworkDeal(
       throw offNetwork();
     }
   }
-  return vehicleSnapshotFromFacts(facts);
+  return facts;
 }
 
 function vehicleSnapshotFromFacts(facts: ListingVehicleFacts | null): Record<string, unknown> {
@@ -297,6 +354,17 @@ async function recordInNetworkConversation(
     shopperFirstName: string | null;
   },
 ): Promise<boolean> {
+  if (input.match.method === 'qa_allowlist') {
+    const existing = await loadStoredInNetworkMatch(supabase, input.dealId);
+    if (existing.status === 'unreadable') return false;
+    if (qaMustKeepRealThread('allow', existing)) {
+      console.error(JSON.stringify({
+        event: 'qa_override_kept_real_thread',
+        dealId: input.dealId,
+      }));
+      return false;
+    }
+  }
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const { error } = await supabase.from('shopper_dealer_conversations').upsert({
       deal_id: input.dealId,
@@ -320,12 +388,25 @@ async function recordInNetworkConversation(
   return false;
 }
 
-const MATCH_METHODS: readonly MatchMethod[] = ['marketcheck_dealer_id', 'listing_url', 'dealer_domain'];
+const MATCH_METHODS: readonly MatchMethod[] = [
+  'marketcheck_dealer_id',
+  'listing_url',
+  'dealer_domain',
+  'qa_allowlist',
+];
 
 type StoredConversation =
   | { status: 'ready'; match: Extract<RooftopMatch, { matched: true }> }
+  | { status: 'row'; matchMethod: string | null }
   | { status: 'missing' }
   | { status: 'unreadable' };
+
+/** An active QA shopper must not replace a stored method other than qa_allowlist. */
+function qaMustKeepRealThread(decision: QaShopperDecision, stored: StoredConversation): boolean {
+  if (decision === 'off' || stored.status === 'missing' || stored.status === 'unreadable') return false;
+  const method = stored.status === 'ready' ? stored.match.method : stored.matchMethod;
+  return method !== 'qa_allowlist';
+}
 
 async function loadStoredInNetworkMatch(
   supabase: SupabaseClient,
@@ -341,9 +422,10 @@ async function loadStoredInNetworkMatch(
     return { status: 'unreadable' };
   }
   if (!data) return { status: 'missing' };
+  const rawMethod = typeof data.match_method === 'string' ? data.match_method : null;
   const rooftopId = typeof data.rooftop_id === 'string' ? data.rooftop_id : '';
   const method = MATCH_METHODS.find((item) => item === data.match_method);
-  if (!rooftopId || !method) return { status: 'missing' };
+  if (!rooftopId || !method) return { status: 'row', matchMethod: rawMethod };
   return {
     status: 'ready',
     match: {

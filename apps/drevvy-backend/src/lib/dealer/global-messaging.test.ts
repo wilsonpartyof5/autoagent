@@ -141,6 +141,7 @@ function countingDeps(overrides: Partial<GlobalMessagingDeps> & Pick<GlobalMessa
 test('global thread projection keeps first name, dealership, preview, and ordered history', () => {
   const rows = sources();
   const north = projectGlobalThread(rows[0] as GlobalConversationSource);
+  assert.equal(north.qa, false);
   assert.equal(north.shopperFirstName, 'Dana');
   assert.equal(north.dealershipName, 'North Motors');
   assert.equal(north.needsReply, true);
@@ -156,6 +157,23 @@ test('global thread projection keeps first name, dealership, preview, and ordere
   assert.equal(listed[0]?.needsReply, false);
   assert.equal(listed[1]?.needsReply, true);
   assertNoSentinels(listed);
+});
+
+test('qa_allowlist threads carry a QA field', () => {
+  const [north] = toGlobalSources({
+    conversations: [{ ...northRow, match_method: 'qa_allowlist' }],
+    dealerships: [{ id: 'roof-north', name: 'North Motors' }],
+    messages: [],
+    deals: [{ id: NORTH, status: 'interested' }],
+    lifecycle: [],
+  });
+  assert.ok(north);
+  const thread = projectGlobalThread(north as GlobalConversationSource);
+  assert.equal(thread.qa, true);
+  assert.equal(thread.shopperFirstName, 'Dana');
+  const desk = readFileSync(join(HERE, '../../components/dealer/global-messaging-desk.tsx'), 'utf8');
+  assert.match(desk, /thread\.qa/);
+  assert.match(desk, />QA</);
 });
 
 test('unauthenticated global messaging is 401 and reads no threads', async () => {
