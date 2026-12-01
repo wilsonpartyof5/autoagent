@@ -217,6 +217,19 @@ export function toShopperDeal(row: ShopperDealRow): ShopperDeal {
   return deal;
 }
 
+const SHOPPER_PRIVATE_NO_STORE = { 'Cache-Control': 'private, no-store' };
+
+/** Deal JSON that must not be stored by a shared cache. */
+export function shopperPrivateJson(body: unknown, status = 200): NextResponse {
+  return NextResponse.json(body, { status, headers: SHOPPER_PRIVATE_NO_STORE });
+}
+
+export function shopperPrivateError(error: unknown): NextResponse {
+  const response = shopperDealErrorResponse(error);
+  response.headers.set('Cache-Control', 'private, no-store');
+  return response;
+}
+
 export function shopperDealErrorResponse(error: unknown): NextResponse {
   if (error instanceof ShopperAuthError) return shopperAuthErrorResponse(error);
   if (error instanceof ShopperDealError) {

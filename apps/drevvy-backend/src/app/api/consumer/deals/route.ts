@@ -5,7 +5,7 @@ import { withListingCarLimits } from '@/lib/marketcheck/listing-car-limit';
 import { discoverClientIp } from '@/lib/public-discover/client-ip';
 import { startDealerConversation } from '@/lib/shopper/conversation';
 import { listShopperCars, readRequestJson, shopperDeps } from '@/lib/shopper/deal-actions';
-import { shopperDealErrorResponse } from '@/lib/shopper/deals';
+import { shopperDealErrorResponse, shopperPrivateError, shopperPrivateJson } from '@/lib/shopper/deals';
 import { requireShopperAuth } from '@/lib/shopper/session';
 import { createAdminClient } from '@/lib/supabase/admin';
 
@@ -50,9 +50,9 @@ export async function GET(request: NextRequest) {
     const includeHidden = request.nextUrl.searchParams.get('includeHidden') === '1'
       || request.nextUrl.searchParams.get('includeHidden') === 'true';
     const result = await listShopperCars(auth.userId, deps, { includeHidden });
-    return NextResponse.json({ success: true, data: result.deals, credits: result.credits });
+    return shopperPrivateJson({ success: true, data: result.deals, credits: result.credits });
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return shopperPrivateError(error);
   }
 }
 

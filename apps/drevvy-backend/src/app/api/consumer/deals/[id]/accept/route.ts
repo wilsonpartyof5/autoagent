@@ -1,7 +1,7 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 
 import { acceptShopperDeal, shopperDeps } from '@/lib/shopper/deal-actions';
-import { shopperDealErrorResponse } from '@/lib/shopper/deals';
+import { shopperPrivateError, shopperPrivateJson } from '@/lib/shopper/deals';
 import { requireShopperAuth } from '@/lib/shopper/session';
 
 /**
@@ -26,8 +26,8 @@ export async function POST(
     const { id } = await params;
     const deps = await shopperDeps(auth.userId);
     const deal = await acceptShopperDeal(auth.userId, id, deps);
-    return NextResponse.json({ success: true, data: deal });
+    return shopperPrivateJson({ success: true, data: deal });
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return shopperPrivateError(error);
   }
 }

@@ -11,6 +11,7 @@ import {
   resetListingIdentityCacheForTests,
 } from '@/lib/dealer/listing-rooftop-cache';
 import { deriveConversationStage } from '@/lib/dealer/live-store';
+import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 import type { OnboardedRooftop, RooftopMatch } from '@/lib/dealer/rooftop-match';
 
 import {
@@ -23,6 +24,7 @@ import {
 import {
   ShopperDealConflict,
   ShopperDealError,
+  shopperPrivateJson,
   type NewShopperDeal,
   type ShopperDealRepository,
   type ShopperDealRow,
@@ -37,8 +39,8 @@ import {
   qaShopperOtdResponse,
   readQaShopperConfig,
 } from './qa-shopper';
+import { postShopperThreadMessage, threadSupportsSystemLine } from './thread';
 import { publicShopperNetwork, resolveVdpCtas } from './vdp-ctas';
-import { threadSupportsSystemLine } from './thread';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = join(HERE, '../../../../../');
@@ -591,6 +593,190 @@ test('PATCH hidden drops the deal from the shopper list and leaves the desk stag
   assert.match(listRoute, /includeHidden/);
 });
 
+test('an allowlisted shopper does not rewrite a real conversation, and the close fee still applies', async () => {
+  const deals = memoryDeals();
+  const inserted = await deals.insert(newDeal('mc-real-thread'));
+  const writes: Array<Record<string, unknown>> = [];
+  const fees: Array<Record<string, unknown>> = [];
+  const spends: unknown[] = [];
+  const existing = {
+    rooftop_id: HONDA.id,
+    match_method: 'marketcheck_dealer_id',
+    opener: 'Dana wants your best itemized out-the-door',
+  };
+  let lookups = 0;
+  const supabase = {
+    from: (table: string) => {
+      if (table === 'shopper_dealer_conversations') {
+        return {
+          upsert: async (data: Record<string, unknown>) => {
+            writes.push(data);
+            return { error: null };
+          },
+          select: () => ({
+            eq: () => ({
+              maybeSingle: async () => ({ data: { ...existing }, error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'dealer_close_fees') {
+        return {
+          insert: async (row: Record<string, unknown>) => {
+            fees.push(row);
+            return { error: null };
+          },
+        };
+      }
+      if (table === 'consumer_profiles') {
+        return {
+          select: () => ({
+            eq: () => ({
+              maybeSingle: async () => ({ data: { first_name: 'Dana Blake' }, error: null }),
+            }),
+          }),
+        };
+      }
+      return {
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: { balance: 2, lifetime_purchased: 2, lifetime_used: 0, lifetime_refunded: 0, user_id: QA_USER },
+              error: null,
+            }),
+          }),
+        }),
+      };
+    },
+    rpc: async (fnName: string, params: unknown) => {
+      spends.push({ fnName, params });
+      return { data: [{ refunded: false, already_refunded: false, new_balance: 2 }], error: null };
+    },
+  };
+  const deps = {
+    deals,
+    lifecycle: createMemoryLifecycleRepository(),
+    now: new Date(NOW),
+    live: false,
+    supabase: supabase as unknown as DealDeps['supabase'],
+    qaEnv: qaEnv(),
+    rooftops: {
+      listOnboardedRooftops: async () => [HONDA],
+      lookupListingIdentity: async () => {
+        lookups += 1;
+        return { status: 'found' as const, identity: { listingId: 'mc-real-thread', marketcheckDealerId: '1038994' } };
+      },
+    },
+  };
+  await assert.rejects(
+    () => startDealerConversation(QA_USER, { listingId: 'mc-real-thread', vehicle: VEHICLE }, deps),
+    (error: unknown) => error instanceof ShopperDealError && error.code === 'qa_shopper_has_real_thread',
+  );
+  assert.equal(writes.length, 0);
+  assert.equal(spends.length, 0);
+  assert.equal(lookups, 0);
+  assert.equal(existing.match_method, 'marketcheck_dealer_id');
+
+  await answerOutcome(QA_USER, inserted.id, { bought: true, finalPrice: 30000 }, deps);
+  assert.equal(fees.length, 1);
+  assert.equal(fees[0]?.amount_cents, 30000);
+  assert.equal(existing.match_method, 'marketcheck_dealer_id');
+});
+
+test('an active QA shopper cannot post on a real rooftop thread', async () => {
+  const inserts: Array<Record<string, unknown>> = [];
+  const messages: Array<Record<string, unknown>> = [];
+  function client(method: string) {
+    return {
+      from(table: string) {
+        if (table === 'shopper_dealer_conversations') {
+          return {
+            select() {
+              return {
+                eq() {
+                  return {
+                    async maybeSingle() {
+                      return {
+                        data: {
+                          deal_id: '22222222-2222-4222-8222-222222222222',
+                          consumer_user_id: QA_USER,
+                          shopper_first_name: 'Dana Blake',
+                          opener: 'Dana wants your best itemized out-the-door',
+                          channel: 'in_app_message',
+                          match_method: method,
+                        },
+                        error: null,
+                      };
+                    },
+                  };
+                },
+              };
+            },
+          };
+        }
+        return {
+          select() {
+            return { eq: () => Promise.resolve({ data: messages.map((row) => ({ ...row })), error: null }) };
+          },
+          async insert(data: Record<string, unknown>) {
+            inserts.push(data);
+            messages.push({ id: 'shopper-1', ...data });
+            return { error: null };
+          },
+        };
+      },
+    };
+  }
+  await assert.rejects(
+    () => postShopperThreadMessage(
+      client('marketcheck_dealer_id') as never,
+      QA_USER,
+      '22222222-2222-4222-8222-222222222222',
+      'Is the car still there?',
+      new Date(NOW),
+      { env: qaEnv(), store: new MemoryRateLimitStore() },
+    ),
+    (error: unknown) => error instanceof ShopperDealError && error.code === 'qa_shopper_real_thread',
+  );
+  assert.equal(inserts.length, 0);
+  assert.equal(messages.length, 0);
+
+  const posted = await postShopperThreadMessage(
+    client('qa_allowlist') as never,
+    QA_USER,
+    '22222222-2222-4222-8222-222222222222',
+    'Is the car still there?',
+    new Date(NOW),
+    { env: qaEnv(), store: new MemoryRateLimitStore() },
+  );
+  assert.equal(posted.messages.some((message) => message.body === 'Is the car still there?'), true);
+  assert.equal(inserts.length, 1);
+  assert.equal(inserts[0]?.author, 'shopper');
+});
+
+test('accept, hide, and deal reads are private and not stored', async () => {
+  const ok = shopperPrivateJson({ success: true });
+  assert.equal(ok.headers.get('cache-control'), 'private, no-store');
+  const { GET: listDeals } = await import('@/app/api/consumer/deals/route');
+  const { GET: readDeal, PATCH: hideDeal } = await import('@/app/api/consumer/deals/[id]/route');
+  const { POST: acceptDeal } = await import('@/app/api/consumer/deals/[id]/accept/route');
+  const list = await listDeals(new Request('https://shop.example/api/consumer/deals') as never);
+  const one = await readDeal(new Request('https://shop.example/api/consumer/deals/x') as never, { params: Promise.resolve({ id: 'x' }) });
+  const hidden = await hideDeal(new Request('https://shop.example/api/consumer/deals/x', { method: 'PATCH' }) as never, { params: Promise.resolve({ id: 'x' }) });
+  const accepted = await acceptDeal(new Request('https://shop.example/api/consumer/deals/x/accept', { method: 'POST' }) as never, { params: Promise.resolve({ id: 'x' }) });
+  for (const response of [list, one, hidden, accepted]) {
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  }
+  const listSource = readFileSync(join(HERE, '../../app/api/consumer/deals/route.ts'), 'utf8');
+  const dealSource = readFileSync(join(HERE, '../../app/api/consumer/deals/[id]/route.ts'), 'utf8');
+  const acceptSource = readFileSync(join(HERE, '../../app/api/consumer/deals/[id]/accept/route.ts'), 'utf8');
+  assert.match(listSource, /shopperPrivateJson\(\{ success: true, data: result\.deals/);
+  assert.match(dealSource, /shopperPrivateJson\(\{ success: true, data \}\)/);
+  assert.match(dealSource, /shopperPrivateJson\(\{ success: true, data: result \}\)/);
+  assert.match(acceptSource, /shopperPrivateJson\(\{ success: true, data: deal \}\)/);
+});
+
 test('the SQL files are manual, idempotent, and still allow the existing match methods', () => {
   const matchSql = readFileSync(join(REPO, 'supabase/held/qa_allowlist_match_method.sql'), 'utf8');
   const hideSql = readFileSync(join(REPO, 'supabase/held/shopper_deal_hidden_at.sql'), 'utf8');
@@ -609,6 +795,11 @@ test('the SQL files are manual, idempotent, and still allow the existing match m
     assert.match(matchSql, new RegExp(method));
   }
   assert.match(matchSql, /drop constraint if exists shopper_dealer_conversations_match_method_check/);
+  const executable = matchSql.replace(/--.*$/gm, '');
+  const begin = executable.indexOf('begin;');
+  const drop = executable.indexOf('drop constraint if exists shopper_dealer_conversations_match_method_check');
+  const commit = executable.indexOf('commit;');
+  assert.ok(begin >= 0 && begin < drop && drop < commit);
   assert.match(hideSql, /shopper_hidden_at timestamptz/);
   assert.match(hideSql, /add column if not exists/);
   const workflow = readFileSync(join(REPO, '.github/workflows/ci.yml'), 'utf8');

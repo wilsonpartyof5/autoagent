@@ -10,6 +10,8 @@ The shopper override stays off until all three variables are set on the backend.
 
 `DREVVY_QA_GLASS_DESK` must be the character `1`. `DREVVY_QA_ROOFTOP_ID` is one uuid. `DREVVY_QA_SHOPPER_IDS` is a comma-separated uuid list. The user id is the one `auth.getUser` returns.
 
+Allowlist only fresh test accounts with no existing real conversations. If that shopper already has a `shopper_dealer_conversations` row whose `match_method` is not `qa_allowlist`, starting the chat returns `409 qa_shopper_has_real_thread` before a key is spent and does not change the row. Posting on that thread returns `409 qa_shopper_real_thread`, writes no message, and does not notify the rooftop. The stored method stays, so a bought outcome still records the close fee.
+
 These SQL files are held in `supabase/held`. They are not migrations. Do not move them into `supabase/migrations`. Files there can be applied on merge. Do not apply these until Security and DW approve:
 
 - `supabase/held/qa_allowlist_match_method.sql`

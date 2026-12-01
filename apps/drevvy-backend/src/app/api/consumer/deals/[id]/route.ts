@@ -8,7 +8,7 @@ import {
   setShopperDealHidden,
   shopperDeps,
 } from '@/lib/shopper/deal-actions';
-import { shopperDealErrorResponse } from '@/lib/shopper/deals';
+import { shopperDealErrorResponse, shopperPrivateError, shopperPrivateJson } from '@/lib/shopper/deals';
 import { requireShopperAuth } from '@/lib/shopper/session';
 
 /**
@@ -38,9 +38,9 @@ export async function GET(
     const { id } = await params;
     const deps = await shopperDeps(auth.userId);
     const data = await getShopperCar(auth.userId, id, deps);
-    return NextResponse.json({ success: true, data });
+    return shopperPrivateJson({ success: true, data });
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return shopperPrivateError(error);
   }
 }
 
@@ -54,9 +54,9 @@ export async function PATCH(
     const hidden = readHiddenBody(await readRequestJson(request));
     const deps = await shopperDeps(auth.userId);
     const result = await setShopperDealHidden(auth.userId, id, hidden, deps);
-    return NextResponse.json({ success: true, data: result });
+    return shopperPrivateJson({ success: true, data: result });
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return shopperPrivateError(error);
   }
 }
 

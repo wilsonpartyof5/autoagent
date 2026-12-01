@@ -7,8 +7,10 @@
 -- dealer_domain. The original inline check is named
 -- shopper_dealer_conversations_match_method_check by Postgres.
 --
--- Read-only pre-check, then an idempotent drop and re-add, then a verify.
--- Rollback is commented at the bottom and is not executed.
+-- Read-only pre-check, then an idempotent drop and re-add inside one
+-- transaction, then a verify. Rollback is commented at the bottom and is
+-- not executed. The drop and the new check commit together, so a failure
+-- cannot leave match_method unconstrained.
 
 -- Pre-check (read-only).
 do $$
@@ -45,6 +47,8 @@ begin
   end if;
 end $$;
 
+begin;
+
 alter table public.shopper_dealer_conversations
   drop constraint if exists shopper_dealer_conversations_match_method_check;
 
@@ -57,7 +61,7 @@ alter table public.shopper_dealer_conversations
     'qa_allowlist'
   ));
 
--- Verify.
+-- Verify inside the same transaction. A failure rolls back the drop.
 do $$
 declare
   constraint_def text;
@@ -76,6 +80,8 @@ begin
     raise exception 'verify failed: match_method check is %', coalesce(constraint_def, 'missing');
   end if;
 end $$;
+
+commit;
 
 -- Rollback (do not run as part of this migration).
 -- Fails while any row still uses qa_allowlist.
