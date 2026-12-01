@@ -26,6 +26,7 @@ export type AnalyticsMatchMethod = 'exact_url' | 'domain' | 'dealer_map' | 'none
 export function analyticsMatchMethod(method: MatchMethod): AnalyticsMatchMethod {
   if (method === 'listing_url') return 'exact_url';
   if (method === 'dealer_domain') return 'domain';
+  if (method === 'qa_allowlist') return 'none';
   return 'dealer_map';
 }
 
@@ -42,6 +43,7 @@ export async function recordInNetworkVdpMatch(
     match: Extract<RooftopMatch, { matched: true }>;
   },
 ): Promise<string | null> {
+  if (input.match.method === 'qa_allowlist') return null;
   const row = {
     listing_id: input.listingId,
     url_hash: vdpUrlHash(input.listingUrl, input.listingId),

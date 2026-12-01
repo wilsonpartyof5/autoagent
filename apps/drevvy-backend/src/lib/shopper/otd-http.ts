@@ -10,6 +10,7 @@ import {
   requestOffNetworkOtd,
   supabaseOtdRequestRepository,
 } from '@/lib/shopper/otd-request';
+import { qaShopperOtdResponse } from '@/lib/shopper/qa-shopper';
 import { requireShopperAuth } from '@/lib/shopper/session';
 import { createAdminClient } from '@/lib/supabase/admin';
 
@@ -18,6 +19,8 @@ export async function postConsumerOtdRequest(
   listingIdFromPath?: string,
 ): Promise<NextResponse> {
   const auth = await requireShopperAuth(request);
+  const blocked = qaShopperOtdResponse(auth.userId);
+  if (blocked) return blocked;
   const body = otdRequestBodyFromHttp(await readRequestJson(request), listingIdFromPath);
   const supabase = createAdminClient();
   const result = await withListingCarLimits(

@@ -40,7 +40,10 @@ export function GlobalThreadListView({
             <div className="av">{thread.shopperFirstName.slice(0, 1)}</div>
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                <b>{thread.shopperFirstName}</b>
+                <b>
+                  {thread.shopperFirstName}
+                  {thread.qa ? <span className="chip" style={{ marginLeft: 8 }}>QA</span> : null}
+                </b>
                 <span className="mut">{formatStamp(thread.lastMessageAt)}</span>
               </div>
               <div className="mut">{thread.dealershipName}</div>
@@ -75,7 +78,10 @@ export function GlobalThreadDetailView({ thread }: { thread: GlobalThreadDetail 
     <section className="g card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
       <div>
         <Link href="/dealer/global" className="mut">Global messaging</Link>
-        <div className="h1" style={{ marginTop: 8 }}>{thread.shopperFirstName}</div>
+        <div className="h1" style={{ marginTop: 8 }}>
+          {thread.shopperFirstName}
+          {thread.qa ? <span className="chip" style={{ marginLeft: 8 }}>QA</span> : null}
+        </div>
         <p className="mut" style={{ marginTop: 4 }}>
           {thread.dealershipName} · {stateLabel(thread)}
         </p>

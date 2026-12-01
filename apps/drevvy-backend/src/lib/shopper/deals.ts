@@ -56,6 +56,8 @@ export type ShopperDealRow = {
   vehicle: unknown;
   createdAt: string;
   updatedAt: string;
+  /** Set when the shopper hid the deal. Absent means the column was not read. */
+  shopperHiddenAt?: string | null;
 };
 
 export type NewShopperDeal = {
@@ -69,10 +71,14 @@ export type NewShopperDeal = {
 export interface ShopperDealRepository {
   findOpen(consumerUserId: string, listingId: string): Promise<ShopperDealRow | null>;
   insert(deal: NewShopperDeal): Promise<ShopperDealRow>;
-  list(consumerUserId: string): Promise<ShopperDealRow[]>;
+  list(consumerUserId: string, options?: { includeHidden?: boolean }): Promise<ShopperDealRow[]>;
   get(consumerUserId: string, dealId: string): Promise<ShopperDealRow | null>;
   close(consumerUserId: string, dealId: string): Promise<ShopperDealRow | null>;
   discard(consumerUserId: string, dealId: string): Promise<void>;
+  /** Sets status to accepted. Already-accepted rows are returned unchanged. */
+  accept?(consumerUserId: string, dealId: string): Promise<ShopperDealRow | null>;
+  /** Sets or clears shopper_hidden_at. Status stays as it is. */
+  setHidden?(consumerUserId: string, dealId: string, hiddenAt: string | null): Promise<ShopperDealRow | null>;
 }
 
 export class ShopperDealError extends Error {
@@ -175,9 +181,11 @@ export async function createShopperDeal(
 export async function listShopperDeals(
   repo: ShopperDealRepository,
   consumerUserId: string,
+  options?: { includeHidden?: boolean },
 ): Promise<ShopperDeal[]> {
-  const rows = await repo.list(consumerUserId);
-  return rows.map((row) => toShopperDeal(row));
+  const rows = await repo.list(consumerUserId, options);
+  const visible = options?.includeHidden ? rows : rows.filter((row) => !row.shopperHiddenAt);
+  return visible.map((row) => toShopperDeal(row));
 }
 
 export async function getShopperDeal(

@@ -47,7 +47,9 @@ export async function GET(request: NextRequest) {
   try {
     const auth = await requireShopperAuth(request);
     const deps = await shopperDeps(auth.userId);
-    const result = await listShopperCars(auth.userId, deps);
+    const includeHidden = request.nextUrl.searchParams.get('includeHidden') === '1'
+      || request.nextUrl.searchParams.get('includeHidden') === 'true';
+    const result = await listShopperCars(auth.userId, deps, { includeHidden });
     return NextResponse.json({ success: true, data: result.deals, credits: result.credits });
   } catch (error) {
     return shopperDealErrorResponse(error);

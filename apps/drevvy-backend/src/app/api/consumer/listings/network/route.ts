@@ -43,7 +43,7 @@ export async function POST(request: NextRequest) {
       () => resolveVdpCtas(body, {
         listOnboardedRooftops: directory.listOnboardedRooftops,
         lookupListingIdentity,
-      }),
+      }, { userId: auth.userId }),
     );
     const payload = { success: true, data: publicShopperNetwork(data) };
     if (payloadContainsSecret(payload)) {

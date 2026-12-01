@@ -31,6 +31,33 @@ test('Analytics match_method maps from the rooftop matcher', () => {
   assert.equal(analyticsMatchMethod('listing_url'), 'exact_url');
   assert.equal(analyticsMatchMethod('dealer_domain'), 'domain');
   assert.equal(analyticsMatchMethod('marketcheck_dealer_id'), 'dealer_map');
+  assert.equal(analyticsMatchMethod('qa_allowlist'), 'none');
+});
+
+test('qa_allowlist does not write an analytics vdp match', async () => {
+  let inserts = 0;
+  const supabase = {
+    from: () => ({
+      insert: () => {
+        inserts += 1;
+        return { select: () => ({ single: async () => ({ data: { id: 'nope' }, error: null }) }) };
+      },
+    }),
+  };
+  const id = await recordInNetworkVdpMatch(supabase as never, {
+    listingId: 'mc-qa-1',
+    match: {
+      matched: true,
+      network: 'in_network',
+      rooftop: { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', name: '', marketcheckDealerId: null, websiteUrl: null },
+      method: 'qa_allowlist',
+      channel: 'in_app_message',
+      shopperKnown: true,
+      opener: 'A shopper wants your best itemized out-the-door',
+    },
+  });
+  assert.equal(id, null);
+  assert.equal(inserts, 0);
 });
 
 test('vdpUrlHash is sha256 of the listing URL, or listing id when the URL is missing', () => {

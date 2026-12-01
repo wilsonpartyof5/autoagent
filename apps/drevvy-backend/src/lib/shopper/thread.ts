@@ -17,6 +17,19 @@ import {
 
 const MESSAGE_LIMIT = 2000;
 
+const THREAD_AUTHORS = ['drevvy', 'shopper', 'salesperson'] as const;
+const THREAD_KINDS = ['chat', 'opener', 'numbers'] as const;
+
+/**
+ * shopper_dealer_messages allows drevvy, shopper, and salesperson, and
+ * chat, opener, and numbers. A system line needs an author or kind the
+ * check constraint does not have, so this stays false.
+ */
+export function threadSupportsSystemLine(): boolean {
+  return (THREAD_AUTHORS as readonly string[]).includes('system')
+    || (THREAD_KINDS as readonly string[]).includes('system');
+}
+
 export type ShopperThreadMessage = {
   id: string;
   author: 'drevvy' | 'shopper' | 'salesperson';

@@ -55,7 +55,7 @@ export function inNetworkOpener(
 
 export const IN_NETWORK_OPENER = inNetworkOpener(null);
 
-export type MatchMethod = 'marketcheck_dealer_id' | 'listing_url' | 'dealer_domain';
+export type MatchMethod = 'marketcheck_dealer_id' | 'listing_url' | 'dealer_domain' | 'qa_allowlist';
 
 export type OnboardedRooftop = {
   id: string;
