@@ -175,6 +175,7 @@ export async function startDealerConversation(
     vehicle,
     vdpMatchId,
     rooftopId: match.rooftop.id,
+    unpricedSnapshot: match.method === 'qa_allowlist' && !('price' in vehicle),
   }, deps);
   if (deps.supabase && listingId) {
     const wrote = await recordInNetworkConversation(deps.supabase, {

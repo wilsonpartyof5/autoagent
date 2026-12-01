@@ -129,6 +129,8 @@ export async function addShopperCar(
     zip?: unknown;
     vdpMatchId?: string | null;
     rooftopId?: string | null;
+    /** QA lookup with year, make, and model and no fetched price. */
+    unpricedSnapshot?: boolean;
   },
   deps: DealDeps,
 ): Promise<{ deal: PresentedDeal; credits: CreditSummary }> {
@@ -166,6 +168,7 @@ export async function addShopperCar(
     consumerUserId: userId,
     listingId: input.listingId,
     vehicle: input.vehicle,
+    unpricedSnapshot: input.unpricedSnapshot,
   });
   await chargeDeal(supabase, userId, provisioned.deal.id, provisioned.created, deps, input.vdpMatchId);
 
@@ -763,7 +766,7 @@ async function listedPrice(
   try {
     const row = await deps.deals.get(userId, dealId);
     if (!row) return null;
-    return toShopperDeal(row).vehicle.price;
+    return toShopperDeal(row).vehicle.price ?? null;
   } catch (error) {
     console.error(JSON.stringify({
       event: 'shopper_push_vehicle_unreadable',

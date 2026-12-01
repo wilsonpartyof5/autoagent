@@ -49,6 +49,9 @@ export function similarSearchQuery(vehicle: VehicleSnapshot, listingId: string):
   if (vehicle.latitude == null || vehicle.longitude == null) {
     throw new ShopperDealError('This car has no location to search around.', 422, 'missing_origin');
   }
+  if (vehicle.price == null) {
+    throw new ShopperDealError('This car has no price to search around.', 422, 'missing_price');
+  }
   const band = priceBand(vehicle.price);
   return {
     excludeListingId: listingId,

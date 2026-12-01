@@ -55,6 +55,23 @@ const HONDA: OnboardedRooftop = {
   websiteUrl: 'https://www.hondacarsorockhill.com',
 };
 const VEHICLE = { year: 2024, make: 'Honda', model: 'CR-V', price: 32900 };
+const CLIENT_VEHICLE = {
+  year: 1999,
+  make: 'Other',
+  model: 'Car',
+  price: 1,
+  vin: 'JH4KA8260MC000000',
+  thumbnailUrl: 'https://tracker.example/pixel.gif',
+};
+const LOOKUP_YMM = { year: 2021, make: 'Honda', model: 'Civic' };
+const LOOKUP_PRICED = {
+  year: 2021,
+  make: 'Honda',
+  model: 'Civic',
+  price: 21950,
+  vin: '1HGBH41JXMN109186',
+  thumbnailUrl: 'https://cdn.example/civic.jpg',
+};
 
 function newDeal(listingId: string): NewShopperDeal {
   return {
@@ -297,6 +314,7 @@ test('an allowlisted shopper opens the QA rooftop after the listing cache and do
             marketcheckDealerId: '999',
             dealerWebsite: 'https://off.example',
           },
+          vehicle: LOOKUP_YMM,
         };
       },
     },
@@ -305,8 +323,11 @@ test('an allowlisted shopper opens the QA rooftop after the listing cache and do
     listingId: 'mc-qa-cache',
     listingUrl: 'https://off.example/used/crv',
     userId: OTHER_USER,
-    vehicle: VEHICLE,
+    vehicle: CLIENT_VEHICLE,
   }, deps);
+  assert.deepEqual(started.deal.vehicle, LOOKUP_YMM);
+  assert.equal(JSON.stringify(started.deal.vehicle).includes('JH4KA8260MC000000'), false);
+  assert.equal(JSON.stringify(started.deal.vehicle).includes('tracker.example'), false);
   assert.equal(started.match.method, 'qa_allowlist');
   assert.equal(started.match.rooftop.id, QA_ROOF);
   assert.equal(started.shopperFirstName, 'Dana');
@@ -358,8 +379,10 @@ test('a QA shopper outside the listing list does not take a real rooftop, and th
         return {
           status: 'found' as const,
           identity: { listingId, marketcheckDealerId: '1038994' },
+          vehicle: LOOKUP_PRICED,
         };
       },
+      loadListingVehicle: async () => LOOKUP_PRICED,
     },
   };
   await assert.rejects(
@@ -372,8 +395,10 @@ test('a QA shopper outside the listing list does not take a real rooftop, and th
   assert.equal(cached?.kind, 'found');
   assert.equal(JSON.stringify(cached).includes(QA_ROOF), false);
 
-  const real = await startDealerConversation(OTHER_USER, { listingId: 'mc-real-1', vehicle: VEHICLE }, deps);
+  const real = await startDealerConversation(OTHER_USER, { listingId: 'mc-real-1', vehicle: CLIENT_VEHICLE }, deps);
   assert.equal(real.match.rooftop.id, HONDA.id);
+  assert.equal(real.deal.vehicle.price, 21950);
+  assert.equal(real.deal.vehicle.vin, '1HGBH41JXMN109186');
   assert.equal(real.match.method, 'marketcheck_dealer_id');
   assert.equal(lookups, 1);
   assert.equal(supabase.vdpMatches.length, 1);
@@ -385,7 +410,7 @@ test('a malformed QA env leaves the real rooftop match in place', async () => {
   const supabase = credits(1);
   const started = await startDealerConversation('shopper-1', {
     listingId: 'mc-listing-1',
-    vehicle: VEHICLE,
+    vehicle: CLIENT_VEHICLE,
   }, {
     deals,
     lifecycle: createMemoryLifecycleRepository(),
@@ -396,11 +421,70 @@ test('a malformed QA env leaves the real rooftop match in place', async () => {
     rooftops: {
       listOnboardedRooftops: async () => [HONDA],
       loadListingIdentity: async () => ({ marketcheckDealerId: '1038994' }),
+      loadListingVehicle: async () => LOOKUP_PRICED,
     },
   });
   assert.equal(started.match.rooftop.id, HONDA.id);
   assert.equal(started.match.method, 'marketcheck_dealer_id');
+  assert.equal(started.deal.vehicle.price, 21950);
+  assert.equal(JSON.stringify(started.deal.vehicle).includes('tracker.example'), false);
   assert.equal(supabase.vdpMatches.length, 1);
+});
+
+test('a QA chat stores fetched price, VIN, and thumbnail and ignores the client vehicle', async () => {
+  const deals = memoryDeals();
+  const supabase = credits(1);
+  const started = await startDealerConversation(QA_USER, {
+    listingId: 'mc-qa-facts',
+    vehicle: CLIENT_VEHICLE,
+  }, {
+    deals,
+    lifecycle: createMemoryLifecycleRepository(),
+    now: new Date(NOW),
+    live: false,
+    supabase: supabase as unknown as DealDeps['supabase'],
+    qaEnv: qaEnv(),
+    rooftops: {
+      listOnboardedRooftops: async () => [HONDA],
+      lookupListingIdentity: async (listingId: string) => ({
+        status: 'found' as const,
+        identity: { listingId, marketcheckDealerId: '999' },
+        vehicle: LOOKUP_PRICED,
+      }),
+    },
+  });
+  assert.equal(started.match.method, 'qa_allowlist');
+  assert.equal(started.deal.vehicle.price, 21950);
+  assert.equal(started.deal.vehicle.vin, '1HGBH41JXMN109186');
+  assert.equal(started.deal.vehicle.thumbnailUrl, 'https://cdn.example/civic.jpg');
+  assert.equal(JSON.stringify(started.deal.vehicle).includes('tracker.example'), false);
+});
+
+test('a QA chat without fetched year, make, and model is listing_incomplete before a key is spent', async () => {
+  const supabase = credits(1);
+  await assert.rejects(
+    () => startDealerConversation(QA_USER, {
+      listingId: 'mc-qa-empty',
+      vehicle: CLIENT_VEHICLE,
+    }, {
+      deals: memoryDeals(),
+      lifecycle: createMemoryLifecycleRepository(),
+      now: new Date(NOW),
+      live: false,
+      supabase: supabase as unknown as DealDeps['supabase'],
+      qaEnv: qaEnv(),
+      rooftops: {
+        listOnboardedRooftops: async () => [HONDA],
+        lookupListingIdentity: async (listingId: string) => ({
+          status: 'found' as const,
+          identity: { listingId, marketcheckDealerId: '999' },
+        }),
+      },
+    }),
+    (error: unknown) => error instanceof ShopperDealError && error.code === 'listing_incomplete',
+  );
+  assert.equal(supabase.spends.length, 0);
+  assert.equal(supabase.conversations.length, 0);
 });
 
 test('listings/network returns the in-network CTAs for an allowlisted shopper', async () => {
