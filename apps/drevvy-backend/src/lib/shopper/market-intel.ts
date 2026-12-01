@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import { callMcpTool, MarketCheckUpstreamError, McpQuotaError, McpRateLimitError } from '@/lib/marketcheck/mcp-client';
 import { FairPriceCappedError, fairPriceSpendEnabled, loadFairPriceIfAllowed } from '@/lib/marketcheck/price';
 import { containsSecret, redactSecrets } from '@/lib/marketcheck/secrets';
@@ -528,13 +530,42 @@ function shownLine(card: MarketIntelV1, key: MarketIntelV1['lines'][number]['key
 }
 
 /**
+ * Listing ids from MarketCheck start with a VIN. Log a short hash so a
+ * refund can be correlated without the VIN, the shopper, or a price.
+ */
+function listingIdHash(listingId: string): string {
+  return createHash('sha256').update(listingId).digest('hex').slice(0, 12);
+}
+
+function compSourceFromRule(rule: string | null): 'live' | 'price' | null {
+  if (rule?.startsWith('live search')) return 'live';
+  if (rule?.startsWith('price comps')) return 'price';
+  return null;
+}
+
+function logMarketIntelRefundReason(card: MarketIntelV1): void {
+  const rule = card.similar?.rule ?? null;
+  console.warn(JSON.stringify({
+    event: 'market_intel_refund_reason',
+    similarCount: card.similar?.count ?? 0,
+    rule,
+    mileMatched: card.similar?.mileMatched === true,
+    compSource: compSourceFromRule(rule),
+    hasFairPrice: (card.fairPrice ?? 0) > 0,
+    listingIdHash: listingIdHash(card.listingId),
+  }));
+}
+
+/**
  * Legacy snapshot the existing unlock function can store, plus the v1 card.
  *
  * Used cars need a real fair price. No fair price is not stored: the key is
- * refunded and the shopper can retry. A displayed range is stored when it is
- * mile-matched. When the range is hidden, the middle-half percentiles are
- * stored only so the existing SQL value check can keep the unlock. The client
- * reads v1.similar and does not draw that hidden range.
+ * refunded and the shopper can retry. That null return logs
+ * market_intel_refund_reason (counts and the comp rule, never a VIN or a price).
+ * A displayed range is stored when it is mile-matched. When the range is
+ * hidden, the middle-half percentiles are stored only so the existing SQL
+ * value check can keep the unlock. The client reads v1.similar and does not
+ * draw that hidden range.
  *
  * New cars need a shown deal score (the median used as the fair price) and a
  * real NeoVIN sticker, which is what the existing new-car check requires.
@@ -542,7 +573,7 @@ function shownLine(card: MarketIntelV1, key: MarketIntelV1['lines'][number]['key
  */
 export function toStoredMarketIntel(card: MarketIntelV1): MarketIntel | null {
   const deal = shownLine(card, 'deal_score');
-  if (!deal) return null;
+  if (!deal) return noStoredMarketIntel(card);
   const value = shownLine(card, 'value_since_new');
   const sticker = value ? positive(value.source.factorySticker) : null;
   const listed = card.askingPrice > 0 ? Math.round(card.askingPrice) : null;
@@ -551,8 +582,8 @@ export function toStoredMarketIntel(card: MarketIntelV1): MarketIntel | null {
   const drops = time && time.source.drops != null ? nonNegative(time.source.drops) : null;
 
   if (card.condition === 'new') {
-    if ((card.fairPrice ?? positive(deal.source.fairPrice) ?? 0) <= 0) return null;
-    if (!sticker || !listed) return null;
+    if ((card.fairPrice ?? positive(deal.source.fairPrice) ?? 0) <= 0) return noStoredMarketIntel(card);
+    if (!sticker || !listed) return noStoredMarketIntel(card);
     return presentMarketIntel({
       fairVehiclePrice: null,
       lowPrice: null,
@@ -570,9 +601,9 @@ export function toStoredMarketIntel(card: MarketIntelV1): MarketIntel | null {
     });
   }
 
-  if ((card.fairPrice ?? 0) <= 0) return null;
+  if ((card.fairPrice ?? 0) <= 0) return noStoredMarketIntel(card);
   const band = storedUsedBand(card);
-  if (!band) return null;
+  if (!band) return noStoredMarketIntel(card);
   return presentMarketIntel({
     fairVehiclePrice: Math.round(card.fairPrice!),
     lowPrice: band.low,
@@ -590,9 +621,16 @@ export function toStoredMarketIntel(card: MarketIntelV1): MarketIntel | null {
   });
 }
 
+function noStoredMarketIntel(card: MarketIntelV1): null {
+  logMarketIntelRefundReason(card);
+  return null;
+}
+
 function storedUsedBand(card: MarketIntelV1): { low: number; median: number; high: number; count: number } | null {
   const count = card.similar?.count ?? 0;
-  if (count < 3) return null;
+  // Same floor as marketIntelHasValue (MIN_COMPS is 3, same as MIN_SHOW).
+  // A live set of 3-9 clears it once buildMarketIntelV1 keeps that set.
+  if (count < MIN_COMPS) return null;
   const shown = card.similar;
   if (shown?.mileMatched && shown.low != null && shown.median != null && shown.high != null
     && shown.low > 0 && shown.low <= shown.median && shown.median <= shown.high) {

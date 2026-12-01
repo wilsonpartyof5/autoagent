@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 
 import type { FairPriceComp } from '@/lib/marketcheck/price';
@@ -6,7 +7,7 @@ import type { FairPriceComp } from '@/lib/marketcheck/price';
 import { MarketCheckUpstreamError } from '@/lib/marketcheck/mcp-client';
 import { FAIR_PRICE_GLOBAL_DAILY_CAP, resetFairPriceGuardsForTests, tryConsumeFairPriceCall } from '@/lib/marketcheck/price';
 
-import { toStoredMarketIntel } from './market-intel';
+import { marketIntelHasValue, toStoredMarketIntel } from './market-intel';
 import {
   FAIR_BAND,
   HIGH_BAND,
@@ -43,7 +44,12 @@ function subject(overrides: Partial<Subject> = {}): Subject {
   };
 }
 
-function comp(id: string, price: number, miles: number | null): FairPriceComp {
+function comp(
+  id: string,
+  price: number,
+  miles: number | null,
+  overrides: Partial<FairPriceComp> = {},
+): FairPriceComp {
   return {
     id,
     vin: null,
@@ -55,6 +61,28 @@ function comp(id: string, price: number, miles: number | null): FairPriceComp {
     distanceMiles: 12,
     dealerName: null,
     vdpUrl: null,
+    ...overrides,
+  };
+}
+
+/** 2017 Explorer Base. Listing id starts with the VIN, which the refund log must not print. */
+function explorer(idSuffix = 'listing'): Subject {
+  const car = subject();
+  return subject({
+    id: `${car.vin}-${idSuffix}`,
+    year: 2017,
+    make: 'Ford',
+    model: 'Explorer',
+    trim: 'Base',
+    price: 14900,
+    miles: 98000,
+  });
+}
+
+function liveSearch(prices: number[]) {
+  return {
+    num_found: prices.length,
+    listings: prices.map((price) => ({ price, dom_active: 14 })),
   };
 }
 
@@ -171,6 +199,102 @@ test('no fair price is not stored, so the key can be refunded', () => {
   assert.equal(deal?.shown, false);
   assert.equal(card.fairPrice, null);
   assert.equal(toStoredMarketIntel(card), null);
+});
+
+test('five live comps store a band when price comps are thinner than the minimum', () => {
+  const card = buildMarketIntelV1(inputs({
+    subject: explorer(),
+    fairPrice: {
+      price: 15000,
+      msrp: 32000,
+      comparables: [comp('other-trim', 14000, 90000, { year: 2017, trim: 'XLT' })],
+    },
+    usedComps: liveSearch([14000, 14500, 15000, 15500, 16000]),
+    usedCompsRadius: 100,
+  }));
+  assert.equal(card.similar?.count, 5);
+  assert.match(card.similar?.rule ?? '', /^live search:/);
+  assert.equal(card.similar?.mileMatched, true);
+  assert.equal(card.similar?.searchedMiles, 100);
+  const stored = toStoredMarketIntel(card);
+  assert.ok(stored);
+  assert.equal(stored.comparablesCount, 5);
+  assert.equal(stored.fairVehiclePrice, 15000);
+  assert.equal(marketIntelHasValue(stored), true);
+  assert.ok(stored.lowPrice != null && stored.medianPrice != null && stored.highPrice != null);
+  assert.ok(stored.lowPrice <= stored.medianPrice && stored.medianPrice <= stored.highPrice);
+});
+
+test('two comps still have no stored band, so the key is refunded', () => {
+  const card = buildMarketIntelV1(inputs({
+    subject: explorer(),
+    fairPrice: {
+      price: 15000,
+      msrp: 32000,
+      comparables: [14000, 16000].map((price, index) => comp(`p${index}`, price, 95000, { year: 2017, trim: 'Base' })),
+    },
+    usedComps: liveSearch([10000, 11000]),
+    usedCompsRadius: 100,
+  }));
+  assert.equal(card.similar?.count, 2);
+  assert.match(card.similar?.rule ?? '', /^price comps:/);
+  assert.equal(card.fairPrice, 15000);
+  assert.equal(toStoredMarketIntel(card), null);
+  assert.equal(marketIntelHasValue(null), false);
+});
+
+test('a no-value refund logs the reason and does not log the VIN', () => {
+  const car = explorer('refund-log');
+  const card = buildMarketIntelV1(inputs({
+    subject: car,
+    fairPrice: {
+      price: 15000,
+      msrp: 32000,
+      comparables: [14000, 16000].map((price, index) => comp(`p${index}`, price, 95000, { year: 2017, trim: 'Base' })),
+    },
+    usedComps: liveSearch([10000, 11000]),
+    usedCompsRadius: 100,
+  }));
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  try {
+    assert.equal(toStoredMarketIntel(card), null);
+  } finally {
+    console.warn = original;
+  }
+  const expectedHash = createHash('sha256').update(car.id).digest('hex').slice(0, 12);
+  const logs = warnings
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((entry) => entry.event === 'market_intel_refund_reason' && entry.listingIdHash === expectedHash);
+  assert.equal(logs.length, 1);
+  const log = logs[0];
+  assert.deepEqual(Object.keys(log).sort(), [
+    'compSource',
+    'event',
+    'hasFairPrice',
+    'listingIdHash',
+    'mileMatched',
+    'rule',
+    'similarCount',
+  ]);
+  assert.equal(log.event, 'market_intel_refund_reason');
+  assert.equal(log.similarCount, 2);
+  assert.equal(log.compSource, 'price');
+  assert.equal(log.hasFairPrice, true);
+  assert.equal(log.mileMatched, true);
+  assert.match(String(log.rule), /^price comps:/);
+  assert.equal(log.listingIdHash, expectedHash);
+  const text = warnings.find((line) => line.includes(expectedHash)) ?? '';
+  assert.equal(text.includes(car.vin), false);
+  assert.equal(text.includes(car.id), false);
+  assert.equal(text.includes(String(car.price)), false);
+  assert.equal(text.includes('15000'), false);
+  assert.equal(text.includes('32000'), false);
+  assert.equal(text.includes('userId'), false);
+  assert.equal(text.includes('@'), false);
 });
 
 test('maker deals are real offers and each one says when it ends', () => {
