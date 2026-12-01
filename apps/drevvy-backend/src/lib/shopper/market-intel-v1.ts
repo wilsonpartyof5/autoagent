@@ -448,8 +448,12 @@ export function buildMarketIntelV1(input: IntelInputs): MarketIntelV1 {
       const pick = pickSimilar(s, fair.comparables);
       // Prefer a live search of cars like this one (same year, model, trim,
       // close miles), widened by distance. Fall back to MarketCheck's price comps.
+      // MIN_SHOW is enough to price the band and keep the unlock. A live set of
+      // 3-9 used to be discarded here, and pickSimilar can then return fewer
+      // than MIN_SHOW, which refunds the key. Widening still waits for
+      // MIN_SIMILAR: pickSimilar, searchSimilarActive, and the recents radius.
       const live = input.usedComps ? searchPrices(input.usedComps, s.vin) : null;
-      const useLive = live != null && live.count >= MIN_SIMILAR && live.median != null;
+      const useLive = live != null && live.count >= MIN_SHOW && live.median != null;
       const count = useLive ? live!.count : pick.picked.length;
       const searchedMiles = useLive ? input.usedCompsRadius : pick.searchedMiles;
       const rule = useLive
