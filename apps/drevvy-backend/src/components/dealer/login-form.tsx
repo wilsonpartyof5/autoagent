@@ -6,6 +6,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 
 import { ThemeToggle } from '@/components/glass/glass-theme';
 import { dealerAuthRedirectTo } from '@/lib/dealer/auth-redirect';
+import { dealerHomePath } from '@/lib/dealer/dealer-home';
 import { createClient } from '@/lib/supabase/client';
 
 export function LoginForm() {
@@ -95,7 +96,15 @@ export function LoginForm() {
         setError('Signed in, but Drevvy could not load rooftop access.');
         return;
       }
-      router.push('/dealer/inbox');
+      const body = await session.json().catch(() => null) as {
+        platformAdmin?: unknown;
+        rooftops?: unknown;
+      } | null;
+      const rooftops = Array.isArray(body?.rooftops) ? body.rooftops : [];
+      router.push(dealerHomePath({
+        platformAdmin: body?.platformAdmin === true,
+        rooftops,
+      }));
       router.refresh();
     } catch {
       setError('That code did not match.');
@@ -125,8 +134,9 @@ export function LoginForm() {
         <div className="h1">Sign in</div>
         <p className="mut" style={{ margin: '6px 0 18px' }}>
           Use your work email. We’ll email a sign-in link that opens this dealer
-          desk. If the email includes a 6-digit code, enter it here. Only rooftop
-          members can open the desk.
+          desk. If the email includes a 6-digit code, enter it here. Rooftop
+          members open their inbox. A platform admin with no rooftop opens
+          Global messaging.
         </p>
         <label className="lab" htmlFor="work-email">
           Work email
@@ -170,7 +180,7 @@ export function LoginForm() {
           style={{ width: '100%', marginTop: 8 }}
           disabled={pending}
         >
-          {sent ? 'Continue to Inbox' : 'Email me a sign-in link'}
+          {sent ? 'Continue' : 'Email me a sign-in link'}
         </button>
         <p className="mut" style={{ marginTop: 12, textAlign: 'center' }}>
           New dealer?{' '}

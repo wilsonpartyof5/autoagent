@@ -1,9 +1,11 @@
 import { DEALER_ROLES, DEMO_ROOFTOPS, DEMO_TEAM } from '@/lib/dealer/demo-org';
 
+import { withRooftopDesk } from '../rooftop-gate';
+
 export const metadata = { title: 'Team' };
 
 export default function DealerTeamPage() {
-  return (
+  return withRooftopDesk(() => (
     <div className="row" style={{ gridTemplateColumns: '1fr' }}>
       <div className="g card invite-grid">
         <div>
@@ -56,5 +58,5 @@ export default function DealerTeamPage() {
         </table>
       </div>
     </div>
-  );
+  ));
 }

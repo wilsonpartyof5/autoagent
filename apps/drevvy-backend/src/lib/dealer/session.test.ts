@@ -9,12 +9,15 @@ import {
   dealerInitials,
   dealerPreviewEnabled,
   highestDealerRole,
+  dealerRooftopApiAllowed,
   isLiveDealerSession,
   mapDealerRole,
   pageSessionDecision,
+  platformAdminWithoutRooftop,
   sessionFromUser,
   sessionRooftopIds,
 } from './session';
+import { dealerHomePath } from './dealer-home';
 import { demoDealerSession } from './demo-session';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -70,7 +73,9 @@ test('demo desk session opens the pages and live membership still wins', () => {
   assert.equal(demo.displayName, 'Derek Patel');
   assert.deepEqual(demo.rooftops.map((rooftop) => rooftop.id), ['lakeside', 'midtown', 'airport']);
   assert.equal(isLiveDealerSession(demo), false);
+  assert.equal(demo.platformAdmin, false);
   assert.equal(isLiveDealerSession(live), true);
+  assert.equal(live.platformAdmin, false);
 
   const withLive = pageSessionDecision(live, demo, false);
   assert.equal(withLive.redirectToLogin, false);
@@ -90,9 +95,38 @@ test('demo desk session opens the pages and live membership still wins', () => {
   assert.equal(preview.session, null);
 });
 
+test('a platform admin with no rooftop opens global messaging, not the per-dealer API', () => {
+  const admin = sessionFromUser({ id: 'fixture-admin', email: '' }, [], true);
+  assert.equal(admin.platformAdmin, true);
+  assert.equal(admin.source, 'live');
+  assert.equal(admin.rooftops.length, 0);
+  assert.equal(platformAdminWithoutRooftop(admin), true);
+  assert.equal(dealerRooftopApiAllowed(admin), false);
+  assert.equal(dealerHomePath(admin), '/dealer/global');
+
+  const dealer = sessionFromUser(
+    { id: 'fixture-dealer', email: '' },
+    [{ id: 'roof-1', name: 'North Motors', role: 'salesperson' }],
+    false,
+  );
+  assert.equal(dealer.platformAdmin, false);
+  assert.equal(platformAdminWithoutRooftop(dealer), false);
+  assert.equal(dealerRooftopApiAllowed(dealer), true);
+  assert.equal(dealerHomePath(dealer), '/dealer/inbox');
+
+  const both = sessionFromUser(
+    { id: 'fixture-admin', email: '' },
+    [{ id: 'roof-1', name: 'North Motors', role: 'owner_gm' }],
+    true,
+  );
+  assert.equal(both.platformAdmin, true);
+  assert.equal(dealerRooftopApiAllowed(both), true);
+  assert.equal(dealerHomePath(both), '/dealer/inbox');
+  assert.equal(platformAdminWithoutRooftop(null), false);
+});
+
 test('dealer API routes use requireDealerApi and never requireAdmin', () => {
   const routeFiles = [
-    '../../app/api/dealer/v1/session/route.ts',
     '../../app/api/dealer/v1/inbox/route.ts',
     '../../app/api/dealer/v1/analytics/route.ts',
     '../../app/api/dealer/v1/billing/route.ts',
@@ -108,6 +142,12 @@ test('dealer API routes use requireDealerApi and never requireAdmin', () => {
     assert.equal(source.includes('telnyx'), false, file);
   }
 
+  const sessionRoute = readFileSync(join(HERE, '../../app/api/dealer/v1/session/route.ts'), 'utf8');
+  assert.match(sessionRoute, /requireDeskSession/);
+  assert.equal(sessionRoute.includes('requireAdmin'), false);
+  assert.equal(sessionRoute.includes('withDealerApi'), false);
+  assert.equal(sessionRoute.includes('ADMIN_EMAILS'), false);
+
   const sessionSource = readFileSync(join(HERE, 'session.ts'), 'utf8');
   const apiStart = sessionSource.indexOf('export async function requireDealerApi');
   const apiEnd = sessionSource.indexOf('export function dealerAuthErrorResponse');
@@ -120,4 +160,6 @@ test('dealer API routes use requireDealerApi and never requireAdmin', () => {
   const inbox = desk.slice(desk.indexOf('export async function loadDeskInbox'), desk.indexOf('export async function loadDeskConversation'));
   assert.ok(inbox.indexOf('isLiveDealerSession') >= 0);
   assert.ok(inbox.indexOf('isLiveDealerSession') < inbox.indexOf('threadFixtureEnabled'));
+  assert.ok(inbox.indexOf('rooftops.length === 0') >= 0);
+  assert.ok(inbox.indexOf('rooftops.length === 0') < inbox.indexOf('allInboxItems'));
 });

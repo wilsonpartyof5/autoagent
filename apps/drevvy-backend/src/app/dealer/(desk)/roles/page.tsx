@@ -1,9 +1,11 @@
 import { DEALER_ROLES } from '@/lib/dealer/demo-org';
 
+import { withRooftopDesk } from '../rooftop-gate';
+
 export const metadata = { title: 'Roles' };
 
 export default function DealerRolesPage() {
-  return (
+  return withRooftopDesk(() => (
     <div className="row pair">
       {DEALER_ROLES.map(role => (
         <article key={role.id} className="g card">
@@ -23,5 +25,5 @@ export default function DealerRolesPage() {
         </article>
       ))}
     </div>
-  );
+  ));
 }

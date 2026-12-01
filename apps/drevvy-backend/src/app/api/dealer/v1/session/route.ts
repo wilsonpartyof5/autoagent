@@ -1,14 +1,30 @@
 import { NextResponse } from 'next/server';
 
-import { withDealerApi } from '@/lib/dealer/desk-api';
-import { publicDealerSession } from '@/lib/dealer/session';
+import {
+  DealerAuthError,
+  dealerAuthErrorResponse,
+  dealerPreviewEnabled,
+  publicDealerSession,
+  requireDeskSession,
+} from '@/lib/dealer/session';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
-  return withDealerApi(
-    request,
-    (session) => NextResponse.json(publicDealerSession(session)),
-    () => NextResponse.json({ source: 'mock', preview: true }),
-  );
+  try {
+    const session = await requireDeskSession(request);
+    return NextResponse.json(publicDealerSession(session));
+  } catch (error) {
+    if (error instanceof DealerAuthError) {
+      if (error.code === 'unauthorized' && dealerPreviewEnabled()) {
+        return NextResponse.json({ source: 'mock', preview: true });
+      }
+      return dealerAuthErrorResponse(error);
+    }
+    console.error(JSON.stringify({
+      event: 'dealer_session_failed',
+      message: error instanceof Error ? error.message : 'unknown',
+    }));
+    return NextResponse.json({ error: 'internal_error' }, { status: 500 });
+  }
 }

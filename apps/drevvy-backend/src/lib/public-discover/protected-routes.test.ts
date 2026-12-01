@@ -55,9 +55,15 @@ test('MI/save and saved-cars still require a shopper JWT and reject the shared k
 
 test('dealer and admin gates stay in front of those APIs', () => {
   const dealer = readApp('src/app/api/dealer/v1/session/route.ts');
-  assert.match(dealer, /withDealerApi/);
+  assert.match(dealer, /requireDeskSession|withDealerApi|requireDealerApi/);
   const inbox = readApp('src/app/api/dealer/v1/inbox/route.ts');
   assert.match(inbox, /withDealerApi|requireDealerApi/);
+  const globalList = readApp('src/app/api/dealer/v1/global/threads/route.ts');
+  const globalDetail = readApp('src/app/api/dealer/v1/global/threads/[dealId]/route.ts');
+  assert.match(globalList, /handleListGlobalThreads/);
+  assert.match(globalDetail, /handleReadGlobalThread/);
+  assert.doesNotMatch(globalList, /withDealerApi/);
+  assert.doesNotMatch(globalDetail, /withDealerApi/);
   const admin = readApp('src/app/api/admin/shoppers/route.ts');
   assert.match(admin, /requireAdminApi/);
 });

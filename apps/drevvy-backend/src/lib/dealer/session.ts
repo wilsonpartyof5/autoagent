@@ -30,6 +30,11 @@ export type DealerSession = {
   role: DealerRole;
   rooftops: DealerRooftop[];
   canSwitchAllRooftops: boolean;
+  /**
+   * profiles.platform_role = platform_admin for this signed-in user.
+   * Independent of rooftop membership. Demo sessions are never platform admins.
+   */
+  platformAdmin: boolean;
 };
 
 export class DealerAuthError extends Error {
@@ -150,6 +155,7 @@ export async function loadDealerMemberships(
 export function sessionFromUser(
   user: Pick<User, 'id' | 'email'>,
   rooftops: DealerRooftop[],
+  platformAdmin = false,
 ): DealerSession {
   const email = user.email ?? '';
   const displayName = dealerDisplayName(email);
@@ -163,7 +169,39 @@ export function sessionFromUser(
     role,
     rooftops,
     canSwitchAllRooftops: role === 'owner_gm' && rooftops.length > 1,
+    platformAdmin,
   };
+}
+
+/** Live platform admin with no user_dealerships row. Rooftop pages stay closed. */
+export function platformAdminWithoutRooftop(session: DealerSession | null): boolean {
+  return session?.source === 'live' && session.platformAdmin === true && session.rooftops.length === 0;
+}
+
+/** Per-dealer desk APIs still require a rooftop membership. An admin flag is not enough. */
+export function dealerRooftopApiAllowed(session: DealerSession | null): session is DealerSession {
+  return session != null && session.rooftops.length > 0;
+}
+
+/**
+ * Caller's own profiles.platform_role, read with the service role.
+ * Clients cannot write this column. This is the admin check, not a message read.
+ */
+export async function userIsPlatformAdmin(userId: string): Promise<boolean> {
+  const admin = createAdminClient();
+  const { data, error } = await admin
+    .from('profiles')
+    .select('platform_role')
+    .eq('id', userId)
+    .maybeSingle();
+  if (error) {
+    console.error(JSON.stringify({
+      event: 'platform_role_lookup_failed',
+      message: error.message,
+    }));
+    throw new DealerAuthError('Drevvy could not load rooftop access.', 503, 'service_unavailable');
+  }
+  return data?.platform_role === 'platform_admin';
 }
 
 export type LiveDealerSession = DealerSession & { source: 'live' };
@@ -213,8 +251,22 @@ export async function loadDealerSession(request?: Request): Promise<DealerSessio
       throw new DealerAuthError('Dealer desk is not configured.', 503, 'service_unavailable');
     }
     const rooftops = await loadDealerMemberships(user.id);
-    if (rooftops.length === 0) return null;
-    return sessionFromUser(user, rooftops);
+    let platformAdmin = false;
+    try {
+      platformAdmin = await userIsPlatformAdmin(user.id);
+    } catch (error) {
+      if (rooftops.length === 0) {
+        if (error instanceof DealerAuthError) throw error;
+        throw new DealerAuthError('Drevvy could not load rooftop access.', 503, 'service_unavailable');
+      }
+      console.error(JSON.stringify({
+        event: 'platform_role_lookup_failed',
+        message: error instanceof Error ? error.message : 'unknown',
+      }));
+      platformAdmin = false;
+    }
+    if (rooftops.length === 0 && !platformAdmin) return null;
+    return sessionFromUser(user, rooftops, platformAdmin);
   } catch (error) {
     if (error instanceof DealerAuthError) throw error;
     console.error(JSON.stringify({
@@ -248,6 +300,24 @@ export async function requireDealerPageSession(): Promise<DealerSession | null> 
 
 export async function requireDealerApi(request: Request): Promise<DealerSession> {
   const session = await loadDealerSession(request);
+  if (dealerRooftopApiAllowed(session)) return session;
+  const user = await userFromRequest(request);
+  if (user) {
+    throw new DealerAuthError(
+      'This work email is not on a Drevvy rooftop.',
+      403,
+      'not_a_dealer',
+    );
+  }
+  throw new DealerAuthError('Sign in is required.', 401, 'unauthorized');
+}
+
+/**
+ * Desk sign-in. A platform admin may have zero rooftops.
+ * Per-dealer inbox routes keep using requireDealerApi.
+ */
+export async function requireDeskSession(request?: Request): Promise<DealerSession> {
+  const session = await loadDealerSession(request);
   if (session) return session;
   const user = await userFromRequest(request);
   if (user) {
@@ -258,6 +328,20 @@ export async function requireDealerApi(request: Request): Promise<DealerSession>
     );
   }
   throw new DealerAuthError('Sign in is required.', 401, 'unauthorized');
+}
+
+/**
+ * Global messaging gate. 401 with no user, 403 for any signed-in non-admin.
+ * Does not consult the shopper-console email allowlist or a preview flag.
+ */
+export async function requirePlatformAdminApi(request?: Request): Promise<{ userId: string }> {
+  const user = await userFromRequest(request);
+  if (!user) throw new DealerAuthError('Sign in is required.', 401, 'unauthorized');
+  const allowed = await userIsPlatformAdmin(user.id);
+  if (!allowed) {
+    throw new DealerAuthError('Platform admin access is required.', 403, 'forbidden');
+  }
+  return { userId: user.id };
 }
 
 export function dealerAuthErrorResponse(error: DealerAuthError): NextResponse {
@@ -281,5 +365,6 @@ export function publicDealerSession(session: DealerSession) {
       role: rooftop.role,
     })),
     canSwitchAllRooftops: session.canSwitchAllRooftops,
+    platformAdmin: session.platformAdmin === true,
   };
 }
