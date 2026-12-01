@@ -1,3 +1,4 @@
+-- HELD. NOT APPLIED. Do not move into supabase/migrations.
 -- DO NOT APPLY until Security and DW approve.
 -- CI does not run this file. Applying it is a manual step after that review.
 --

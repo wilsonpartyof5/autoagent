@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -592,14 +592,19 @@ test('PATCH hidden drops the deal from the shopper list and leaves the desk stag
 });
 
 test('the SQL files are manual, idempotent, and still allow the existing match methods', () => {
-  const matchSql = readFileSync(join(REPO, 'supabase/migrations/20261201193000_qa_allowlist_match_method.sql'), 'utf8');
-  const hideSql = readFileSync(join(REPO, 'supabase/migrations/20261201193100_shopper_deal_hidden_at.sql'), 'utf8');
+  const matchSql = readFileSync(join(REPO, 'supabase/held/qa_allowlist_match_method.sql'), 'utf8');
+  const hideSql = readFileSync(join(REPO, 'supabase/held/shopper_deal_hidden_at.sql'), 'utf8');
   for (const sql of [matchSql, hideSql]) {
+    assert.match(sql, /HELD\. NOT APPLIED\. Do not move into supabase\/migrations\./);
     assert.match(sql, /DO NOT APPLY until Security and DW approve/);
     assert.match(sql, /Pre-check/);
     assert.match(sql, /Verify/);
     assert.match(sql, /Rollback/);
   }
+  const migrations = readdirSync(join(REPO, 'supabase/migrations'));
+  assert.equal(migrations.some((name) => name.includes('qa_allowlist') || name.includes('shopper_hidden')), false);
+  assert.equal(existsSync(join(REPO, 'supabase/migrations/20261201193000_qa_allowlist_match_method.sql')), false);
+  assert.equal(existsSync(join(REPO, 'supabase/migrations/20261201193100_shopper_deal_hidden_at.sql')), false);
   for (const method of ['marketcheck_dealer_id', 'listing_url', 'dealer_domain', 'qa_allowlist']) {
     assert.match(matchSql, new RegExp(method));
   }
