@@ -1,9 +1,11 @@
 import { DEMO_GROUP, DEMO_ROOFTOPS, TERMS_VERSION } from '@/lib/dealer/demo-org';
 
+import { withRooftopDesk } from '../rooftop-gate';
+
 export const metadata = { title: 'Rooftops' };
 
 export default function DealerRooftopsPage() {
-  return (
+  return withRooftopDesk(() => (
     <div className="g card">
       <p className="mut" style={{ marginBottom: 12 }}>
         {DEMO_GROUP.name} · groups own rooftops. Owner/GM can switch across
@@ -36,5 +38,5 @@ export default function DealerRooftopsPage() {
         </tbody>
       </table>
     </div>
-  );
+  ));
 }

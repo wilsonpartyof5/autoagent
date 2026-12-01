@@ -11,5 +11,13 @@ export default async function DealerDeskLayout({
   children: ReactNode;
 }) {
   const session = await requireDealerPageSession();
-  return <DealerShell initials={session?.initials ?? 'D'}>{children}</DealerShell>;
+  return (
+    <DealerShell
+      initials={session?.initials ?? 'D'}
+      platformAdmin={session?.platformAdmin === true}
+      hasRooftop={(session?.rooftops.length ?? 0) > 0}
+    >
+      {children}
+    </DealerShell>
+  );
 }

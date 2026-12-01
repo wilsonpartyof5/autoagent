@@ -3,24 +3,26 @@ import { notFound } from 'next/navigation';
 
 import { InboxDesk } from '@/components/dealer/inbox-desk';
 import { loadDeskConversation } from '@/lib/dealer/desk-data';
-import { requireDealerPageSession } from '@/lib/dealer/session';
+
+import { withRooftopDesk } from '../../rooftop-gate';
 
 export const metadata: Metadata = { title: 'Conversation' };
 
-export default async function DealerConversationPage({
+export default function DealerConversationPage({
   params,
 }: {
   params: Promise<{ id: string }>;
 }) {
-  const { id } = await params;
-  const session = await requireDealerPageSession();
-  const desk = await loadDeskConversation(session, id);
-  if (!desk.conversation) notFound();
-  return (
-    <InboxDesk
-      initialItems={desk.items}
-      initialConversation={desk.conversation}
-      selectedId={id}
-    />
-  );
+  return withRooftopDesk(async (session) => {
+    const { id } = await params;
+    const desk = await loadDeskConversation(session, id);
+    if (!desk.conversation) notFound();
+    return (
+      <InboxDesk
+        initialItems={desk.items}
+        initialConversation={desk.conversation}
+        selectedId={id}
+      />
+    );
+  });
 }

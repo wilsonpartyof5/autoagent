@@ -18,6 +18,8 @@ const rail = [
   { href: '/dealer/settings', label: 'Settings', icon: '⚙' },
 ];
 
+const globalItem = { href: '/dealer/global', label: 'Global messaging', icon: '☰' };
+
 const pills = [
   { href: '/dealer/inbox', label: 'Inbox' },
   { href: '/dealer/analytics', label: 'Analytics' },
@@ -26,6 +28,7 @@ const pills = [
 ];
 
 function activeHref(pathname: string, href: string): boolean {
+  if (href === '/dealer/global') return pathname.startsWith('/dealer/global');
   if (href === '/dealer/inbox') {
     return pathname.startsWith('/dealer/inbox') || pathname.startsWith('/dealer/leads');
   }
@@ -41,6 +44,10 @@ function activeHref(pathname: string, href: string): boolean {
 }
 
 function pageMeta(pathname: string, rooftopLabel: string): { crumb: string; title: string } {
+  if (pathname.startsWith('/dealer/global')) {
+    const detail = pathname !== '/dealer/global';
+    return { crumb: 'Platform admin', title: detail ? 'Conversation' : 'Global messaging' };
+  }
   if (pathname.startsWith('/dealer/leads')) {
     return { crumb: `Dealer · ${rooftopLabel}`, title: 'Conversation' };
   }
@@ -68,22 +75,38 @@ function pageMeta(pathname: string, rooftopLabel: string): { crumb: string; titl
 export function DealerShell({
   children,
   initials = 'D',
+  platformAdmin = false,
+  hasRooftop = true,
 }: {
   children: ReactNode;
   initials?: string;
+  platformAdmin?: boolean;
+  hasRooftop?: boolean;
 }) {
   const pathname = usePathname();
   const { rooftopLabel } = useGlassTheme();
   const meta = pageMeta(pathname, rooftopLabel);
   const onLead = pathname.startsWith('/dealer/leads');
+  const adminOnly = platformAdmin && !hasRooftop;
+  const railItems = adminOnly
+    ? [globalItem]
+    : platformAdmin
+      ? [rail[0], globalItem, ...rail.slice(1)]
+      : rail;
+  const pillItems = adminOnly
+    ? [{ href: '/dealer/global', label: 'Global messaging' }]
+    : platformAdmin
+      ? [pills[0], { href: '/dealer/global', label: 'Global messaging' }, ...pills.slice(1)]
+      : pills;
+  const homeHref = adminOnly ? '/dealer/global' : '/dealer/inbox';
 
   return (
     <div className="app">
       <nav className="rail g" aria-label="Dealer">
-        <Link className="logo" href="/dealer/inbox" aria-label="Drevvy Desk">
+        <Link className="logo" href={homeHref} aria-label="Drevvy Desk">
           D
         </Link>
-        {rail.map(item => (
+        {railItems.map(item => (
           <Link
             key={item.href}
             href={item.href}
@@ -106,7 +129,7 @@ export function DealerShell({
             <RooftopSwitcher />
           </div>
           <div className={`pills${onLead ? ' max-md:hidden' : ''}`}>
-            {pills.map(item => (
+            {pillItems.map(item => (
               <Link
                 key={item.href}
                 href={item.href}

@@ -1,16 +1,16 @@
 import { SettingsPanel } from '@/components/dealer/settings-panel';
 import { loadDeskBilling } from '@/lib/dealer/desk-data';
-import { requireDealerPageSession } from '@/lib/dealer/session';
+
+import { withRooftopDesk } from '../rooftop-gate';
 
 export const metadata = { title: 'Billing' };
 
-export default async function DealerBillingPage() {
-  const session = await requireDealerPageSession();
-  return (
+export default function DealerBillingPage() {
+  return withRooftopDesk(async (session) => (
     <SettingsPanel
       billing={await loadDeskBilling(session)}
       profile={session ? { name: session.displayName, email: session.email } : null}
       rooftops={session?.rooftops ?? []}
     />
-  );
+  ));
 }

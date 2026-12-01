@@ -46,6 +46,7 @@ export function demoDealerSession(): DealerSession {
       role: 'owner_gm' as const,
     })),
     canSwitchAllRooftops: true,
+    platformAdmin: false,
   };
 }
 
