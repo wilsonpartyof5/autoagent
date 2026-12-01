@@ -205,7 +205,14 @@ function directory(
     listOnboardedRooftops: async () => rooftops,
     lookupListingIdentity: async () => {
       fetches += 1;
-      return onLookup() as unknown as Awaited<ReturnType<NonNullable<RooftopDirectory['lookupListingIdentity']>>>;
+      const looked = await onLookup();
+      if (looked.status === 'found' && !Object.prototype.hasOwnProperty.call(looked, 'vehicle')) {
+        return {
+          ...looked,
+          vehicle: { year: 2024, make: 'Honda', model: 'CR-V', price: 32900 },
+        } as unknown as Awaited<ReturnType<NonNullable<RooftopDirectory['lookupListingIdentity']>>>;
+      }
+      return looked as unknown as Awaited<ReturnType<NonNullable<RooftopDirectory['lookupListingIdentity']>>>;
     },
   };
 }

@@ -92,7 +92,7 @@ A rooftop is onboarded when:
 
 ## `matchOnboardedRooftop`
 
-Pure function in `src/lib/dealer/rooftop-match.ts`. Inputs are the server-fetched MarketCheck listing identity (dealer id, dealer website, VDP URL) and the onboarded rooftop list. A client `listingUrl` is not identity and is ignored. A MarketCheck miss, error, or empty listing is off-network.
+Pure function in `src/lib/dealer/rooftop-match.ts`. Inputs are the server-fetched MarketCheck listing identity (dealer id, dealer website, VDP URL) and the onboarded rooftop list. A client `listingUrl` is not identity and is ignored. A MarketCheck miss, error, or empty listing is off-network. An in-network deal stores only the fetched car facts. Year, make, model, and price are required; otherwise the start is `409 listing_incomplete` and no key is spent. The request body is not copied onto the car.
 
 Normalization:
 

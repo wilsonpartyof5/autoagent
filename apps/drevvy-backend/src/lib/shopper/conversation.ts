@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import {
+  normalizeListingVehicle,
   resolveRooftopListing,
   type ListingVehicleFacts,
   type ResolvedRooftop,
@@ -132,7 +133,7 @@ export async function startDealerConversation(
 
   const resolved = await inNetworkListing({ listingId }, deps.rooftops, { nowMs }).catch(rethrowListingCap);
   const match = resolved.match;
-  const vehicle = await vehicleForInNetworkDeal(listingId, input.vehicle, resolved, deps.rooftops);
+  const vehicle = await vehicleForInNetworkDeal(listingId, resolved, deps.rooftops);
   const shopperFirstName = deps.supabase ? await loadShopperFirstName(deps.supabase, userId) : null;
   const namedMatch = { ...match, opener: inNetworkOpener(shopperFirstName) };
   const vdpMatchId = deps.supabase && listingId
@@ -171,42 +172,61 @@ export async function startDealerConversation(
 }
 
 /**
- * Fetched listing facts replace the request body wherever both have a value.
+ * The deal snapshot is only the fetched listing. The request body is not copied.
  * A cached identity has no facts, so those chats read the listing again.
- * That second read is not cached. A miss or throw there is off-network,
- * so the body cannot fill in a car the server did not fetch.
+ * That read is not cached. Empty or unparseable facts are a missing listing.
+ * Year, make, model, and price are required before a key is spent.
  */
 async function vehicleForInNetworkDeal(
   listingId: string | null,
-  bodyVehicle: unknown,
   resolved: { vehicle: ListingVehicleFacts | null; listingFetched: boolean },
   rooftops: RooftopDirectory,
-): Promise<unknown> {
-  let facts = resolved.vehicle;
+): Promise<Record<string, unknown>> {
+  let facts = normalizeListingVehicle(resolved.vehicle);
   if (!facts && !resolved.listingFetched && listingId && rooftops.loadListingVehicle) {
     try {
-      facts = await rooftops.loadListingVehicle(listingId);
+      facts = normalizeListingVehicle(await rooftops.loadListingVehicle(listingId));
     } catch (error) {
       if (error instanceof ListingCarRateLimited || error instanceof ListingCarLimitUnavailable) {
         rethrowListingCap(error);
       }
       throw offNetwork();
     }
-    if (!facts) throw offNetwork();
   }
-  return overlayFetchedVehicle(bodyVehicle, facts);
+  return vehicleSnapshotFromFacts(facts);
 }
 
-function overlayFetchedVehicle(body: unknown, facts: ListingVehicleFacts | null): unknown {
-  if (!facts) return body;
-  const base: Record<string, unknown> = body && typeof body === 'object' && !Array.isArray(body)
-    ? { ...(body as Record<string, unknown>) }
-    : {};
-  for (const [key, value] of Object.entries(facts)) {
-    if (value == null || value === '') continue;
-    base[key] = value;
+function vehicleSnapshotFromFacts(facts: ListingVehicleFacts | null): Record<string, unknown> {
+  if (facts?.year == null || !facts.make || !facts.model || facts.price == null) {
+    throw listingIncomplete();
   }
-  return base;
+  const snapshot: Record<string, unknown> = {
+    year: facts.year,
+    make: facts.make,
+    model: facts.model,
+    price: facts.price,
+  };
+  if (facts.trim) snapshot.trim = facts.trim;
+  if (facts.msrp != null) snapshot.msrp = facts.msrp;
+  if (facts.miles != null) snapshot.miles = facts.miles;
+  if (facts.condition) snapshot.condition = facts.condition;
+  if (facts.vin) snapshot.vin = facts.vin;
+  if (facts.bodyType) snapshot.bodyType = facts.bodyType;
+  if (facts.city) snapshot.city = facts.city;
+  if (facts.state) snapshot.state = facts.state;
+  if (facts.latitude != null) snapshot.latitude = facts.latitude;
+  if (facts.longitude != null) snapshot.longitude = facts.longitude;
+  if (facts.daysOnMarket != null) snapshot.daysOnMarket = facts.daysOnMarket;
+  if (facts.thumbnailUrl) snapshot.thumbnailUrl = facts.thumbnailUrl;
+  return snapshot;
+}
+
+function listingIncomplete(): ShopperDealError {
+  return new ShopperDealError(
+    'Drevvy could not read the price and details for that car.',
+    409,
+    'listing_incomplete',
+  );
 }
 
 function offNetwork(): ShopperDealError {

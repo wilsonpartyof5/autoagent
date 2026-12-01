@@ -228,7 +228,7 @@ export function vehicleFactsFromMarketCheckListing(
   if (vin) facts.vin = vin;
   if (condition) facts.condition = condition;
   if (thumbnailUrl) facts.thumbnailUrl = thumbnailUrl;
-  return Object.keys(facts).length > 0 ? facts : null;
+  return normalizeListingVehicle(facts);
 }
 
 async function searchListingByVin(vin: string): Promise<RawListing | null> {
@@ -265,7 +265,7 @@ export async function lookupListingDealerIdentity(
         ...identity,
         listingId: identity.listingId ?? (vin ? null : listingId),
       },
-      vehicle: vehicleFactsFromMarketCheckListing(listing),
+      vehicle: normalizeListingVehicle(vehicleFactsFromMarketCheckListing(listing)),
     };
   } catch (error) {
     if (error instanceof ListingCarRateLimited || error instanceof ListingCarLimitUnavailable) throw error;
@@ -291,12 +291,12 @@ export async function fetchListingDealerIdentity(
 
 /**
  * Car facts for a cached in-network match. Does not write the identity cache.
- * Null means the listing is gone. An empty object means the listing had no usable facts.
+ * Null means the listing is gone, empty, or had no usable facts.
  */
 export async function fetchListingVehicleFacts(listingId: string): Promise<ListingVehicleFacts | null> {
   const listing = await fetchMarketCheckListing(listingId) as RawListing | null;
   if (!listing) return null;
-  return vehicleFactsFromMarketCheckListing(listing) ?? {};
+  return normalizeListingVehicle(vehicleFactsFromMarketCheckListing(listing));
 }
 
 export type RooftopResolveOptions = {
@@ -416,10 +416,54 @@ async function loadCachedIdentity(
     writeListingIdentityCache(listingId, found, ttl, nowMs);
     return {
       cached: found,
-      vehicle: looked.vehicle ?? null,
+      vehicle: normalizeListingVehicle(looked.vehicle),
       listingFetched: true,
     };
   });
+}
+
+/** Empty, missing, or unparseable facts are the same as no listing facts. */
+export function normalizeListingVehicle(
+  facts: ListingVehicleFacts | null | undefined,
+): ListingVehicleFacts | null {
+  if (!facts || typeof facts !== 'object' || Array.isArray(facts)) return null;
+  const cleaned: ListingVehicleFacts = {};
+  const year = listingInt(facts.year, 1980, 2100);
+  const make = listingText(facts.make, 40);
+  const model = listingText(facts.model, 60);
+  const trim = listingText(facts.trim, 60);
+  const price = listingInt(facts.price, 0, 10_000_000);
+  const msrp = listingInt(facts.msrp, 0, 10_000_000);
+  const miles = listingInt(facts.miles, 0, 2_000_000);
+  const bodyType = listingText(facts.bodyType, 40);
+  const city = listingText(facts.city, 80);
+  const state = listingText(facts.state, 32);
+  const daysOnMarket = listingInt(facts.daysOnMarket, 0, 100_000);
+  const latitude = listingCoord(facts.latitude, -90, 90);
+  const longitude = listingCoord(facts.longitude, -180, 180);
+  const vin = listingVin(facts.vin);
+  const condition = facts.condition === 'new' || facts.condition === 'used' || facts.condition === 'certified'
+    ? facts.condition
+    : null;
+  const thumbnailUrl = listingText(facts.thumbnailUrl, 500);
+  const thumbnail = thumbnailUrl && thumbnailUrl.startsWith('https://') ? thumbnailUrl : null;
+  if (year != null) cleaned.year = year;
+  if (make) cleaned.make = make;
+  if (model) cleaned.model = model;
+  if (trim) cleaned.trim = trim;
+  if (price != null) cleaned.price = price;
+  if (msrp != null) cleaned.msrp = msrp;
+  if (miles != null) cleaned.miles = miles;
+  if (bodyType) cleaned.bodyType = bodyType;
+  if (city) cleaned.city = city;
+  if (state) cleaned.state = state;
+  if (daysOnMarket != null) cleaned.daysOnMarket = daysOnMarket;
+  if (latitude != null) cleaned.latitude = latitude;
+  if (longitude != null) cleaned.longitude = longitude;
+  if (vin) cleaned.vin = vin;
+  if (condition) cleaned.condition = condition;
+  if (thumbnail) cleaned.thumbnailUrl = thumbnail;
+  return Object.keys(cleaned).length > 0 ? cleaned : null;
 }
 
 function unmatchedRooftop(): ResolvedRooftop {

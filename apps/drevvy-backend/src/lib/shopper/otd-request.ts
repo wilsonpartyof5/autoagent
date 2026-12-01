@@ -146,7 +146,7 @@ export async function requestOffNetworkOtd(
 
   let match;
   try {
-    match = await resolveRooftopMatch(identity, deps.rooftops, { nowMs });
+    match = await resolveRooftopMatch({ listingId }, deps.rooftops, { nowMs });
   } catch (error) {
     if (error instanceof ListingCarRateLimited) {
       throw new ShopperDealError('Slow down a little. Try again tomorrow.', 429, 'rate_limited');
