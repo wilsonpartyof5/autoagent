@@ -1,13 +1,15 @@
 /**
  * Shopper side of an in-network dealer thread.
  * Reads and writes shopper_dealer_messages for the signed-in shopper.
- * The payload is first name, opener, and message text. No phone, email,
- * street address, or last name column is selected or returned.
+ * The payload is first name, opener, message text, and the public rooftop
+ * label. No phone, email, street address, or last name column is selected
+ * or returned. rooftop_id is read to resolve that label and is not returned.
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { shopperFirstNameOnly } from '@/lib/dealer/rooftop-match';
+import { loadRooftopPublicDealer, type ShopperDealerDisplay } from './dealer-display';
 import { ShopperDealError } from './deals';
 import { qaShopperIsActive } from './qa-shopper';
 import {
@@ -45,6 +47,7 @@ export type ShopperThread = {
   opener: string;
   channel: 'in_app_message';
   messages: ShopperThreadMessage[];
+  dealer: ShopperDealerDisplay | null;
 };
 
 type ConversationRow = {
@@ -54,9 +57,14 @@ type ConversationRow = {
   opener: string | null;
   channel: string | null;
   match_method?: string | null;
+  rooftop_id: string | null;
 };
 
-function present(row: ConversationRow, messages: ShopperThreadMessage[]): ShopperThread {
+function present(
+  row: ConversationRow,
+  messages: ShopperThreadMessage[],
+  dealer: ShopperDealerDisplay | null,
+): ShopperThread {
   const first = shopperFirstNameOnly(row.shopper_first_name);
   return {
     id: row.deal_id,
@@ -64,6 +72,7 @@ function present(row: ConversationRow, messages: ShopperThreadMessage[]): Shoppe
     opener: row.opener?.trim() || `${first ?? 'A shopper'} wants your best itemized out-the-door`,
     channel: 'in_app_message',
     messages,
+    dealer,
   };
 }
 
@@ -74,8 +83,9 @@ async function ownedConversation(
 ): Promise<ConversationRow> {
   const loaded = await supabase
     .from('shopper_dealer_conversations')
-    .select('deal_id, consumer_user_id, shopper_first_name, opener, channel, match_method')
+    .select('deal_id, consumer_user_id, shopper_first_name, opener, channel, match_method, rooftop_id')
     .eq('deal_id', dealId)
+    .eq('consumer_user_id', userId)
     .maybeSingle();
   if (loaded.error) {
     throw new ShopperDealError('Drevvy could not load this conversation.', 500, 'thread_failed');
@@ -87,7 +97,15 @@ async function ownedConversation(
   if (row.channel !== 'in_app_message') {
     throw new ShopperDealError('This conversation is message-only inside Drevvy.', 409, 'not_chat');
   }
-  return row;
+  return { ...row, rooftop_id: typeof row.rooftop_id === 'string' ? row.rooftop_id : null };
+}
+
+async function dealerForRow(
+  supabase: SupabaseClient,
+  row: ConversationRow,
+): Promise<ShopperDealerDisplay | null> {
+  if (!row.rooftop_id) return null;
+  return loadRooftopPublicDealer(supabase, row.rooftop_id);
 }
 
 async function loadMessages(supabase: SupabaseClient, dealId: string): Promise<ShopperThreadMessage[]> {
@@ -142,7 +160,7 @@ export async function readShopperThread(
       sentAt: new Date(0).toISOString(),
     });
   }
-  return present(row, messages);
+  return present(row, messages, await dealerForRow(supabase, row));
 }
 
 export async function postShopperThreadMessage(
@@ -184,5 +202,5 @@ export async function postShopperThreadMessage(
     throw new ShopperDealError('Drevvy could not send that message.', 500, 'thread_failed');
   }
   const messages = await loadMessages(supabase, dealId);
-  return present(row, messages);
+  return present(row, messages, await dealerForRow(supabase, row));
 }

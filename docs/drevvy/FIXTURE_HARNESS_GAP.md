@@ -11,7 +11,7 @@ This branch is an isolated fixture harness. It is not live Phase A/B completion.
 ## Shopper APIs
 
 - `POST /api/consumer/fixture/threads` is fixture-only. It returns 404 when the flag is off, when `NODE_ENV` is production, or when `NODE_ENV` is empty.
-- `GET` and `POST /api/consumer/deals/:id/messages` are both. The fixture branch runs only for an id starting with `fixconv_`, header `x-drevvy-fixture: isolated`, and the flag above. Every other call requires the signed-in shopper and reads or inserts `shopper_dealer_messages` for an `in_app_message` conversation that shopper owns. A different channel returns `not_chat`. Another shopper gets `not_found`. The select list is first name, opener, channel, and message text.
+- `GET` and `POST /api/consumer/deals/:id/messages` are both. The fixture branch runs only for an id starting with `fixconv_`, header `x-drevvy-fixture: isolated`, and the flag above. Every other call requires the signed-in shopper and reads or inserts `shopper_dealer_messages` for an `in_app_message` conversation that shopper owns. A different channel returns `not_chat`. Another shopper gets `not_found`. The select list is first name, opener, channel, message text, and rooftop id. The response adds `dealer` (`name`, `city`, `state`, or null) and does not return the rooftop id, phone, email, or street.
 
 ## Still live work, not done here
 

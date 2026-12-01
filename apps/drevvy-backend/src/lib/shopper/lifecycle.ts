@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 
+import type { ShopperDealerDisplay } from './dealer-display';
 import { ShopperDealError, type ShopperDeal } from './deals';
 import {
   NO_RESPONSE_MS,
@@ -93,6 +94,11 @@ export type PresentedDeal = ShopperDeal & {
   fairPrice?: { price: number; fromCache: boolean };
   /** Set when MarketCheck's trim disagreed with the dealer page or a VIN decode. */
   trimNotice?: string;
+  /**
+   * Public rooftop label for an in-network match. Null for off-network deals
+   * and when the rooftop row cannot be read. Name, city, and state only.
+   */
+  dealer: ShopperDealerDisplay | null;
 };
 
 export type BuyPrompt = {
@@ -266,6 +272,7 @@ export function presentDeal(
     ...deal,
     endState,
     findSimilar: canFindSimilar(endState),
+    dealer: null,
   };
   const visit = record ? visitFence(record) : null;
   if (visit) presented.visit = visit;

@@ -35,9 +35,12 @@ import { createAdminClient } from '@/lib/supabase/admin';
  * stored. Listing detail is not fetched to learn the ZIP. Listing deals
  * does not load fair price.
  *
- * Deal JSON includes listing id, status, outreachLockedUntilPaid, and the
- * vehicle snapshot. It does not include dealer name, phone, email, website,
- * or street address. `quota` is the billing-period car count beside `data`.
+ * Deal JSON includes listing id, status, outreachLockedUntilPaid, the
+ * vehicle snapshot, and `dealer`. `dealer` is `{ name, city, state }` for
+ * the onboarded rooftop matched to this shopper's conversation, or null
+ * for an off-network deal and when that rooftop cannot be read. Phone,
+ * email, website, street, salesperson, and MarketCheck ids stay off the
+ * payload. `quota` is the billing-period car count beside `data`.
  * `visit` is present only after the official offer is forwarded.
  */
 

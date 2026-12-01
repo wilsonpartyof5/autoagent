@@ -23,6 +23,10 @@ import { createAdminClient } from '@/lib/supabase/admin';
  * The request body is not copied onto the car. A listing without year, make,
  * model, and price is 409 listing_incomplete and does not spend a key.
  * The native app should not rely on `listingUrl` or the body vehicle.
+ *
+ * `data` is the same presented deal as POST /api/consumer/deals, including
+ * `dealer`: `{ name, city, state }` or null. Phone, email, website, street,
+ * salesperson, and MarketCheck ids stay off `data`.
  */
 
 export const dynamic = 'force-dynamic';

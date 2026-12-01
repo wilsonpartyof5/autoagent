@@ -27,6 +27,10 @@ function readBody(payload: unknown): string {
  * GET/POST /api/consumer/deals/:id/messages
  *
  * Live: the signed-in shopper's in-app thread on shopper_dealer_messages.
+ * `data.dealer` is `{ name, city, state }` for the matched rooftop, or null
+ * when that rooftop cannot be read. The fixture path is not a live rooftop,
+ * so its dealer is null. Phone, email, website, street, salesperson, and
+ * MarketCheck ids stay off this payload.
  * Isolated: header x-drevvy-fixture: isolated plus DEALER_THREAD_FIXTURE=1,
  * non-production only. That path is labeled test-owned and is not live.
  */
@@ -43,7 +47,7 @@ export async function GET(
         { status: 404 },
       );
     }
-    return NextResponse.json({ success: true, source: 'test-owned', data: thread });
+    return NextResponse.json({ success: true, source: 'test-owned', data: { ...thread, dealer: null } });
   }
   try {
     const auth = await requireShopperAuth(request);
@@ -68,7 +72,7 @@ export async function POST(
         { status: result.status },
       );
     }
-    return NextResponse.json({ success: true, source: 'test-owned', data: result.thread });
+    return NextResponse.json({ success: true, source: 'test-owned', data: { ...result.thread, dealer: null } });
   }
   try {
     const auth = await requireShopperAuth(request);

@@ -130,6 +130,7 @@ Heart save on `POST /api/consumer/saved-cars` still does not spend a key.
 
 In-network conversation rules (stored on `shopper_dealer_conversations`):
 
+- Shopper deal and thread payloads include `dealer`: `{ name, city, state }` or null. `name` is `dealerships.name` for that conversation's rooftop. `city` and `state` are null until those columns exist. Off-network deals and an unreadable rooftop are null. Phone, email, website, street, salesperson, and MarketCheck ids stay off the shopper payload.
 - Shopper is known in-message. The dealer sees **first name only** (`shopper_first_name`). Never last name, email, or phone.
 - Message-only (`channel = in_app_message`). Do not start SMS, email, or voice from this row.
 - First message is exactly `{first} wants your best itemized out-the-door` (`inNetworkOpener`). Fallback when the first name is missing: `A shopper wants your best itemized out-the-door`.

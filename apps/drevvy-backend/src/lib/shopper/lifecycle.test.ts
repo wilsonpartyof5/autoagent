@@ -532,6 +532,12 @@ test('a stored rooftop ZIP prices the car without a listing-detail call', async 
         return {
           select: () => ({
             eq: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({
+                  data: { rooftop_id: 'roof-1', consumer_user_id: 'shopper-1' },
+                  error: null,
+                }),
+              }),
               maybeSingle: async () => ({ data: { rooftop_id: 'roof-1' }, error: null }),
             }),
           }),
