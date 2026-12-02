@@ -34,24 +34,24 @@ test('shopper thread round-trips on the message table and hides contact fields',
       if (table === 'shopper_dealer_conversations') {
         return {
           select() {
-            return {
+            const query = {
               eq() {
+                return query;
+              },
+              async maybeSingle() {
                 return {
-                  async maybeSingle() {
-                    return {
-                      data: {
-                        deal_id: DEAL,
-                        consumer_user_id: USER,
-                        shopper_first_name: 'Dana Blake',
-                        opener: 'Dana wants your best itemized out-the-door',
-                        channel: 'in_app_message',
-                      },
-                      error: null,
-                    };
+                  data: {
+                    deal_id: DEAL,
+                    consumer_user_id: USER,
+                    shopper_first_name: 'Dana Blake',
+                    opener: 'Dana wants your best itemized out-the-door',
+                    channel: 'in_app_message',
                   },
+                  error: null,
                 };
               },
             };
+            return query;
           },
         };
       }
@@ -109,26 +109,26 @@ test('another shopper and a non-chat channel cannot use the live thread', async 
             assert.equal(columns.includes('email'), false);
             assert.equal(columns.includes('phone'), false);
             assert.equal(columns.includes('last_name'), false);
-            return {
+            const query = {
               eq() {
+                return query;
+              },
+              async maybeSingle() {
                 return {
-                  async maybeSingle() {
-                    return {
-                      data: {
-                        deal_id: DEAL,
-                        consumer_user_id: USER,
-                        shopper_first_name: 'Dana Blake',
-                        opener: 'Dana wants your best itemized out-the-door',
-                        channel,
-                        email: 'dana@example.com',
-                        phone: '555-010-1212',
-                      },
-                      error: null,
-                    };
+                  data: {
+                    deal_id: DEAL,
+                    consumer_user_id: USER,
+                    shopper_first_name: 'Dana Blake',
+                    opener: 'Dana wants your best itemized out-the-door',
+                    channel,
+                    email: 'dana@example.com',
+                    phone: '555-010-1212',
                   },
+                  error: null,
                 };
               },
             };
+            return query;
           },
         };
       },
@@ -162,24 +162,24 @@ function messageClient(owner: string) {
       if (table === 'shopper_dealer_conversations') {
         return {
           select() {
-            return {
+            const query = {
               eq() {
+                return query;
+              },
+              async maybeSingle() {
                 return {
-                  async maybeSingle() {
-                    return {
-                      data: {
-                        deal_id: DEAL,
-                        consumer_user_id: owner,
-                        shopper_first_name: 'Dana Blake',
-                        opener: 'Dana wants your best itemized out-the-door',
-                        channel: 'in_app_message',
-                      },
-                      error: null,
-                    };
+                  data: {
+                    deal_id: DEAL,
+                    consumer_user_id: owner,
+                    shopper_first_name: 'Dana Blake',
+                    opener: 'Dana wants your best itemized out-the-door',
+                    channel: 'in_app_message',
                   },
+                  error: null,
                 };
               },
             };
+            return query;
           },
         };
       }

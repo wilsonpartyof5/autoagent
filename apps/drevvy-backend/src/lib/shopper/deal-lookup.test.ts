@@ -102,9 +102,17 @@ function credits(
       }
       if (table === 'shopper_dealer_conversations') {
         return {
-          select: () => ({
-            eq: () => ({ maybeSingle: async () => ({ data: conversation, error: null }) }),
-          }),
+          select: () => {
+            const query = {
+              eq() {
+                return query;
+              },
+              async maybeSingle() {
+                return { data: conversation, error: null };
+              },
+            };
+            return query;
+          },
           upsert: async () => {
             writes += 1;
             if (conversationWrite === 'fail') return { error: { message: 'connection reset' } };

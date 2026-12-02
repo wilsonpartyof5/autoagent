@@ -1,11 +1,11 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 
 import { supabaseRooftopDirectory } from '@/lib/dealer/rooftop-store';
 import { withListingCarLimits } from '@/lib/marketcheck/listing-car-limit';
 import { discoverClientIp } from '@/lib/public-discover/client-ip';
 import { startDealerConversation } from '@/lib/shopper/conversation';
 import { readRequestJson, shopperDeps } from '@/lib/shopper/deal-actions';
-import { shopperDealErrorResponse } from '@/lib/shopper/deals';
+import { shopperPrivateError, shopperPrivateJson } from '@/lib/shopper/deals';
 import { requireShopperAuth } from '@/lib/shopper/session';
 import { createAdminClient } from '@/lib/supabase/admin';
 
@@ -23,6 +23,10 @@ import { createAdminClient } from '@/lib/supabase/admin';
  * The request body is not copied onto the car. A listing without year, make,
  * model, and price is 409 listing_incomplete and does not spend a key.
  * The native app should not rely on `listingUrl` or the body vehicle.
+ *
+ * `data` is the same presented deal as POST /api/consumer/deals, including
+ * `dealer`: `{ name, city, state }` or null. Phone, email, website, street,
+ * salesperson, and MarketCheck ids stay off `data`.
  */
 
 export const dynamic = 'force-dynamic';
@@ -41,7 +45,7 @@ export async function POST(request: NextRequest) {
         rooftops: supabaseRooftopDirectory(supabase),
       }),
     );
-    return NextResponse.json({
+    return shopperPrivateJson({
       success: true,
       data: result.deal,
       credits: result.credits,
@@ -55,6 +59,6 @@ export async function POST(request: NextRequest) {
       },
     });
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return shopperPrivateError(error);
   }
 }

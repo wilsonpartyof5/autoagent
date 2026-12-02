@@ -17,7 +17,9 @@ import { requireShopperAuth } from '@/lib/shopper/session';
  * DELETE /api/consumer/deals/[id]
  *
  * Returns one deal owned by the signed-in shopper. Another shopper's deal
- * is not found. Dealer identity is not included. `visit` is included only
+ * is not found. `dealer` is `{ name, city, state }` or null. Phone, email,
+ * website, street, salesperson, and MarketCheck ids are not included.
+ * `visit` is included only
  * after the official offer is forwarded. Opening this deal may load
  * MarketCheck Price for a used or CPO car when fair-price spend is enabled.
  * The ZIP is the onboarded rooftop's stored ZIP, then the shopper profile

@@ -195,21 +195,26 @@ function credits(balance: number) {
             conversations.push(data);
             return { error: null };
           },
-          select: () => ({
-            eq: () => ({
-              maybeSingle: async () => {
+          select: () => {
+            const query = {
+              eq() {
+                return query;
+              },
+              async maybeSingle() {
                 const saved = conversations[conversations.length - 1];
                 return {
                   data: saved ? {
                     rooftop_id: saved.rooftop_id,
                     match_method: saved.match_method,
                     opener: saved.opener,
+                    consumer_user_id: saved.consumer_user_id,
                   } : null,
                   error: null,
                 };
               },
-            }),
-          }),
+            };
+            return query;
+          },
         };
       }
       if (table === 'drevvy_vdp_matches') {
@@ -697,11 +702,17 @@ test('an allowlisted shopper does not rewrite a real conversation, and the close
             writes.push(data);
             return { error: null };
           },
-          select: () => ({
-            eq: () => ({
-              maybeSingle: async () => ({ data: { ...existing }, error: null }),
-            }),
-          }),
+          select: () => {
+            const query = {
+              eq() {
+                return query;
+              },
+              async maybeSingle() {
+                return { data: { ...existing }, error: null };
+              },
+            };
+            return query;
+          },
         };
       }
       if (table === 'dealer_close_fees') {
@@ -776,25 +787,25 @@ test('an active QA shopper cannot post on a real rooftop thread', async () => {
         if (table === 'shopper_dealer_conversations') {
           return {
             select() {
-              return {
+              const query = {
                 eq() {
+                  return query;
+                },
+                async maybeSingle() {
                   return {
-                    async maybeSingle() {
-                      return {
-                        data: {
-                          deal_id: '22222222-2222-4222-8222-222222222222',
-                          consumer_user_id: QA_USER,
-                          shopper_first_name: 'Dana Blake',
-                          opener: 'Dana wants your best itemized out-the-door',
-                          channel: 'in_app_message',
-                          match_method: method,
-                        },
-                        error: null,
-                      };
+                    data: {
+                      deal_id: '22222222-2222-4222-8222-222222222222',
+                      consumer_user_id: QA_USER,
+                      shopper_first_name: 'Dana Blake',
+                      opener: 'Dana wants your best itemized out-the-door',
+                      channel: 'in_app_message',
+                      match_method: method,
                     },
+                    error: null,
                   };
                 },
               };
+              return query;
             },
           };
         }
