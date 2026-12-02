@@ -1,14 +1,15 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
+import { StoreBadge } from '@/components/landing/store-badges';
+import { storeUrlsFromEnv } from '@/lib/store-links';
 import styles from './home-v3.module.css';
 
-const DEALER_MAIL = 'mailto:support@drevvy.com?subject=Dealer%20partnership%20inquiry';
+const DEALER_MAIL = 'mailto:sales@drevvy.com?subject=Dealer%20partnership%20inquiry';
 const CONTACT_MAIL = 'mailto:support@drevvy.com';
 
 const copy = {
   forShoppers: 'For shoppers',
   forDealers: 'For dealers',
-  getTheApp: 'Get the app',
   talkToDrevvy: 'Talk to Drevvy',
   shopperTitleA: 'A clearer way',
   shopperTitleB: 'to shop for a car.',
@@ -137,6 +138,16 @@ function Logo({ label }: { label?: string }) {
   );
 }
 
+function StoreBadges({ placement }: { placement: 'nav' | 'hero' }) {
+  const urls = storeUrlsFromEnv();
+  return (
+    <div className={placement === 'nav' ? styles.navBadges : styles.heroBadges}>
+      <StoreBadge store="ios" href={urls.appStore} />
+      <StoreBadge store="android" href={urls.playStore} />
+    </div>
+  );
+}
+
 function PriceRow({ label, value, total = false }: { label: string; value: string; total?: boolean }) {
   return (
     <div className={total ? `${styles.row} ${styles.total}` : styles.row}>
@@ -157,9 +168,7 @@ function ShoppersView() {
             </h1>
             <p>{copy.shopperLede}</p>
             <div className={styles.heroCta}>
-              <Link className={styles.btn} href="/get">
-                {copy.getTheApp}
-              </Link>
+              <StoreBadges placement="hero" />
               <a className={styles.linkQuiet} href="#how">
                 {copy.seeHow}
               </a>
@@ -333,9 +342,7 @@ export default async function LandingPage({
           </nav>
           <div className={styles.navRight}>
             {view === 'shoppers' ? (
-              <Link className={styles.btn} href="/get">
-                {copy.getTheApp}
-              </Link>
+              <StoreBadges placement="nav" />
             ) : (
               <a className={styles.btn} href={DEALER_MAIL}>
                 {copy.talkToDrevvy}
@@ -357,7 +364,7 @@ export default async function LandingPage({
               <Link href="/terms">Terms</Link>
               <Link href="/sms">SMS</Link>
             </nav>
-            <a href={CONTACT_MAIL}>{copy.contactDrevvy}</a>
+            <a href={view === 'dealers' ? DEALER_MAIL : CONTACT_MAIL}>{copy.contactDrevvy}</a>
           </div>
         </div>
       </footer>

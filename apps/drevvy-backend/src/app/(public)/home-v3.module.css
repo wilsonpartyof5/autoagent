@@ -140,6 +140,38 @@
   flex: none;
 }
 
+.navBadges,
+.heroBadges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.navBadges {
+  justify-content: flex-end;
+}
+
+.root .navBadges > a,
+.root .navBadges > div,
+.root .heroBadges > a,
+.root .heroBadges > div {
+  padding: 10px 16px;
+  color: #fff;
+  text-decoration: none;
+}
+
+.root .navBadges > a:hover,
+.root .heroBadges > a:hover {
+  color: #fff;
+  text-decoration: none;
+}
+
+.root .navBadges small,
+.root .heroBadges small {
+  margin: 0 0 4px;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;
@@ -512,6 +544,19 @@
 
   .navRight {
     gap: 8px;
+  }
+
+  .navInner:has(.navBadges) {
+    flex-wrap: wrap;
+  }
+
+  .navRight:has(.navBadges) {
+    flex: 1 1 100%;
+    margin-left: 0;
+  }
+
+  .navBadges {
+    justify-content: flex-start;
   }
 
   .hero {
