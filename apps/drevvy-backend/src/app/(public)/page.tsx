@@ -138,10 +138,10 @@ function Logo({ label }: { label?: string }) {
   );
 }
 
-function StoreBadges({ placement }: { placement: 'nav' | 'hero' }) {
+function StoreBadges() {
   const urls = storeUrlsFromEnv();
   return (
-    <div className={placement === 'nav' ? styles.navBadges : styles.heroBadges}>
+    <div className={styles.heroBadges}>
       <StoreBadge store="ios" href={urls.appStore} />
       <StoreBadge store="android" href={urls.playStore} />
     </div>
@@ -168,7 +168,7 @@ function ShoppersView() {
             </h1>
             <p>{copy.shopperLede}</p>
             <div className={styles.heroCta}>
-              <StoreBadges placement="hero" />
+              <StoreBadges />
               <a className={styles.linkQuiet} href="#how">
                 {copy.seeHow}
               </a>
@@ -340,15 +340,13 @@ export default async function LandingPage({
               {copy.forDealers}
             </Link>
           </nav>
-          <div className={styles.navRight}>
-            {view === 'shoppers' ? (
-              <StoreBadges placement="nav" />
-            ) : (
+          {view === 'dealers' ? (
+            <div className={styles.navRight}>
               <a className={styles.btn} href={DEALER_MAIL}>
                 {copy.talkToDrevvy}
               </a>
-            )}
-          </div>
+            </div>
+          ) : null}
         </div>
       </header>
 
