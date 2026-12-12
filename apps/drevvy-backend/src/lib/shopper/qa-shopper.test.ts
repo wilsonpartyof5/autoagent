@@ -10,6 +10,7 @@ import {
   readListingIdentityCache,
   resetListingIdentityCacheForTests,
 } from '@/lib/dealer/listing-rooftop-cache';
+import { QA_ALLOWLIST_MATCHER_VERSION, VDP_MATCHER_VERSION, vdpUrlHash } from '@/lib/dealer/vdp-match';
 import { deriveConversationStage } from '@/lib/dealer/live-store';
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 import type { OnboardedRooftop, RooftopMatch } from '@/lib/dealer/rooftop-match';
@@ -233,7 +234,7 @@ function credits(balance: number) {
         upsert: async () => ({ error: null }),
       };
     },
-    rpc: async (fnName: string, params: { p_deal_id?: string }) => {
+    rpc: async (fnName: string, params: { p_deal_id?: string; p_vdp_match_id?: string | null }) => {
       if (fnName !== 'consume_credit_atomic') return { data: null, error: { message: 'unknown' } };
       spends.push(params);
       const key = `use:dealer_conversation:${params.p_deal_id ?? ''}`;
@@ -333,8 +334,18 @@ test('an allowlisted shopper opens the QA rooftop after the listing cache and do
   assert.equal(started.shopperFirstName, 'Dana');
   assert.equal(started.match.opener, 'Dana wants your best itemized out-the-door');
   assert.equal(started.credits.balance, 1);
-  assert.equal(supabase.vdpMatches.length, 0);
+  assert.equal(supabase.vdpMatches.length, 1);
+  assert.equal(supabase.vdpMatches[0]?.listing_id, 'mc-qa-cache');
+  assert.equal(supabase.vdpMatches[0]?.dealership_id, QA_ROOF);
+  assert.equal(supabase.vdpMatches[0]?.match_method, 'dealer_map');
+  assert.equal(supabase.vdpMatches[0]?.matcher_version, QA_ALLOWLIST_MATCHER_VERSION);
+  assert.equal(supabase.vdpMatches[0]?.url_hash, vdpUrlHash(null, 'mc-qa-cache'));
+  assert.equal(supabase.vdpMatches[0]?.url_domain, null);
+  assert.equal(Object.prototype.hasOwnProperty.call(supabase.vdpMatches[0] ?? {}, 'network_status'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(supabase.vdpMatches[0] ?? {}, 'drevvy_dealer_id'), false);
+  assert.equal(JSON.stringify(supabase.vdpMatches).includes('off.example'), false);
   assert.equal(supabase.spends.length, 1);
+  assert.equal(supabase.spends[0]?.p_vdp_match_id, 'vdp-1');
   assert.equal(supabase.conversations[0]?.match_method, 'qa_allowlist');
   assert.equal(supabase.conversations[0]?.rooftop_id, QA_ROOF);
   assert.equal(supabase.conversations[0]?.shopper_first_name, 'Dana');
@@ -355,7 +366,8 @@ test('an allowlisted shopper opens the QA rooftop after the listing cache and do
     (error: unknown) => error instanceof ShopperDealError && error.code === 'off_network',
   );
   assert.equal(lookups, 1);
-  assert.equal(supabase.vdpMatches.length, 0);
+  assert.equal(supabase.vdpMatches.length, 1);
+  assert.equal(supabase.vdpMatches[0]?.matcher_version, QA_ALLOWLIST_MATCHER_VERSION);
   resetListingIdentityCacheForTests();
 });
 
@@ -402,6 +414,8 @@ test('a QA shopper outside the listing list does not take a real rooftop, and th
   assert.equal(real.match.method, 'marketcheck_dealer_id');
   assert.equal(lookups, 1);
   assert.equal(supabase.vdpMatches.length, 1);
+  assert.equal(supabase.vdpMatches[0]?.dealership_id, HONDA.id);
+  assert.equal(supabase.vdpMatches[0]?.matcher_version, VDP_MATCHER_VERSION);
   resetListingIdentityCacheForTests();
 });
 
@@ -429,6 +443,8 @@ test('a malformed QA env leaves the real rooftop match in place', async () => {
   assert.equal(started.deal.vehicle.price, 21950);
   assert.equal(JSON.stringify(started.deal.vehicle).includes('tracker.example'), false);
   assert.equal(supabase.vdpMatches.length, 1);
+  assert.equal(supabase.vdpMatches[0]?.matcher_version, VDP_MATCHER_VERSION);
+  assert.equal(supabase.vdpMatches[0]?.dealership_id, HONDA.id);
 });
 
 test('a QA chat stores fetched price, VIN, and thumbnail and ignores the client vehicle', async () => {
@@ -485,6 +501,7 @@ test('a QA chat without fetched year, make, and model is listing_incomplete befo
   );
   assert.equal(supabase.spends.length, 0);
   assert.equal(supabase.conversations.length, 0);
+  assert.equal(supabase.vdpMatches.length, 0);
 });
 
 test('listings/network returns the in-network CTAs for an allowlisted shopper', async () => {

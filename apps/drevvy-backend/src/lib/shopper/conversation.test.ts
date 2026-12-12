@@ -7,11 +7,16 @@ import { fileURLToPath } from 'node:url';
 
 import type { OnboardedRooftop } from '@/lib/dealer/rooftop-match';
 import {
+  readListingIdentityCache,
+  resetListingIdentityCacheForTests,
+} from '@/lib/dealer/listing-rooftop-cache';
+import {
   normalizeListingVehicle,
   resolveRooftopMatch,
   vehicleFactsFromMarketCheckListing,
   type RooftopDirectory,
 } from '@/lib/dealer/rooftop-store';
+import { QA_ALLOWLIST_MATCHER_VERSION, VDP_MATCHER_VERSION, vdpUrlHash } from '@/lib/dealer/vdp-match';
 import { ShopperDealConflict, ShopperDealError, type ShopperDealRepository, type ShopperDealRow } from './deals';
 import { requireInNetworkMatch, startDealerConversation } from './conversation';
 import { createMemoryLifecycleRepository } from './lifecycle-store';
@@ -103,6 +108,21 @@ function credits(balance: number, firstName = 'Dana Blake') {
             conversations.push(data);
             return { error: null };
           },
+          select: () => ({
+            eq: () => ({
+              maybeSingle: async () => {
+                const saved = conversations[conversations.length - 1];
+                return {
+                  data: saved ? {
+                    rooftop_id: saved.rooftop_id,
+                    match_method: saved.match_method,
+                    opener: saved.opener,
+                  } : null,
+                  error: null,
+                };
+              },
+            }),
+          }),
         };
       }
       if (table === 'drevvy_vdp_matches') {
@@ -669,4 +689,246 @@ test('listings/network ignores listingUrl and both chat routes use the shared ma
   assert.match(network, /The client listing URL is not identity/);
   assert.match(deals, /startDealerConversation/);
   assert.match(keys, /startDealerConversation/);
+});
+
+const QA_ROOF = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+const QA_USER = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+const OTHER_SHOPPER = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+const FETCHED_VDP = 'https://www.real-dealer.example/used/civic';
+const CLIENT_VDP = 'https://evil.example/vdp?email=shopper@example.com';
+
+function glassDeskEnv(): NodeJS.ProcessEnv {
+  return {
+    NODE_ENV: 'test',
+    DREVVY_QA_GLASS_DESK: '1',
+    DREVVY_QA_ROOFTOP_ID: QA_ROOF,
+    DREVVY_QA_SHOPPER_IDS: QA_USER,
+  };
+}
+
+test('a QA allowlist conversation stamps an in-network VDP match and spends with that id', async () => {
+  resetListingIdentityCacheForTests();
+  const calls: string[] = [];
+  const { deps, deals, book } = chatDeps({
+    listOnboardedRooftops: async () => [HONDA],
+    lookupListingIdentity: async (listingId: string) => {
+      calls.push('lookup');
+      return {
+        status: 'found' as const,
+        identity: {
+          listingId,
+          marketcheckDealerId: '999',
+          listingUrl: FETCHED_VDP,
+        },
+        vehicle: FETCHED_FACTS,
+      };
+    },
+  }, calls);
+
+  const started = await startDealerConversation(QA_USER, {
+    listingId: 'mc-glass-url',
+    listingUrl: CLIENT_VDP,
+    vehicle: LYING_VEHICLE,
+  }, { ...deps, qaEnv: glassDeskEnv() });
+
+  assert.equal(started.match.method, 'qa_allowlist');
+  assert.equal(started.match.rooftop.id, QA_ROOF);
+  assert.equal(book.vdpMatches.length, 1);
+  const row = book.vdpMatches[0] ?? {};
+  assert.equal(row.listing_id, 'mc-glass-url');
+  assert.equal(row.dealership_id, QA_ROOF);
+  assert.equal(row.match_method, 'dealer_map');
+  assert.equal(row.matcher_version, QA_ALLOWLIST_MATCHER_VERSION);
+  assert.equal(row.url_hash, vdpUrlHash(FETCHED_VDP, 'mc-glass-url'));
+  assert.equal(row.url_domain, 'real-dealer.example');
+  assert.equal(Object.prototype.hasOwnProperty.call(row, 'network_status'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(row, 'drevvy_dealer_id'), false);
+  const stored = JSON.stringify(row);
+  assert.equal(stored.includes('evil.example'), false);
+  assert.equal(stored.includes('shopper@example.com'), false);
+  assert.equal(stored.includes(QA_USER), false);
+  assert.equal(book.spends.length, 1);
+  assert.equal(book.spends[0]?.p_vdp_match_id, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+  assert.equal(typeof book.spends[0]?.p_vdp_match_id, 'string');
+  assert.equal(book.conversations[0]?.match_method, 'qa_allowlist');
+  assert.equal(book.conversations[0]?.rooftop_id, QA_ROOF);
+  assert.equal(deals.rows.length, 1);
+  const cached = readListingIdentityCache('mc-glass-url', deps.now.getTime());
+  assert.equal(JSON.stringify(cached).includes(QA_ROOF), false);
+  assert.equal(JSON.stringify(cached).includes('evil.example'), false);
+  resetListingIdentityCacheForTests();
+});
+
+test('a QA allowlist stamp hashes the listing id when the fetched VDP URL is absent', async () => {
+  resetListingIdentityCacheForTests();
+  const calls: string[] = [];
+  const { deps, book } = chatDeps({
+    listOnboardedRooftops: async () => [HONDA],
+    lookupListingIdentity: async (listingId: string) => {
+      calls.push('lookup');
+      return {
+        status: 'found' as const,
+        identity: { listingId, marketcheckDealerId: '999' },
+        vehicle: FETCHED_FACTS,
+      };
+    },
+  }, calls);
+
+  await startDealerConversation(QA_USER, {
+    listingId: 'mc-glass-no-url',
+    listingUrl: CLIENT_VDP,
+    vehicle: LYING_VEHICLE,
+  }, { ...deps, qaEnv: glassDeskEnv() });
+
+  assert.equal(book.vdpMatches.length, 1);
+  assert.equal(book.vdpMatches[0]?.url_hash, vdpUrlHash(null, 'mc-glass-no-url'));
+  assert.equal(book.vdpMatches[0]?.url_domain, null);
+  assert.equal(book.vdpMatches[0]?.dealership_id, QA_ROOF);
+  assert.equal(book.vdpMatches[0]?.matcher_version, QA_ALLOWLIST_MATCHER_VERSION);
+  assert.equal(JSON.stringify(book.vdpMatches).includes('evil.example'), false);
+  assert.equal(book.spends[0]?.p_vdp_match_id, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+  resetListingIdentityCacheForTests();
+});
+
+test('a failed QA VDP stamp does not spend a conversation key', async () => {
+  resetListingIdentityCacheForTests();
+  const book = credits(2);
+  const originalFrom = book.from.bind(book);
+  let inserts = 0;
+  const supabase = {
+    ...book,
+    from: (table: string) => {
+      if (table === 'drevvy_vdp_matches') {
+        return {
+          insert: () => {
+            inserts += 1;
+            return {
+              select: () => ({
+                single: async () => ({ data: null, error: { message: 'insert failed' } }),
+              }),
+            };
+          },
+        };
+      }
+      return originalFrom(table);
+    },
+  };
+  const deals = memoryDeals();
+  await assert.rejects(
+    () => startDealerConversation(QA_USER, {
+      listingId: 'mc-glass-fail',
+      listingUrl: CLIENT_VDP,
+      vehicle: LYING_VEHICLE,
+    }, {
+      deals,
+      lifecycle: createMemoryLifecycleRepository(),
+      now: new Date('2026-10-27T16:00:00.000Z'),
+      live: false,
+      supabase: supabase as unknown as DealDeps['supabase'],
+      qaEnv: glassDeskEnv(),
+      rooftops: {
+        listOnboardedRooftops: async () => [HONDA],
+        lookupListingIdentity: async (listingId: string) => ({
+          status: 'found' as const,
+          identity: { listingId, marketcheckDealerId: '999' },
+          vehicle: FETCHED_FACTS,
+        }),
+      },
+    }),
+    (error: unknown) => error instanceof ShopperDealError
+      && error.status === 500
+      && error.code === 'credit_failed',
+  );
+  assert.equal(inserts, 1);
+  assert.equal(book.spends.length, 0);
+  assert.equal(book.conversations.length, 0);
+  assert.equal(deals.rows.length, 0);
+  resetListingIdentityCacheForTests();
+});
+
+test('a shopper outside the QA allowlist cannot open the Glass Desk match', async () => {
+  resetListingIdentityCacheForTests();
+  const calls: string[] = [];
+  const { deps, book } = chatDeps({
+    listOnboardedRooftops: async () => [HONDA],
+    lookupListingIdentity: async (listingId: string) => {
+      calls.push('lookup');
+      return {
+        status: 'found' as const,
+        identity: {
+          listingId,
+          marketcheckDealerId: '1038994',
+          listingUrl: 'https://www.hondacarsorockhill.com/used/civic',
+        },
+        vehicle: FETCHED_FACTS,
+      };
+    },
+  }, calls);
+
+  const started = await startDealerConversation(OTHER_SHOPPER, {
+    listingId: 'mc-not-qa',
+    listingUrl: CLIENT_VDP,
+    vehicle: LYING_VEHICLE,
+  }, { ...deps, qaEnv: glassDeskEnv() });
+  assert.equal(started.match.method, 'marketcheck_dealer_id');
+  assert.equal(started.match.rooftop.id, HONDA.id);
+  assert.equal(book.vdpMatches.length, 1);
+  assert.equal(book.vdpMatches[0]?.dealership_id, HONDA.id);
+  assert.equal(book.vdpMatches[0]?.matcher_version, VDP_MATCHER_VERSION);
+  assert.equal(book.vdpMatches[0]?.match_method, 'dealer_map');
+  assert.equal(book.conversations[0]?.match_method, 'marketcheck_dealer_id');
+  assert.equal(JSON.stringify(book.vdpMatches).includes(QA_ROOF), false);
+
+  await assert.rejects(
+    () => startDealerConversation(OTHER_SHOPPER, {
+      listingId: 'mc-not-qa-off',
+      listingUrl: CLIENT_VDP,
+      vehicle: LYING_VEHICLE,
+    }, {
+      ...deps,
+      qaEnv: glassDeskEnv(),
+      rooftops: {
+        listOnboardedRooftops: async () => [HONDA],
+        lookupListingIdentity: async (listingId: string) => ({
+          status: 'found' as const,
+          identity: { listingId, marketcheckDealerId: '999' },
+          vehicle: FETCHED_FACTS,
+        }),
+      },
+    }),
+    (error: unknown) => error instanceof ShopperDealError && error.code === 'off_network',
+  );
+  await assert.rejects(
+    () => startDealerConversation(QA_USER, {
+      listingId: 'mc-qa-flag-off',
+      listingUrl: CLIENT_VDP,
+      vehicle: LYING_VEHICLE,
+    }, {
+      ...deps,
+      qaEnv: { NODE_ENV: 'test' },
+      rooftops: {
+        listOnboardedRooftops: async () => [HONDA],
+        lookupListingIdentity: async (listingId: string) => ({
+          status: 'found' as const,
+          identity: { listingId, marketcheckDealerId: '999' },
+          vehicle: FETCHED_FACTS,
+        }),
+      },
+    }),
+    (error: unknown) => error instanceof ShopperDealError && error.code === 'off_network',
+  );
+  assert.equal(book.vdpMatches.length, 1);
+  assert.equal(book.spends.length, 1);
+  assert.equal(book.vdpMatches[0]?.matcher_version, VDP_MATCHER_VERSION);
+  resetListingIdentityCacheForTests();
+});
+
+test('rooftop lookup and listings/network do not read drevvy_vdp_matches', () => {
+  const store = readFileSync(join(HERE, '../dealer/rooftop-store.ts'), 'utf8');
+  const cache = readFileSync(join(HERE, '../dealer/listing-rooftop-cache.ts'), 'utf8');
+  const network = readFileSync(join(HERE, 'vdp-ctas.ts'), 'utf8');
+  const match = readFileSync(join(HERE, '../dealer/rooftop-match.ts'), 'utf8');
+  for (const source of [store, cache, network, match]) {
+    assert.equal(source.includes('drevvy_vdp_matches'), false);
+  }
 });

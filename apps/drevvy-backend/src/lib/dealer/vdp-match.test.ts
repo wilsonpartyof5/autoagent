@@ -10,6 +10,7 @@ import { PGlite } from '@electric-sql/pglite';
 import type { OnboardedRooftop } from './rooftop-match';
 import {
   analyticsMatchMethod,
+  QA_ALLOWLIST_MATCHER_VERSION,
   recordInNetworkVdpMatch,
   VDP_MATCHER_VERSION,
   vdpUrlHash,
@@ -34,30 +35,76 @@ test('Analytics match_method maps from the rooftop matcher', () => {
   assert.equal(analyticsMatchMethod('qa_allowlist'), 'none');
 });
 
-test('qa_allowlist does not write an analytics vdp match', async () => {
-  let inserts = 0;
+test('qa_allowlist writes a dealer_map stamp the conversation guard can see', async () => {
+  const inserted: Array<Record<string, unknown>> = [];
   const supabase = {
-    from: () => ({
-      insert: () => {
-        inserts += 1;
-        return { select: () => ({ single: async () => ({ data: { id: 'nope' }, error: null }) }) };
-      },
-    }),
+    from: (table: string) => {
+      assert.equal(table, 'drevvy_vdp_matches');
+      return {
+        insert: (data: Record<string, unknown>) => {
+          assert.equal(Object.prototype.hasOwnProperty.call(data, 'network_status'), false);
+          assert.equal(Object.prototype.hasOwnProperty.call(data, 'drevvy_dealer_id'), false);
+          inserted.push(data);
+          return {
+            select: () => ({
+              single: async () => ({ data: { id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }, error: null }),
+            }),
+          };
+        },
+      };
+    },
   };
+  const fetchedUrl = 'https://www.hondacarsorockhill.com/used/civic';
   const id = await recordInNetworkVdpMatch(supabase as never, {
     listingId: 'mc-qa-1',
+    listingUrl: fetchedUrl,
     match: {
       matched: true,
       network: 'in_network',
-      rooftop: { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', name: '', marketcheckDealerId: null, websiteUrl: null },
+      rooftop: {
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        name: 'Glass Desk',
+        marketcheckDealerId: null,
+        websiteUrl: 'https://glass-desk.example',
+      },
       method: 'qa_allowlist',
       channel: 'in_app_message',
       shopperKnown: true,
       opener: 'A shopper wants your best itemized out-the-door',
     },
   });
-  assert.equal(id, null);
-  assert.equal(inserts, 0);
+  assert.equal(id, 'cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+  assert.equal(inserted.length, 1);
+  assert.equal(inserted[0]?.listing_id, 'mc-qa-1');
+  assert.equal(inserted[0]?.dealership_id, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+  assert.equal(inserted[0]?.match_method, 'dealer_map');
+  assert.equal(inserted[0]?.matcher_version, QA_ALLOWLIST_MATCHER_VERSION);
+  assert.equal(inserted[0]?.url_hash, vdpUrlHash(fetchedUrl, 'mc-qa-1'));
+  assert.equal(inserted[0]?.url_domain, 'hondacarsorockhill.com');
+  assert.equal(JSON.stringify(inserted).includes('glass-desk.example'), false);
+
+  inserted.length = 0;
+  const missingUrl = await recordInNetworkVdpMatch(supabase as never, {
+    listingId: 'mc-qa-2',
+    match: {
+      matched: true,
+      network: 'in_network',
+      rooftop: {
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        name: '',
+        marketcheckDealerId: null,
+        websiteUrl: 'https://glass-desk.example',
+      },
+      method: 'qa_allowlist',
+      channel: 'in_app_message',
+      shopperKnown: true,
+      opener: 'A shopper wants your best itemized out-the-door',
+    },
+  });
+  assert.equal(missingUrl, 'cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+  assert.equal(inserted[0]?.url_hash, vdpUrlHash(null, 'mc-qa-2'));
+  assert.equal(inserted[0]?.url_domain, null);
+  assert.equal(JSON.stringify(inserted).includes('glass-desk.example'), false);
 });
 
 test('vdpUrlHash is sha256 of the listing URL, or listing id when the URL is missing', () => {
