@@ -1,8 +1,8 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest } from 'next/server';
 
 import { readRevealedDealerName } from '@/lib/push/triggers';
 import { forwardOffer, readRequestJson, shopperDeps } from '@/lib/shopper/deal-actions';
-import { shopperDealErrorResponse } from '@/lib/shopper/deals';
+import { shopperPrivateError, shopperPrivateJson } from '@/lib/shopper/deals';
 import { readOfferBody } from '@/lib/shopper/lifecycle';
 import { requireShopperAuth } from '@/lib/shopper/session';
 
@@ -30,8 +30,8 @@ export async function POST(
     const input = readOfferBody(body);
     const deps = await shopperDeps(auth.userId);
     const data = await forwardOffer(auth.userId, id, input, deps, readRevealedDealerName(body));
-    return NextResponse.json({ success: true, data });
+    return shopperPrivateJson({ success: true, data });
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return shopperPrivateError(error);
   }
 }

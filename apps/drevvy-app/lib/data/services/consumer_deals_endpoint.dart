@@ -257,9 +257,15 @@ class HttpConsumerDealsEndpoint extends ConsumerDealsEndpoint {
 /// - A price that is not a whole number drops that row.
 /// - `credits.balance` updates the key count when it is a number.
 ///   `canAdd` and `reason` are not shown.
+/// - `dealer` is `{ name, city, state }` or null. `name` is the onboarded
+///   rooftop's public display name. `city` and `state` are that rooftop's
+///   public city and state, or null when the server does not have them.
+///   Null means off-network, or the rooftop could not be read. The card
+///   still uses letters A, B, C and does not copy `dealer` onto the deal.
+///   These responses use `Cache-Control: private, no-store`.
 /// - `fairPrice`, `trimNotice`, `visit`, `findSimilar`,
-///   `outreachLockedUntilPaid`, `updatedAt`, `quota`, dealer name, phone,
-///   email, and address are not copied onto the deal.
+///   `outreachLockedUntilPaid`, `updatedAt`, `quota`, phone, email, website,
+///   street, salesperson, and MarketCheck ids are not copied onto the deal.
 ConsumerDealsPage _parseList(Map<String, dynamic> root) {
   final data = root['data'];
   if (data is! List) {
@@ -343,6 +349,9 @@ Deal? _dealFromRow(Map<String, dynamic> row, int index) {
 ///   present. An unknown kind is dropped.
 /// - Authors kept are `shopper`, `salesperson`, and `drevvy`. Anything else
 ///   is dropped so a name, phone, or email cannot become the label.
+/// - `dealer` on `data` is `{ name, city, state }` or null, the same public
+///   rooftop label as on a deal. This parser does not show it. A fixture
+///   thread sends null. The response uses `Cache-Control: private, no-store`.
 /// - `shopperFirstName` is not shown. Shopper rows have no name label.
 /// - If `messages` is empty and `opener` is plain text, that opener is
 ///   shown as a Drevvy row. An opener with `@` is dropped.
