@@ -1,11 +1,18 @@
 'use client';
 
 import Link from 'next/link';
-import { useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { useEffect, useRef, useState } from 'react';
 
 import { useGlassTheme } from '@/components/glass/glass-theme';
 import { shopperDeskLabel } from '@/lib/dealer/demo-org';
 import { matchesInboxFilter } from '@/lib/dealer/format';
+import {
+  nextInboxSelection,
+  readConversationDetail,
+  threadHref,
+  visibleConversationId,
+} from '@/lib/dealer/inbox-selection';
 import type {
   ConversationDetail,
   InboxFilter,
@@ -28,20 +35,102 @@ export function InboxDesk({
   previewConversation?: ConversationDetail | null;
   selectedId: string | null;
 }) {
+  const router = useRouter();
   const { rooftopId } = useGlassTheme();
-  const selection = selectedId ?? '';
-  const [shownId, setShownId] = useState(selection);
   const [items, setItems] = useState(initialItems);
-  const [conversation, setConversation] = useState(initialConversation);
-  const [filter, setFilter] = useState<InboxFilter>(
-    initialFilter(initialConversation ?? previewConversation)
+  const [conversation, setConversation] = useState<ConversationDetail | null>(
+    initialConversation ?? previewConversation,
   );
+  const [activeId, setActiveId] = useState<string | null>(
+    selectedId ?? previewConversation?.id ?? null,
+  );
+  const [listOnly, setListOnly] = useState(selectedId == null);
+  const [filter, setFilter] = useState<InboxFilter>(
+    initialFilter(initialConversation ?? previewConversation),
+  );
+  const [loadingId, setLoadingId] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const loadToken = useRef(0);
+  const alive = useRef(true);
+  const latest = useRef({
+    initialItems,
+    initialConversation,
+    previewConversation,
+    selectedId,
+  });
+  latest.current = {
+    initialItems,
+    initialConversation,
+    previewConversation,
+    selectedId,
+  };
+  const serverId = selectedId ?? '';
+  const appliedServerId = useRef(serverId);
 
-  if (shownId !== selection) {
-    setShownId(selection);
-    setItems(initialItems);
-    setConversation(initialConversation);
-    setFilter(initialFilter(initialConversation ?? previewConversation));
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (appliedServerId.current === serverId) return;
+    appliedServerId.current = serverId;
+    const props = latest.current;
+    setItems(props.initialItems);
+    setConversation(
+      props.initialConversation ?? (props.selectedId == null ? props.previewConversation : null),
+    );
+    setActiveId(props.selectedId ?? props.previewConversation?.id ?? null);
+    setListOnly(props.selectedId == null);
+    setLoadError(null);
+  }, [serverId]);
+
+  function openThread(id: string) {
+    const decision = nextInboxSelection({
+      openId: id,
+      currentId: conversation?.id ?? null,
+      previewId: previewConversation?.id ?? null,
+    });
+    setActiveId(decision.activeId);
+    setListOnly(false);
+    setLoadError(null);
+    if (decision.visibleId == null) {
+      setConversation(null);
+    } else if (conversation?.id !== decision.visibleId && previewConversation?.id === decision.visibleId) {
+      setConversation(previewConversation);
+    }
+    router.push(threadHref(id));
+    void loadThread(id);
+  }
+
+  async function loadThread(id: string) {
+    const token = ++loadToken.current;
+    setLoadingId(id);
+    try {
+      const response = await fetch(`/api/dealer/v1/leads/${encodeURIComponent(id)}`, {
+        headers: { accept: 'application/json' },
+      });
+      if (!alive.current || loadToken.current !== token) return;
+      if (!response.ok) {
+        setLoadError('That conversation could not be loaded.');
+        return;
+      }
+      const next = readConversationDetail(await response.json());
+      if (!alive.current || loadToken.current !== token) return;
+      if (!next || next.id !== id) {
+        setLoadError('That conversation could not be loaded.');
+        return;
+      }
+      setConversation(next);
+      setLoadError(null);
+    } catch {
+      if (!alive.current || loadToken.current !== token) return;
+      setLoadError('That conversation could not be loaded.');
+    } finally {
+      if (alive.current && loadToken.current === token) setLoadingId(null);
+    }
   }
 
   const rooftopItems =
@@ -49,14 +138,15 @@ export function InboxDesk({
       ? items
       : items.filter(item => item.rooftopId === rooftopId);
   const visible = rooftopItems.filter(item => matchesInboxFilter(item, filter));
-  const showList = selectedId == null;
-  const detail = conversation ?? previewConversation;
-  const previewId = selectedId == null ? (previewConversation?.id ?? null) : null;
+  const detail = visibleConversationId(activeId, conversation?.id ?? null)
+    ? conversation
+    : null;
+  const showLoading = detail == null && loadingId != null && loadingId === activeId;
 
   return (
     <div className="row desk-split">
       <section
-        className={`g card ${showList ? 'flex' : 'hidden md:flex'} min-h-0 flex-col gap-1.5`}
+        className={`g card ${listOnly ? 'flex' : 'hidden md:flex'} min-h-0 flex-col gap-1.5`}
       >
         <div className="pills" style={{ marginBottom: 8 }}>
           {FILTERS.map(value => {
@@ -83,17 +173,31 @@ export function InboxDesk({
           </p>
         ) : (
           visible.map(item => {
-            const selected = item.id === selectedId || item.id === previewId;
+            const selected = item.id === activeId;
             return (
               <Link
                 key={item.id}
-                href={`/dealer/leads/${item.id}`}
-                aria-current={item.id === selectedId ? 'page' : undefined}
+                href={threadHref(item.id)}
+                aria-current={selected ? 'page' : undefined}
                 className={`lead${selected ? ' on' : ''}`}
+                onClick={(event) => {
+                  if (
+                    event.defaultPrevented
+                    || event.button !== 0
+                    || event.metaKey
+                    || event.altKey
+                    || event.ctrlKey
+                    || event.shiftKey
+                  ) {
+                    return;
+                  }
+                  event.preventDefault();
+                  openThread(item.id);
+                }}
               >
                 <div className="av">{item.shopperFirstName.slice(0, 1)}</div>
                 <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
                     <b>{shopperDeskLabel(item.shopperFirstName, item.shopperRef)}</b>
                     <SlaText sla={item.sla} />
                   </div>
@@ -125,7 +229,7 @@ export function InboxDesk({
         )}
       </section>
       <section
-        className={`g card ${showList ? 'hidden md:flex' : 'flex'} min-h-0 flex-col gap-3`}
+        className={`g card ${listOnly ? 'hidden md:flex' : 'flex'} min-h-0 flex-col gap-3`}
       >
         {detail ? (
           <ConversationPane
@@ -134,8 +238,18 @@ export function InboxDesk({
             onUpdated={(next, nextItems) => {
               setConversation(next);
               setItems(nextItems);
+              setActiveId(next.id);
             }}
           />
+        ) : showLoading ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
+            <p className="t">Loading conversation…</p>
+          </div>
+        ) : loadError && activeId ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
+            <p className="t">Conversation unavailable</p>
+            <p className="mut">{loadError}</p>
+          </div>
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
             <p className="t">Select a conversation</p>

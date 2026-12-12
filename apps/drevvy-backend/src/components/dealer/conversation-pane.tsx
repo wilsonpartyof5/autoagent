@@ -12,7 +12,6 @@ import { shopperDeskLabel } from '@/lib/dealer/demo-org';
 import {
   dollarsToCents,
   formatMoney,
-  formatStamp,
   isOpenStage,
   MARK_SOLD_CONFIRM,
   SHARE_NUMBERS_DISCLAIMER,
@@ -22,6 +21,7 @@ import type {
   DealerDemoError,
   InboxItem,
 } from '@/lib/dealer/types';
+import { LocalStamp } from './local-stamp';
 import { PriceLine, SlaText, StageChip, StageStepper } from './stage-chip';
 
 const ERROR_COPY: Record<DealerDemoError, string> = {
@@ -211,7 +211,7 @@ export function ConversationPane({
                   <p className="mut" style={{ marginTop: 8 }}>
                     {SHARE_NUMBERS_DISCLAIMER}
                   </p>
-                  <p className="mut">{formatStamp(message.sentAt)}</p>
+                  <p className="mut"><LocalStamp iso={message.sentAt} /></p>
                 </div>
               </li>
             );
@@ -231,7 +231,7 @@ export function ConversationPane({
                   {opener ? ' · Templated opener' : ''}
                 </p>
                 <p className="whitespace-pre-wrap">{message.body}</p>
-                <p className="mut">{formatStamp(message.sentAt)}</p>
+                <p className="mut"><LocalStamp iso={message.sentAt} /></p>
               </div>
             </li>
           );

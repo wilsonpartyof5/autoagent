@@ -567,11 +567,21 @@ html[data-drevvy-theme='light']:has(.glass-app) {
 
 .glass-app .lead {
   display: flex;
+  align-items: flex-start;
   gap: 12px;
   padding: 12px;
   border-radius: 16px;
   cursor: pointer;
   border: 1px solid transparent;
+}
+
+/* Stage chips are flex children. Stretch plus border-radius: 999px paints a tall capsule. */
+.glass-app .lead > .chip {
+  flex: none;
+  align-self: flex-start;
+  white-space: nowrap;
+  width: max-content;
+  line-height: 1.2;
 }
 
 .glass-app .lead.on {

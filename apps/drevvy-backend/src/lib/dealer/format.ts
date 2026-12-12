@@ -132,25 +132,53 @@ export function pricesDiffer(
   return statedPriceCents != null && statedPriceCents !== advertisedPriceCents;
 }
 
+const STAMP_MONTHS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+/** Stable UTC label. Dealer UI uses formatLocalStamp so the viewer sees local time. */
 export function formatStamp(iso: string): string {
   const date = new Date(iso);
-  const months = [
-    'Jan',
-    'Feb',
-    'Mar',
-    'Apr',
-    'May',
-    'Jun',
-    'Jul',
-    'Aug',
-    'Sep',
-    'Oct',
-    'Nov',
-    'Dec',
-  ];
+  if (Number.isNaN(date.getTime())) return '';
   const hours = date.getUTCHours().toString().padStart(2, '0');
   const minutes = date.getUTCMinutes().toString().padStart(2, '0');
-  return `${months[date.getUTCMonth()]} ${date.getUTCDate()}, ${hours}:${minutes} UTC`;
+  return `${STAMP_MONTHS[date.getUTCMonth()]} ${date.getUTCDate()}, ${hours}:${minutes} UTC`;
+}
+
+/**
+ * Clock time in an IANA zone. Omit timeZone to use the runtime's local zone.
+ * No zone suffix: the dealer desk shows the viewer's wall clock, not UTC.
+ */
+export function formatLocalStamp(iso: string, timeZone?: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+    timeZone,
+  }).formatToParts(date);
+  const value = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value ?? '';
+  const month = value('month').replace(/\./g, '');
+  const day = value('day');
+  const hour = value('hour');
+  const minute = value('minute');
+  if (!month || !day || hour === '' || minute === '') return '';
+  return `${month} ${day}, ${hour}:${minute}`;
 }
 
 export function formatDuration(minutes: number): string {

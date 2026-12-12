@@ -1,7 +1,7 @@
 import Link from 'next/link';
 
-import { formatStamp } from '@/lib/dealer/format';
 import type { GlobalThreadDetail, GlobalThreadSummary } from '@/lib/dealer/global-messaging';
+import { LocalStamp } from './local-stamp';
 
 function stateLabel(thread: Pick<GlobalThreadSummary, 'needsReply' | 'stageLabel'>): string {
   if (thread.needsReply) return 'Needs reply';
@@ -44,7 +44,7 @@ export function GlobalThreadListView({
                   {thread.shopperFirstName}
                   {thread.qa ? <span className="chip" style={{ marginLeft: 8 }}>QA</span> : null}
                 </b>
-                <span className="mut">{formatStamp(thread.lastMessageAt)}</span>
+                <span className="mut"><LocalStamp iso={thread.lastMessageAt} /></span>
               </div>
               <div className="mut">{thread.dealershipName}</div>
               <div className="mut">{stateLabel(thread)}</div>
@@ -92,7 +92,7 @@ export function GlobalThreadDetailView({ thread }: { thread: GlobalThreadDetail 
         ) : thread.messages.map((message) => (
           <div key={message.id}>
             <div className="mut" style={{ marginBottom: 4 }}>
-              {authorLabel(message.author)} · {formatStamp(message.sentAt)}
+              {authorLabel(message.author)} · <LocalStamp iso={message.sentAt} />
             </div>
             <div className={`bub ${message.author === 'shopper' ? 'them' : 'me'}`}>
               <div style={{ whiteSpace: 'pre-wrap' }}>{message.body}</div>
