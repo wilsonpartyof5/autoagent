@@ -3,7 +3,8 @@
 import { useState } from 'react';
 
 import { SignOutButton } from '@/components/dealer/sign-out-button';
-import { CLOSE_FEE_COPY, formatMoney, formatStamp } from '@/lib/dealer/format';
+import { LocalStamp } from '@/components/dealer/local-stamp';
+import { CLOSE_FEE_COPY, formatMoney } from '@/lib/dealer/format';
 import { DEMO_ROOFTOPS } from '@/lib/dealer/demo-org';
 import type { BillingSnapshot } from '@/lib/dealer/types';
 
@@ -133,7 +134,7 @@ export function SettingsPanel({
                   </td>
                   <td>{formatMoney(charge.amountCents)}</td>
                   <td className="mut">
-                    {formatStamp(charge.closedAt)} · {charge.status}
+                    <LocalStamp iso={charge.closedAt} /> · {charge.status}
                   </td>
                 </tr>
               ))}
