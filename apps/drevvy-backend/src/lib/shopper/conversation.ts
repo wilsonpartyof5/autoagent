@@ -163,13 +163,23 @@ export async function startDealerConversation(
     : await vehicleForInNetworkDeal(listingId, resolved, deps.rooftops);
   const shopperFirstName = deps.supabase ? await loadShopperFirstName(deps.supabase, userId) : null;
   const namedMatch = { ...match, opener: inNetworkOpener(shopperFirstName) };
-  const vdpMatchId = deps.supabase && listingId && match.method !== 'qa_allowlist'
+  // listingUrl is the fetched VDP. The request body URL is not passed in.
+  // Glass Desk needs a drevvy_vdp_matches id or the conversation-key guard
+  // rejects the spend. A failed stamp stops before the key is used.
+  const vdpMatchId = deps.supabase && listingId
     ? await recordInNetworkVdpMatch(deps.supabase, {
       listingId,
       listingUrl: resolved.listingUrl,
       match: namedMatch,
     })
     : null;
+  if (match.method === 'qa_allowlist' && deps.supabase && listingId && !vdpMatchId) {
+    throw new ShopperDealError(
+      'Drevvy could not use a key for this dealer conversation.',
+      500,
+      'credit_failed',
+    );
+  }
   const result = await addShopperCar(userId, {
     ...input,
     vehicle,
