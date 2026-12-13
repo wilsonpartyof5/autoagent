@@ -5,9 +5,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { GET as getSavedCars } from '../../app/api/consumer/saved-cars/route';
-import { DISCOVER_MINUTE_MS } from '@/lib/public-discover/constants';
+import { DISCOVER_DAY_MS, DISCOVER_MINUTE_MS } from '@/lib/public-discover/constants';
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 
+import { McpQuotaError } from '../marketcheck/mcp-client';
 import { ShopperDealError, shopperPrivateError, shopperPrivateJson } from './deals';
 import {
   SAVED_CAR_LIST_DAY_COPY,
@@ -15,8 +16,15 @@ import {
   SAVED_CAR_LIST_PER_DAY,
   SAVED_CAR_LIST_PER_MINUTE,
   SAVED_CAR_LIST_UNAVAILABLE_COPY,
+  SAVED_CAR_SAVE_DAY_COPY,
+  SAVED_CAR_SAVE_MINUTE_COPY,
+  SAVED_CAR_SAVE_PER_DAY,
+  SAVED_CAR_SAVE_PER_MINUTE,
+  SAVED_CAR_SAVE_UNAVAILABLE_COPY,
   readSavedCarList,
   savedCarListLimitWindows,
+  savedCarSaveLimitWindows,
+  saveLimitedSavedCar,
 } from './saved-car-rate-limit';
 import {
   LISTING_DATA_MESSAGE,
@@ -429,10 +437,13 @@ test('a heart save still looks up one car and does not spend a key', async () =>
 
   const route = readFileSync(join(HERE, '../../app/api/consumer/saved-cars/route.ts'), 'utf8');
   const post = route.slice(route.indexOf('export async function POST'));
-  assert.match(post, /saveSavedCar\(/);
+  assert.match(post, /saveLimitedSavedCar\(/);
   assert.equal(post.includes('readSavedCarList'), false);
   assert.equal(post.includes('enforceSavedCarListLimit'), false);
   assert.equal(post.includes('takeDurableLimits'), false);
+  const limiter = readFileSync(join(HERE, 'saved-car-rate-limit.ts'), 'utf8');
+  const limited = limiter.slice(limiter.indexOf('export async function saveLimitedSavedCar'));
+  assert.ok(limited.indexOf('enforceSavedCarSaveLimit') < limited.indexOf('saveSavedCar'));
   assert.equal(post.includes('unlockMarketAndSave'), false);
   assert.equal(post.includes('spendMarketSaveKey'), false);
   assert.equal(post.includes('consumeCredit'), false);
@@ -599,4 +610,191 @@ test('GET /api/consumer/saved-cars is private and not stored', async () => {
   const read = reader.slice(reader.indexOf('export async function readSavedCarList'));
   assert.ok(read.indexOf('enforceSavedCarListLimit') < read.indexOf('listSavedCars'));
   assert.equal(read.includes('cache.set'), false);
+});
+
+test('a repeat save of the same car does not call MarketCheck again', async () => {
+  const repo = memoryRepo();
+  let lookups = 0;
+  const deps = {
+    repo,
+    ownsDeal: async () => false,
+    lookup: async () => {
+      lookups += 1;
+      return liveDetail();
+    },
+    now: new Date('2026-10-14T12:00:00.000Z'),
+  };
+  const first = await saveSavedCar('shopper-1', {
+    listingId: 'mc-listing-1',
+    vin: '1GNSKCKD5RR123456',
+  }, deps);
+  assert.equal(first.listing?.price, 52900);
+  assert.equal(lookups, 1);
+
+  const again = await saveSavedCar('shopper-1', { listingId: 'mc-listing-1' }, deps);
+  assert.equal(again.listing, null);
+  assert.equal(again.vin, '1GNSKCKD5RR123456');
+  assert.equal(again.savedAt, first.savedAt);
+  assert.equal(lookups, 1);
+  assert.equal(repo.rows.length, 1);
+});
+
+test('a tight heart-save loop is 429 before any listing lookup', async () => {
+  assert.equal(SAVED_CAR_SAVE_PER_MINUTE, 30);
+  assert.equal(SAVED_CAR_SAVE_PER_DAY, 200);
+  const windows = savedCarSaveLimitWindows('shopper-1');
+  assert.equal(windows[0]?.limit, SAVED_CAR_SAVE_PER_MINUTE);
+  assert.equal(windows[0]?.windowMs, DISCOVER_MINUTE_MS);
+  assert.equal(windows[1]?.limit, SAVED_CAR_SAVE_PER_DAY);
+  assert.equal(windows[1]?.windowMs, DISCOVER_DAY_MS);
+  for (const window of windows) {
+    assert.equal(window.bucket.length >= 8 && window.bucket.length <= 180, true);
+  }
+  assert.notEqual(windows[0]?.bucket, windows[1]?.bucket);
+  assert.notEqual(windows[0]?.bucket, savedCarListLimitWindows('shopper-1')[0]?.bucket);
+  assert.notEqual(
+    savedCarSaveLimitWindows('shopper-1')[0]?.bucket,
+    savedCarSaveLimitWindows('shopper-2')[0]?.bucket,
+  );
+
+  const store = new MemoryRateLimitStore();
+  const repo = memoryRepo();
+  let lookups = 0;
+  const deps = {
+    repo,
+    ownsDeal: async () => false,
+    lookup: async () => {
+      lookups += 1;
+      return liveDetail();
+    },
+    now: new Date(MINUTE),
+  };
+  const limits = { store, nowMs: MINUTE, env: { NODE_ENV: 'test' } as NodeJS.ProcessEnv };
+
+  for (let index = 0; index < SAVED_CAR_SAVE_PER_MINUTE; index += 1) {
+    const saved = await saveLimitedSavedCar('shopper-1', { listingId: `mc-save-${index}` }, deps, limits);
+    assert.equal(saved.listing?.price, 52900);
+  }
+  await assert.rejects(
+    () => saveLimitedSavedCar('shopper-1', { listingId: 'mc-save-blocked' }, deps, limits),
+    (error: unknown) => error instanceof ShopperDealError
+      && error.status === 429
+      && error.code === 'rate_limited'
+      && error.message === SAVED_CAR_SAVE_MINUTE_COPY,
+  );
+  assert.equal(lookups, SAVED_CAR_SAVE_PER_MINUTE);
+
+  const other = await saveLimitedSavedCar('shopper-2', { listingId: 'mc-save-other' }, deps, limits);
+  assert.equal(other.listing?.price, 52900);
+  assert.equal(lookups, SAVED_CAR_SAVE_PER_MINUTE + 1);
+});
+
+test('the saved-car save day cap returns 429 and does not read another listing', async () => {
+  const store = new MemoryRateLimitStore();
+  const repo = memoryRepo();
+  let lookups = 0;
+  const deps = {
+    repo,
+    ownsDeal: async () => false,
+    lookup: async () => {
+      lookups += 1;
+      return null;
+    },
+    now: new Date(MINUTE),
+  };
+  const minutes = Math.ceil(SAVED_CAR_SAVE_PER_DAY / SAVED_CAR_SAVE_PER_MINUTE);
+  for (let minute = 0; minute < minutes; minute += 1) {
+    const slots = Math.min(
+      SAVED_CAR_SAVE_PER_MINUTE,
+      SAVED_CAR_SAVE_PER_DAY - minute * SAVED_CAR_SAVE_PER_MINUTE,
+    );
+    for (let slot = 0; slot < slots; slot += 1) {
+      const index = minute * SAVED_CAR_SAVE_PER_MINUTE + slot;
+      await saveLimitedSavedCar('shopper-1', { listingId: `mc-day-${index}` }, deps, {
+        store,
+        nowMs: MINUTE + minute * DISCOVER_MINUTE_MS,
+      });
+    }
+  }
+  assert.equal(lookups, SAVED_CAR_SAVE_PER_DAY);
+  await assert.rejects(
+    () => saveLimitedSavedCar('shopper-1', { listingId: 'mc-day-extra' }, deps, {
+      store,
+      nowMs: MINUTE + minutes * DISCOVER_MINUTE_MS,
+    }),
+    (error: unknown) => error instanceof ShopperDealError
+      && error.status === 429
+      && error.code === 'rate_limited'
+      && error.message === SAVED_CAR_SAVE_DAY_COPY,
+  );
+  assert.equal(lookups, SAVED_CAR_SAVE_PER_DAY);
+});
+
+test('a down saved-car save limiter does not call MarketCheck', async () => {
+  let lookups = 0;
+  await assert.rejects(
+    () => saveLimitedSavedCar('shopper-1', { listingId: 'mc-listing-1' }, {
+      repo: memoryRepo(),
+      ownsDeal: async () => false,
+      lookup: async () => {
+        lookups += 1;
+        return liveDetail();
+      },
+      now: new Date(MINUTE),
+    }, {
+      nowMs: MINUTE,
+      store: {
+        async hit() {
+          throw new Error('db down');
+        },
+      },
+    }),
+    (error: unknown) => error instanceof ShopperDealError
+      && error.status === 503
+      && error.code === 'rate_limit_unavailable'
+      && error.message === SAVED_CAR_SAVE_UNAVAILABLE_COPY,
+  );
+  assert.equal(lookups, 0);
+});
+
+test('a MarketCheck quota refusal is temporarily unavailable, not a missing listing', async () => {
+  const repo = memoryRepo();
+  repo.rows.push(savedRow('shopper-1', 1, 'mc-listing-1'));
+  await assert.rejects(
+    () => listSavedCars('shopper-1', {
+      repo,
+      ownsDeal: async () => false,
+      lookup: async () => {
+        throw new McpQuotaError();
+      },
+      now: new Date('2026-10-14T12:00:00.000Z'),
+    }),
+    (error: unknown) => error instanceof McpQuotaError,
+  );
+  assert.equal(repo.rows.length, 1);
+  assert.equal(repo.rows[0]?.listingId, 'mc-listing-1');
+
+  await assert.rejects(
+    () => saveSavedCar('shopper-1', { listingId: 'mc-quota-new' }, {
+      repo: memoryRepo(),
+      ownsDeal: async () => false,
+      lookup: async () => {
+        throw new McpQuotaError(120);
+      },
+      now: new Date('2026-10-14T12:00:00.000Z'),
+    }),
+    (error: unknown) => error instanceof McpQuotaError && error.retryAfter === 120,
+  );
+
+  const response = shopperPrivateError(new McpQuotaError(120));
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get('retry-after'), '120');
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  const body = await response.json() as {
+    success: boolean;
+    error: { code: string; message: string };
+  };
+  assert.equal(body.success, false);
+  assert.equal(body.error.code, 'upstream_quota');
+  assert.equal(body.error.message, 'Live vehicle inventory is temporarily unavailable. Please try again later.');
 });

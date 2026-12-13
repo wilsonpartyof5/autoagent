@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 
-import { DEMO_ROOFTOPS } from '@/lib/dealer/demo-org';
+import { resolveGlassRooftops } from '@/lib/dealer/desk-pages';
 
 export type GlassTheme = 'dark' | 'light';
 
@@ -77,27 +77,26 @@ export function GlassThemeScript() {
   );
 }
 
-function fallbackRooftops(): GlassRooftop[] {
-  return DEMO_ROOFTOPS.map((rooftop) => ({ id: rooftop.id, name: rooftop.name }));
-}
-
 export function GlassRoot({
   children,
   rooftops,
   canSwitchAllRooftops = false,
   defaultRooftop,
+  allowDemoFixtures = false,
 }: {
   children: ReactNode;
   rooftops?: GlassRooftop[];
   canSwitchAllRooftops?: boolean;
   defaultRooftop?: string;
+  /** Demo walkthrough and unauthenticated preview only. Live sessions pass false. */
+  allowDemoFixtures?: boolean;
 }) {
   const rooftopKey = (rooftops ?? []).map((item) => item.id).join('|');
   const available = useMemo(
-    () => (rooftops && rooftops.length > 0 ? rooftops : fallbackRooftops()),
+    () => resolveGlassRooftops(rooftops, allowDemoFixtures),
     // rooftopKey is the stable identity of the live membership list.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rooftopKey],
+    [rooftopKey, allowDemoFixtures],
   );
   const initialId = defaultRooftop
     ?? (canSwitchAllRooftops ? 'all' : available[0]?.id ?? 'all');

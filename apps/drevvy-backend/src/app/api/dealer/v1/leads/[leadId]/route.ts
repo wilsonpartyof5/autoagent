@@ -18,7 +18,7 @@ export async function GET(
   return privateNoStore(await withDealerApi(
     request,
     async (session) => {
-      const conversation = await presentLiveConversation(session, leadId);
+      const conversation = await presentLiveConversation(session, leadId, new Date(), 'detail');
       if (!conversation) return NextResponse.json({ error: 'not_found' }, { status: 404 });
       return NextResponse.json({ source: 'live', conversation });
     },

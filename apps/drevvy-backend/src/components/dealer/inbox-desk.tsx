@@ -8,8 +8,10 @@ import { useGlassTheme } from '@/components/glass/glass-theme';
 import { shopperDeskLabel } from '@/lib/dealer/demo-org';
 import { matchesInboxFilter } from '@/lib/dealer/format';
 import {
+  filterAfterThreadOpen,
   nextInboxSelection,
   readConversationDetail,
+  readDeskFilter,
   threadHref,
   visibleConversationId,
 } from '@/lib/dealer/inbox-selection';
@@ -28,12 +30,15 @@ export function InboxDesk({
   initialConversation,
   previewConversation = null,
   selectedId,
+  initialFilter = null,
 }: {
   initialItems: InboxItem[];
   initialConversation: ConversationDetail | null;
   /** Desktop split fills the detail pane with this thread until a row is opened. */
   previewConversation?: ConversationDetail | null;
   selectedId: string | null;
+  /** Tab from the desk URL. All stays All when a thread in another bucket is opened. */
+  initialFilter?: string | null;
 }) {
   const router = useRouter();
   const { rooftopId } = useGlassTheme();
@@ -46,7 +51,7 @@ export function InboxDesk({
   );
   const [listOnly, setListOnly] = useState(selectedId == null);
   const [filter, setFilter] = useState<InboxFilter>(
-    initialFilter(initialConversation ?? previewConversation),
+    filterAfterThreadOpen(initialFilter, initialConversation ?? previewConversation),
   );
   const [loadingId, setLoadingId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -75,6 +80,11 @@ export function InboxDesk({
   }, []);
 
   useEffect(() => {
+    const requested = readDeskFilter(initialFilter);
+    if (requested) setFilter(requested);
+  }, [initialFilter]);
+
+  useEffect(() => {
     if (appliedServerId.current === serverId) return;
     appliedServerId.current = serverId;
     const props = latest.current;
@@ -101,11 +111,12 @@ export function InboxDesk({
     } else if (conversation?.id !== decision.visibleId && previewConversation?.id === decision.visibleId) {
       setConversation(previewConversation);
     }
-    router.push(threadHref(id));
+    router.push(threadHref(id, filter));
     void loadThread(id);
   }
 
   async function loadThread(id: string) {
+    if (!id) return;
     const token = ++loadToken.current;
     setLoadingId(id);
     try {
@@ -178,7 +189,7 @@ export function InboxDesk({
             return (
               <Link
                 key={item.id}
-                href={threadHref(item.id)}
+                href={threadHref(item.id, filter)}
                 aria-current={selected ? 'page' : undefined}
                 className={`lead${selected ? ' on' : ''}`}
                 onClick={(event) => {
@@ -260,17 +271,4 @@ export function InboxDesk({
       </section>
     </div>
   );
-}
-
-function initialFilter(conversation: ConversationDetail | null): InboxFilter {
-  if (!conversation) return 'needs_reply';
-  if (conversation.needsReply) return 'needs_reply';
-  if (
-    conversation.stage === 'new_request' ||
-    conversation.stage === 'in_conversation' ||
-    conversation.stage === 'numbers_shared'
-  ) {
-    return 'in_chat';
-  }
-  return 'all';
 }

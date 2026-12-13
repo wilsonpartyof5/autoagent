@@ -32,6 +32,7 @@ import {
 } from './market-unlock-store';
 import { readSaveCarInput, saveSavedCar, type SavedCarDeps, type SavedCarView } from './saved-cars';
 
+export const MARKET_IN_FLIGHT_MESSAGE = 'This check is already running.';
 export const MARKET_KEY_BACK_MESSAGE = "We couldn't load this. Your key is back.";
 export const MARKET_HELD_MESSAGE = 'Still checking. This can take a minute.';
 export const MARKET_UNCONFIRMED_MESSAGE = "We couldn't load this yet. We're fixing it.";
@@ -146,6 +147,9 @@ export async function unlockMarketAndSave(
   if (claim.action === 'unavailable') {
     throw new ShopperDealError(GUARD_UNAVAILABLE_MESSAGE, 503, 'service_unavailable');
   }
+  if (claim.action === 'in_flight') {
+    throw new ShopperDealError(MARKET_IN_FLIGHT_MESSAGE, 409, 'in_flight');
+  }
   if (claim.action === 'rate_limited') {
     if (claim.hold) return finishHeldRefund(userId, input.listingId, refund, guard, now);
     throw new ShopperDealError(RATE_LIMIT_MESSAGE, 429, 'rate_limited');
@@ -213,7 +217,9 @@ export async function unlockMarketAndSave(
   const intel = lookup.intel;
 
   if (!marketIntelHasValue(intel)) {
-    if (!lookupThrew && lookup.shopperMiss) {
+    if (lookup.upstreamRetry) {
+      await guard.rememberUpstreamAttempt(userId, input.listingId, now);
+    } else if (!lookupThrew && lookup.shopperMiss) {
       await guard.rememberShopperMiss?.(userId, input.listingId, now);
     } else if (!lookupThrew && sharedMissAllowed(input, lookup)) {
       await guard.rememberMiss(input.listingId, now);

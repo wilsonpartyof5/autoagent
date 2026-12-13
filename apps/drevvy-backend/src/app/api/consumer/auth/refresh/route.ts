@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { privateNoStore } from '@/lib/http/private-no-store';
 import {
   anonAuthClient,
   consumerAuthErrorResponse,
@@ -34,7 +35,7 @@ export async function POST(request: NextRequest) {
       throw new ConsumerAuthError('This Drevvy account is disabled.', 403, 'account_disabled');
     }
 
-    return NextResponse.json({
+    return privateNoStore(NextResponse.json({
       success: true,
       data: publicConsumerSession({
         accessToken: data.session.access_token,
@@ -42,8 +43,8 @@ export async function POST(request: NextRequest) {
         expiresAt: data.session.expires_at,
         userId: data.user.id,
       }),
-    });
+    }));
   } catch (error) {
-    return consumerAuthErrorResponse(error);
+    return privateNoStore(consumerAuthErrorResponse(error));
   }
 }

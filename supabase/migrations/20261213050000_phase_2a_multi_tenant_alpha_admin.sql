@@ -344,18 +344,20 @@ begin
   end if;
 end $$;
 
+-- 20261213031500 already created public.security_events
+-- (event_type, actor_role, dealership_id, metadata) with immutability triggers.
+-- Create that same shape only when this file runs on a database that lacks it.
 create table if not exists public.security_events (
   id uuid primary key default gen_random_uuid(),
-  event_name text not null,
-  actor_user_id uuid,
-  actor_email text,
-  target_dealership_id uuid,
-  route text,
-  ip_hash text,
-  detail jsonb not null default '{}'::jsonb,
   created_at timestamptz not null default now(),
-  constraint security_events_name_length check (char_length(event_name) between 1 and 80),
-  constraint security_events_ip_hash_shape check (ip_hash is null or ip_hash ~ '^[0-9a-f]{64}$')
+  event_type text not null,
+  actor_user_id uuid,
+  actor_role text,
+  dealership_id uuid,
+  target_type text,
+  target_id text,
+  ip_hash text,
+  metadata jsonb not null default '{}'::jsonb
 );
 
 create table if not exists private.admin_inspect_audit (
@@ -602,19 +604,21 @@ begin
   end if;
 
   insert into public.security_events (
-    event_name,
+    event_type,
     actor_user_id,
-    actor_email,
-    route,
+    actor_role,
+    target_type,
+    target_id,
     ip_hash,
-    detail
+    metadata
   ) values (
     'alpha_admin_access',
     p_admin_user_id,
-    v_email,
+    'platform_admin',
+    'route',
     v_route,
     p_ip_hash,
-    '{}'::jsonb
+    jsonb_build_object('actor_email', v_email)
   )
   returning id into v_id;
 
@@ -675,21 +679,28 @@ begin
   returning id into v_id;
 
   insert into public.security_events (
-    event_name,
+    event_type,
     actor_user_id,
-    actor_email,
-    target_dealership_id,
-    route,
+    actor_role,
+    dealership_id,
+    target_type,
+    target_id,
     ip_hash,
-    detail
+    metadata
   ) values (
     'alpha_admin_inspect',
     p_admin_user_id,
-    v_email,
+    'platform_admin',
     p_target_dealership_id,
-    v_route,
+    'rooftop',
+    p_target_dealership_id::text,
     p_ip_hash,
-    jsonb_build_object('action', v_action, 'audit_id', v_id)
+    jsonb_build_object(
+      'action', v_action,
+      'route', v_route,
+      'actor_email', v_email,
+      'audit_id', v_id
+    )
   );
 
   return v_id;

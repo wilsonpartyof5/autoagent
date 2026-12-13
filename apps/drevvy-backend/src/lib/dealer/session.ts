@@ -13,12 +13,14 @@ import { createClient } from '@/lib/supabase/server';
 import {
   DEMO_DEALER_COOKIE,
   demoSessionSecret,
+  isDemoDeskAllowed,
   openDemoDealerSession,
 } from './demo-session';
 import {
   CANONICAL_DEALER_ROLES,
   highestDealerRole as highestCanonicalDealerRole,
   mapCanonicalDealerRole,
+  roleIsOwnerOrGm,
   roleMaySwitchAllMemberships,
   type DealerRole,
 } from './roles';
@@ -96,6 +98,39 @@ export function sessionRooftopIds(session: DealerSession, requested?: string | n
   const ids = session.rooftops.map((rooftop) => rooftop.id);
   if (!requested || requested === 'all') return ids;
   return ids.includes(requested) ? [requested] : [];
+}
+
+/** Role on one rooftop. Never the caller's highest role across memberships. */
+export function ownerGmOnRooftop(session: DealerSession, rooftopId: string): boolean {
+  return session.rooftops.some((rooftop) => rooftop.id === rooftopId && roleIsOwnerOrGm(rooftop.role));
+}
+
+/**
+ * Billing scope. A named rooftop requires owner or gm on that rooftop.
+ * With no selection, only rooftops where this user is owner or gm are included.
+ */
+export function billingRooftopIds(session: DealerSession, requested?: string | null): string[] {
+  if (requested && requested !== 'all') {
+    if (!ownerGmOnRooftop(session, requested)) {
+      throw new DealerAuthError(
+        'Owner/GM access is required for this rooftop.',
+        403,
+        'forbidden',
+      );
+    }
+    return [requested];
+  }
+  const ids = session.rooftops
+    .filter((rooftop) => roleIsOwnerOrGm(rooftop.role))
+    .map((rooftop) => rooftop.id);
+  if (ids.length === 0) {
+    throw new DealerAuthError(
+      'Owner/GM access is required for this rooftop.',
+      403,
+      'forbidden',
+    );
+  }
+  return ids;
 }
 
 function parseBearerToken(authorization: string | null): string | null {
@@ -358,6 +393,7 @@ export async function loadDealerSession(
 }
 
 async function loadDemoDealerSession(): Promise<DealerSession | null> {
+  if (!isDemoDeskAllowed()) return null;
   const secret = demoSessionSecret();
   if (!secret) return null;
   const jar = await cookies();
@@ -367,6 +403,7 @@ async function loadDemoDealerSession(): Promise<DealerSession | null> {
 export async function loadDealerPageSession(options?: DealerAuthOptions): Promise<DealerSession | null> {
   const live = await loadDealerSession(undefined, options);
   if (live) return live;
+  if (!isDemoDeskAllowed()) return null;
   return loadDemoDealerSession();
 }
 

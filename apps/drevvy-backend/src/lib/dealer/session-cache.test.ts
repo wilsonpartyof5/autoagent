@@ -322,6 +322,8 @@ test('platform admin, billing, and mark-sold bypass the verified-token cache', a
   const routes = [
     '../../app/api/dealer/v1/billing/route.ts',
     '../../app/api/dealer/v1/leads/[leadId]/sold/route.ts',
+    '../../app/api/dealer/v1/leads/[leadId]/messages/route.ts',
+    '../../app/api/dealer/v1/leads/[leadId]/numbers/route.ts',
     '../../app/dealer/(desk)/billing/page.tsx',
     '../../app/dealer/actions.ts',
     '../../app/dealer/demo-actions.ts',

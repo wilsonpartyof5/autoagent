@@ -164,6 +164,11 @@ export function roleMaySwitchAllMemberships(role: DealerRole): boolean {
   return role === 'owner' || role === 'gm';
 }
 
+/** Billing and mark-sold on one rooftop. Legacy owner_gm is already mapped to gm. */
+export function roleIsOwnerOrGm(role: DealerRole): boolean {
+  return role === 'owner' || role === 'gm';
+}
+
 export function dealerRoleLabel(role: DealerRole): string {
   return DEALER_ROLE_PROFILES.find((profile) => profile.id === role)?.label ?? role;
 }

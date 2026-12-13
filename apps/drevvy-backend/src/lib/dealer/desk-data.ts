@@ -47,6 +47,7 @@ export async function loadDeskInbox(session: DealerSession | null): Promise<Desk
       const preview = previewId ? await presentLiveConversation(session, previewId) : null;
       return { source: 'live', items, preview };
     }
+    return { source: 'live', items: [], preview: null };
   }
   const fixtures = threadFixtureEnabled() ? isolatedInboxItems('all') : [];
   return {
@@ -65,7 +66,7 @@ export async function loadDeskConversation(
       return { source: 'live', items: [], conversation: null };
     }
     const [conversation, items] = await Promise.all([
-      presentLiveConversation(session, leadId),
+      presentLiveConversation(session, leadId, new Date(), 'detail'),
       listLiveInbox(session, 'all', null),
     ]);
     return { source: 'live', items: items ?? [], conversation };
@@ -84,42 +85,48 @@ export async function loadDeskConversation(
   };
 }
 
+function emptyLiveAnalytics(ranges: AnalyticsRange[]): AnalyticsSummary[] {
+  return ranges.map((range) => ({
+    source: 'live' as const,
+    range,
+    rangeLabel: RANGE_LABEL[range],
+    replyRate: 0,
+    medianFirstReplyMinutes: 0,
+    conversationsStarted: 0,
+    conversationsClosed: 0,
+    numbersShared: 0,
+  }));
+}
+
+function emptyLiveBilling(session: DealerSession): BillingSnapshot {
+  return {
+    source: 'live',
+    role: session.role,
+    dayToDay: 'free',
+    closeFeeCents: CLOSE_FEE_CENTS,
+    closeFeeLabel: CLOSE_FEE_COPY,
+    paymentMethod: null,
+    charges: [],
+  };
+}
+
 export async function loadDeskAnalytics(session: DealerSession | null): Promise<AnalyticsSummary[]> {
   const ranges: AnalyticsRange[] = ['7d', '30d', '90d'];
   if (isLiveDealerSession(session)) {
-    if (session.rooftops.length === 0) {
-      return ranges.map((range) => ({
-        source: 'live' as const,
-        range,
-        rangeLabel: RANGE_LABEL[range],
-        replyRate: 0,
-        medianFirstReplyMinutes: 0,
-        conversationsStarted: 0,
-        conversationsClosed: 0,
-        numbersShared: 0,
-      }));
-    }
+    if (session.rooftops.length === 0) return emptyLiveAnalytics(ranges);
     const bundle = await loadLiveDeskBundle(sessionRooftopIds(session, null));
     if (bundle) return analyticsForLiveBundle(bundle, ranges);
+    return emptyLiveAnalytics(ranges);
   }
   return ranges.map((range) => analyticsSummary(range));
 }
 
 export async function loadDeskBilling(session: DealerSession | null): Promise<BillingSnapshot> {
   if (isLiveDealerSession(session)) {
-    if (session.rooftops.length === 0) {
-      return {
-        source: 'live',
-        role: session.role,
-        dayToDay: 'free',
-        closeFeeCents: CLOSE_FEE_CENTS,
-        closeFeeLabel: CLOSE_FEE_COPY,
-        paymentMethod: { brand: 'Visa', last4: '4242', placeholder: true },
-        charges: [],
-      };
-    }
+    if (session.rooftops.length === 0) return emptyLiveBilling(session);
     const live = await liveBilling(session);
     if (live) return live;
+    return emptyLiveBilling(session);
   }
   return billingSnapshot();
 }

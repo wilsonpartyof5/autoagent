@@ -1,3 +1,4 @@
+-- non-transactional
 -- supabase: disable-transaction
 -- Phase 2A analytics indexes. One CREATE INDEX CONCURRENTLY per statement.
 -- Do not wrap this file in a transaction. Do not mix these statements into

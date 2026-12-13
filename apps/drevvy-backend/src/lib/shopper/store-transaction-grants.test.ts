@@ -118,15 +118,23 @@ function sqlStatements(sql: string): string[] {
     .filter((statement) => statement.length > 0);
 }
 
+function isNonTransactional(sql: string): boolean {
+  const head = sql.slice(0, 400).toLowerCase();
+  return head.includes('-- non-transactional')
+    || head.includes('-- supabase: disable-transaction');
+}
+
 async function applyMigrations(db: PGlite): Promise<void> {
   const files = readdirSync(MIGRATIONS).filter((name) => name.endsWith('.sql')).sort();
   for (const file of files) {
     const sql = readFileSync(join(MIGRATIONS, file), 'utf8');
     try {
-      // CREATE INDEX CONCURRENTLY cannot share a transaction. Supabase runs
-      // those companion files one statement at a time.
-      if (/create index concurrently/i.test(sql)) {
-        for (const statement of sqlStatements(sql)) {
+      if (isNonTransactional(sql)) {
+        // PGlite runs each exec inside a transaction. CREATE INDEX CONCURRENTLY
+        // cannot. The file on disk stays concurrent for production; this harness
+        // builds the same indexes one statement at a time without that keyword.
+        const body = sql.replace(/\bconcurrently\b/gi, '');
+        for (const statement of sqlStatements(body)) {
           await db.exec(statement);
         }
       } else {
@@ -200,6 +208,21 @@ describe('held store transaction grants', { concurrency: 1, timeout: 180_000 }, 
     const notices: string[] = [];
     await prepare(db);
     await applyMigrations(db);
+    await db.exec(readFileSync(
+      join(MIGRATIONS, '20261213050000_phase_2a_multi_tenant_alpha_admin.sql'),
+      'utf8',
+    ));
+    await db.query(
+      `select public.record_alpha_admin_inspection(
+        $1::uuid, 'dw@drevvy.com', $2::uuid, 'dashboard',
+        '/api/admin/v1/inspect/rooftops/x/dashboard', null
+      )`,
+      [USER_A, USER_B],
+    );
+    const inspected = await db.query<{ event_type: string }>(
+      `select event_type from public.security_events where event_type = 'alpha_admin_inspect'`,
+    );
+    assert.equal(inspected.rows[0]?.event_type, 'alpha_admin_inspect');
     await db.exec(`
       insert into auth.users (id, email) values
         ('${USER_A}', 'a@example.com'),

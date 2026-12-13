@@ -1,3 +1,4 @@
+import { McpQuotaError } from '../marketcheck/mcp-client';
 import { redactShopperDealerIdentity } from './redact-dealer';
 import { ShopperDealError, isShopperListingId } from './deals';
 
@@ -153,6 +154,7 @@ export async function saveSavedCar(userId: string, body: unknown, deps: SavedCar
     movedToDealId: input.movedToDealId === undefined ? existing?.movedToDealId ?? null : input.movedToDealId,
   };
   const saved = await deps.repo.save(row);
+  if (existing) return { ...saved, listing: null };
   return withLiveListing(saved, deps.lookup);
 }
 
@@ -271,6 +273,7 @@ async function withLiveListing(row: SavedCarRow, lookup: ListingLookup): Promise
       listingId: row.listingId,
       message: error instanceof Error ? error.message : 'unknown',
     }));
+    if (error instanceof McpQuotaError) throw error;
   }
   return { ...row, listing };
 }

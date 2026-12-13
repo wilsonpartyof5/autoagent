@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server';
 import { withDealerApi } from '@/lib/dealer/desk-api';
 import { liveBilling, markLiveSold } from '@/lib/dealer/live-store';
 import { errorStatus, markSoldHttp } from '@/lib/dealer/mock';
+import { forbiddenRooftopResponse } from '@/lib/dealer/rooftop-auth';
 
 export const dynamic = 'force-dynamic';
 
@@ -16,9 +17,10 @@ export async function POST(
     async (session) => {
       const result = await markLiveSold(session, leadId);
       if (!result.ok) {
+        if (result.error === 'forbidden') return forbiddenRooftopResponse();
         return NextResponse.json({ error: result.error }, { status: errorStatus(result.error) });
       }
-      const billing = await liveBilling(session);
+      const billing = await liveBilling(session, [result.data.rooftopId]);
       return NextResponse.json({
         source: 'live',
         conversation: result.data,

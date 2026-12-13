@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { consumerAuthErrorResponse, requireConsumerAuth } from '@/lib/consumer/auth';
+import { privateNoStore } from '@/lib/http/private-no-store';
 import { handleConsumerProfileDelete } from '@/lib/shopper/account-deletion';
 import { readRequestJson } from '@/lib/shopper/deal-actions';
 import {
@@ -32,7 +33,7 @@ export async function GET(request: NextRequest) {
       .select(columns)
       .eq('user_id', auth.userId)
       .maybeSingle());
-    return NextResponse.json({ success: true, data: profileFromRow(auth.userId, data) });
+    return privateNoStore(NextResponse.json({ success: true, data: profileFromRow(auth.userId, data) }));
   } catch (error) {
     return profileErrorResponse(error);
   }
@@ -54,7 +55,7 @@ export async function PATCH(request: NextRequest) {
     if (!data) {
       throw new ProfileError('Profile not found.', 404, 'profile_missing');
     }
-    return NextResponse.json({ success: true, data: profileFromRow(auth.userId, data) });
+    return privateNoStore(NextResponse.json({ success: true, data: profileFromRow(auth.userId, data) }));
   } catch (error) {
     return profileErrorResponse(error);
   }
@@ -84,10 +85,10 @@ function text(value: unknown): string | null {
 
 function profileErrorResponse(error: unknown): NextResponse {
   if (error instanceof ProfileError) {
-    return NextResponse.json(
+    return privateNoStore(NextResponse.json(
       { success: false, error: { code: error.code, message: error.message } },
       { status: error.status },
-    );
+    ));
   }
-  return consumerAuthErrorResponse(error);
+  return privateNoStore(consumerAuthErrorResponse(error));
 }

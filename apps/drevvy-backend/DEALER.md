@@ -75,8 +75,8 @@ The inbox timer is a display value. It is not an SLA policy.
 | `GET`  | `/api/dealer/v1/leads/:leadId`                              | `{ source, conversation }` including `messages`             |
 | `POST` | `/api/dealer/v1/leads/:leadId/messages`                     | `{ body }`                                                  |
 | `POST` | `/api/dealer/v1/leads/:leadId/numbers`                      | `{ statedPriceCents, writtenOtdCents?, note? }`             |
-| `POST` | `/api/dealer/v1/leads/:leadId/sold`                         | Marks an open conversation **Car sold** on the desk. Does not write `dealer_close_fees`. Live `dealer_close_fees` rows are written only when the **shopper confirms a purchase**. |
-| `GET`  | `/api/dealer/v1/billing`                                    | Close-fee rows for the member rooftops. No card is charged. |
+| `POST` | `/api/dealer/v1/leads/:leadId/sold`                         | Marks an open conversation **Car sold** on the desk. Requires `owner_gm` on that lead's rooftop. Does not write `dealer_close_fees`. Live `dealer_close_fees` rows are written only when the **shopper confirms a purchase**. |
+| `GET`  | `/api/dealer/v1/billing?rooftopId=`                         | Close-fee rows for the selected rooftop, or every rooftop where this user is `owner_gm`. Not the caller's highest role. No card is charged. |
 | `GET`  | `/api/dealer/v1/analytics?range=7d\|30d\|90d`               | reply rate, median minutes, started, closed, numbers shared |
 
 The route name `leads` matches the information architecture. The screen label is **Conversation**.

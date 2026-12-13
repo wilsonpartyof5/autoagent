@@ -2,10 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { supabaseRooftopDirectory } from '@/lib/dealer/rooftop-store';
 import { privateNoStore } from '@/lib/http/private-no-store';
+import { withMarketCheckContext } from '@/lib/marketcheck/context';
 import { withListingCarLimits } from '@/lib/marketcheck/listing-car-limit';
 import { discoverClientIp } from '@/lib/public-discover/client-ip';
 import { startDealerConversation } from '@/lib/shopper/conversation';
 import { listShopperCars, readRequestJson, shopperDeps } from '@/lib/shopper/deal-actions';
+import { enrichShopperDealReads } from '@/lib/shopper/deal-photos';
 import { shopperDealErrorResponse, shopperPrivateError, shopperPrivateJson } from '@/lib/shopper/deals';
 import { requireShopperAuth } from '@/lib/shopper/session';
 import { createAdminClient } from '@/lib/supabase/admin';
@@ -38,7 +40,9 @@ import { createAdminClient } from '@/lib/supabase/admin';
  *
  * Deal JSON includes listing id, status, outreachLockedUntilPaid, and the
  * vehicle snapshot. It does not include dealer name, phone, email, website,
- * or street address. `quota` is the billing-period car count beside `data`.
+ * or street address. Each deal also includes `photoUrl` from a live
+ * MarketCheck read. That URL is not written to the deal. `quota` is the
+ * billing-period car count beside `data`.
  * `visit` is present only after the official offer is forwarded.
  */
 
@@ -51,6 +55,10 @@ export async function GET(request: NextRequest) {
     const includeHidden = request.nextUrl.searchParams.get('includeHidden') === '1'
       || request.nextUrl.searchParams.get('includeHidden') === 'true';
     const result = await listShopperCars(auth.userId, deps, { includeHidden });
+    result.deals = await withMarketCheckContext(
+      { origin: request.nextUrl.origin, subject: auth.userId },
+      () => enrichShopperDealReads(result.deals, { mode: 'list', subject: auth.userId }),
+    );
     return shopperPrivateJson({ success: true, data: result.deals, credits: result.credits });
   } catch (error) {
     return shopperPrivateError(error);

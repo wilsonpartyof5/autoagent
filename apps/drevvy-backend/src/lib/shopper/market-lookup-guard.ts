@@ -24,10 +24,15 @@ export const MARKET_UPSTREAM_ATTEMPT_MS = 2 * 60 * 1000;
 export const MARKET_MISS_TTL_MS = 24 * 60 * 60 * 1000;
 /** A definitive empty quote stays with this shopper only, and only for a short while. */
 export const MARKET_SHOPPER_MISS_MS = 10 * 60 * 1000;
+/**
+ * Process-local shopper misses. Expired rows drop first, then the oldest,
+ * so a warm serverless instance cannot grow this map without a bound.
+ */
+export const PROCESS_SHOPPER_MISS_MAX = 2000;
 
 export type MarketLookupClaim = {
-  action: 'proceed' | 'cached_miss' | 'rate_limited' | 'refund_cap' | 'unavailable';
-  scope: 'user' | 'ip' | null;
+  action: 'proceed' | 'cached_miss' | 'rate_limited' | 'refund_cap' | 'unavailable' | 'in_flight';
+  scope: 'user' | 'ip' | 'in_flight' | null;
   hold: boolean;
 };
 
@@ -97,6 +102,10 @@ export function createMemoryMarketLookupGuard(): MarketLookupGuard {
         return { action: 'rate_limited', scope: 'ip', hold: false };
       }
       hits.push({ userId: input.userId, ipHash: input.ipHash, at: input.now });
+      const ownSlot = slots.get(slotKey(input.userId, input.listingId));
+      if (ownSlot != null && input.now - ownSlot < MARKET_REFUND_SLOT_MS) {
+        return { action: 'in_flight', scope: 'in_flight', hold: false };
+      }
       const missedAt = misses.get(input.listingId);
       if (missedAt != null && input.now - missedAt < MARKET_MISS_TTL_MS) {
         return { action: 'cached_miss', scope: null, hold: false };
@@ -119,10 +128,6 @@ export function createMemoryMarketLookupGuard(): MarketLookupGuard {
       ));
       if (recentRefunds.length + openSlots.length >= MARKET_REFUND_CAP) {
         return { action: 'refund_cap', scope: null, hold: false };
-      }
-      const ownSlot = slots.get(slotKey(input.userId, input.listingId));
-      if (ownSlot != null && input.now - ownSlot < MARKET_REFUND_SLOT_MS) {
-        return { action: 'rate_limited', scope: 'user', hold: false };
       }
       slots.set(slotKey(input.userId, input.listingId), input.now);
       return { action: 'proceed', scope: null, hold: false };
@@ -151,8 +156,35 @@ export function resetProcessShopperMissesForTests(): void {
   processShopperMisses.clear();
 }
 
+export function processShopperMissCountForTests(): number {
+  return processShopperMisses.size;
+}
+
+function shopperMissKey(userId: string, listingId: string): string {
+  return `${userId}\n${listingId}`;
+}
+
+function sweepProcessShopperMisses(now: number): void {
+  for (const [key, at] of processShopperMisses) {
+    if (now - at >= MARKET_SHOPPER_MISS_MS) processShopperMisses.delete(key);
+  }
+}
+
+function rememberProcessShopperMiss(userId: string, listingId: string, now: number): void {
+  const key = shopperMissKey(userId, listingId);
+  sweepProcessShopperMisses(now);
+  processShopperMisses.delete(key);
+  processShopperMisses.set(key, now);
+  while (processShopperMisses.size > PROCESS_SHOPPER_MISS_MAX) {
+    const oldest = processShopperMisses.keys().next().value;
+    if (oldest === undefined) break;
+    processShopperMisses.delete(oldest);
+  }
+}
+
 function processShopperMissActive(userId: string, listingId: string, now: number): boolean {
-  const at = processShopperMisses.get(`${userId}\n${listingId}`);
+  sweepProcessShopperMisses(now);
+  const at = processShopperMisses.get(shopperMissKey(userId, listingId));
   return at != null && now - at < MARKET_SHOPPER_MISS_MS;
 }
 
@@ -181,6 +213,9 @@ export async function claimDurableMarketLookup(
     hold?: boolean;
   } | null | undefined;
   const action = row?.action;
+  if (action === 'in_flight') {
+    return { action, scope: 'in_flight', hold: row?.hold === true };
+  }
   if (
     action === 'proceed'
     || action === 'cached_miss'
@@ -254,7 +289,7 @@ export function durableMarketLookupGuard(
     },
     rememberMiss: (listingId) => rememberDurableMarketMiss(supabase, listingId),
     rememberShopperMiss: async (userId, listingId, now) => {
-      processShopperMisses.set(`${userId}\n${listingId}`, now);
+      rememberProcessShopperMiss(userId, listingId, now);
     },
     rememberUpstreamAttempt: (userId, listingId) => rememberDurableUpstreamAttempt(supabase, userId, listingId),
     releaseRefundSlot: (userId, listingId) => releaseDurableRefundSlot(supabase, userId, listingId),

@@ -142,11 +142,15 @@ export interface BillingSnapshot {
   dayToDay: 'free';
   closeFeeCents: number;
   closeFeeLabel: string;
+  /**
+   * Demo walkthrough only. Live billing leaves this null until Stripe is connected.
+   * The placeholder card is never a saved payment method.
+   */
   paymentMethod: {
     brand: 'Visa';
     last4: '4242';
     placeholder: true;
-  };
+  } | null;
   charges: CloseCharge[];
 }
 
@@ -155,7 +159,8 @@ export type DealerDemoError =
   | 'empty_message'
   | 'message_too_long'
   | 'invalid_price'
-  | 'conversation_closed';
+  | 'conversation_closed'
+  | 'forbidden';
 
 export const DEMO_ROOFTOP = {
   name: 'Demo Rooftop',

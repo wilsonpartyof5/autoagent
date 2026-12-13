@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
 
 import { evictVerifiedToken } from '@/lib/auth/verified-token-cache';
+import { privateNoStore } from '@/lib/http/private-no-store';
 import { ConsumerAuthError, requireConsumerAuth } from '@/lib/consumer/auth';
 import { inNetworkOpener } from '@/lib/dealer/rooftop-match';
 import { LEGAL } from '@/lib/legal-constants';
@@ -43,11 +44,13 @@ import { DurableRateLimitUnavailable, takeDurableLimits, type DurableWindow } fr
  * Too many tries: 429 { "deleted": false, "error": { "code": "rate_limited", "message" } }
  * Limiter down: 503 { "deleted": false, "error": { "code": "rate_limit_unavailable", "message" } }
  * Dealer login: 409 { "deleted": false, "error": { "code": "dealer_account", "message" } }
- * Held SQL not applied, or a guard / missing column / missing relation:
+ * A guard rejection, a missing column, or a missing relation:
  *   500 { "deleted": false, "error": { "code": "deletion_schema_pending", "message" } }
  * deleteUser failure: 500 { "deleted": false, "error": { "code": "account_deletion_failed", "message" } }
  *
- * Held SQL: supabase/held/consumer_account_deletion.sql. Not applied.
+ * public.delete_consumer_account nulls shopper_deals.consumer_user_id.
+ * That column is the shopper link in the drevvy_shopper_deal_vehicles view.
+ * It also clears raw_text on drevvy_search_queries for this shopper.
  */
 
 export const DELETE_CONSUMER_ACCOUNT_RPC = 'delete_consumer_account';
@@ -324,7 +327,7 @@ export async function handleConsumerProfileDelete(
       env: deps.env,
       fetchImpl: deps.fetchImpl,
     });
-    return NextResponse.json({ deleted: true });
+    return privateNoStore(NextResponse.json({ deleted: true }));
   } catch (error) {
     return deletionErrorResponse(error);
   }
@@ -332,17 +335,17 @@ export async function handleConsumerProfileDelete(
 
 function deletionErrorResponse(error: unknown): NextResponse {
   if (error instanceof AccountDeletionError || error instanceof ConsumerAuthError) {
-    return NextResponse.json(
+    return privateNoStore(NextResponse.json(
       { deleted: false, error: { code: error.code, message: error.message } },
       { status: error.status },
-    );
+    ));
   }
   console.error(JSON.stringify({
     event: 'account_deletion_failed',
     message: error instanceof Error ? error.message : 'unknown',
   }));
-  return NextResponse.json(
+  return privateNoStore(NextResponse.json(
     { deleted: false, error: { code: 'account_deletion_failed', message: FAILED_MESSAGE } },
     { status: 500 },
-  );
+  ));
 }
