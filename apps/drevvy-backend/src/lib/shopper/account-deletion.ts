@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
 
 import { evictVerifiedToken } from '@/lib/auth/verified-token-cache';
+import { privateNoStore } from '@/lib/http/private-no-store';
 import { ConsumerAuthError, requireConsumerAuth } from '@/lib/consumer/auth';
 import { inNetworkOpener } from '@/lib/dealer/rooftop-match';
 import { LEGAL } from '@/lib/legal-constants';
@@ -324,7 +325,7 @@ export async function handleConsumerProfileDelete(
       env: deps.env,
       fetchImpl: deps.fetchImpl,
     });
-    return NextResponse.json({ deleted: true });
+    return privateNoStore(NextResponse.json({ deleted: true }));
   } catch (error) {
     return deletionErrorResponse(error);
   }
@@ -332,17 +333,17 @@ export async function handleConsumerProfileDelete(
 
 function deletionErrorResponse(error: unknown): NextResponse {
   if (error instanceof AccountDeletionError || error instanceof ConsumerAuthError) {
-    return NextResponse.json(
+    return privateNoStore(NextResponse.json(
       { deleted: false, error: { code: error.code, message: error.message } },
       { status: error.status },
-    );
+    ));
   }
   console.error(JSON.stringify({
     event: 'account_deletion_failed',
     message: error instanceof Error ? error.message : 'unknown',
   }));
-  return NextResponse.json(
+  return privateNoStore(NextResponse.json(
     { deleted: false, error: { code: 'account_deletion_failed', message: FAILED_MESSAGE } },
     { status: 500 },
-  );
+  ));
 }

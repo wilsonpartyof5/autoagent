@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { evictVerifiedToken } from '@/lib/auth/verified-token-cache';
+import { privateNoStore } from '@/lib/http/private-no-store';
 import {
   consumerAuthErrorResponse,
   recordConsumerAuthEvent,
@@ -19,8 +20,8 @@ export async function POST(request: NextRequest) {
       eventName: 'consumer_signed_out',
       consumerUserId: auth.userId,
     });
-    return NextResponse.json({ success: true });
+    return privateNoStore(NextResponse.json({ success: true }));
   } catch (error) {
-    return consumerAuthErrorResponse(error);
+    return privateNoStore(consumerAuthErrorResponse(error));
   }
 }

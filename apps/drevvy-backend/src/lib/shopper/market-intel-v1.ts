@@ -849,6 +849,11 @@ export async function searchSimilarActive(
 export const MARKET_INTEL_CALL_BUDGET = 12;
 /** A retry inside this window reuses the card or the empty quote. It does not pay again. */
 export const MARKET_INTEL_PARTIAL_MS = 10 * 60 * 1000;
+/**
+ * Process-local unlock partials. Expired rows drop first, then the oldest,
+ * so a warm serverless instance cannot grow this map without a bound.
+ */
+export const UNLOCK_PARTIALS_MAX = 2000;
 
 export type MarketIntelV1Result = {
   card: MarketIntelV1 | null;
@@ -872,11 +877,108 @@ export function resetMarketIntelUnlockCacheForTests(): void {
   unlockPartials.clear();
 }
 
+export function unlockPartialCacheSizeForTests(): number {
+  return unlockPartials.size;
+}
+
+function sweepUnlockPartials(now: number): void {
+  for (const [key, value] of unlockPartials) {
+    if (value.expiresAt <= now) unlockPartials.delete(key);
+  }
+}
+
+function rememberUnlockPartial(listingId: string, partial: UnlockPartial, now: number): void {
+  sweepUnlockPartials(now);
+  unlockPartials.delete(listingId);
+  unlockPartials.set(listingId, partial);
+  while (unlockPartials.size > UNLOCK_PARTIALS_MAX) {
+    const oldest = unlockPartials.keys().next().value;
+    if (oldest === undefined) break;
+    unlockPartials.delete(oldest);
+  }
+}
+
+const RETRY_ENDPOINT = Symbol('marketIntelRetryEndpoint');
+
+function tagRetryEndpoint(error: unknown, endpoint: string): void {
+  if (!error || typeof error !== 'object') return;
+  Object.defineProperty(error, RETRY_ENDPOINT, { value: endpoint, enumerable: false });
+}
+
+function retryEndpointOf(error: unknown): string {
+  if (!error || typeof error !== 'object') return 'unknown';
+  const value = (error as Record<symbol, unknown>)[RETRY_ENDPOINT];
+  return typeof value === 'string' && value.length > 0 && value.length <= 80 ? value : 'unknown';
+}
+
+function upstreamRetryStatus(error: unknown): number | null {
+  if (error instanceof McpQuotaError) return 402;
+  if (error instanceof McpRateLimitError) return 429;
+  if (error instanceof MarketCheckUpstreamError) return error.status;
+  return null;
+}
+
+function upstreamRetryReason(error: unknown): string {
+  if (error instanceof McpQuotaError) return 'quota';
+  if (error instanceof McpRateLimitError) return 'rate_limit';
+  if (error instanceof MarketCheckUpstreamError) {
+    if (error.kind === 'timeout' || /timed out|timeout/i.test(error.message)) return 'timeout';
+    if (error.status === 402) return 'quota';
+    if (error.status === 429) return 'rate_limit';
+    return 'http';
+  }
+  return 'upstream';
+}
+
+/** Endpoint name plus HTTP status or timeout. No listing id, VIN, price, or secret. */
+export function logMarketIntelUpstreamRetry(error: unknown): void {
+  console.error(JSON.stringify({
+    event: 'market_intel_upstream_retry',
+    endpoint: retryEndpointOf(error),
+    status: upstreamRetryStatus(error),
+    reason: upstreamRetryReason(error),
+  }));
+}
+
 function upstreamRetryError(error: unknown): boolean {
   if (error instanceof McpQuotaError || error instanceof McpRateLimitError) return true;
   if (!(error instanceof MarketCheckUpstreamError)) return false;
   if (error.status === 402 || error.status === 429 || error.kind === 'timeout') return true;
   return /timed out|timeout/i.test(error.message);
+}
+
+function tracingGet(get: typeof marketCheckGet): typeof marketCheckGet {
+  return async (path, params, endpoint, timeout) => {
+    try {
+      return await get(path, params, endpoint, timeout);
+    } catch (error) {
+      if (upstreamRetryError(error)) tagRetryEndpoint(error, endpoint);
+      throw error;
+    }
+  };
+}
+
+/**
+ * search_recents, mds, and car_history are optional. A fast 402, 429, or
+ * timeout keeps the paid fair-price card and leaves that line empty.
+ */
+async function optionalEnrichment(
+  endpoint: string,
+  load: () => Promise<Raw | null>,
+): Promise<{ raw: Raw | null; degraded: boolean }> {
+  try {
+    return { raw: await load(), degraded: false };
+  } catch (error) {
+    if (!upstreamRetryError(error)) throw error;
+    tagRetryEndpoint(error, endpoint);
+    console.warn(JSON.stringify({
+      event: 'market_intel_enrichment_degraded',
+      endpoint: retryEndpointOf(error),
+      status: upstreamRetryStatus(error),
+      reason: upstreamRetryReason(error),
+    }));
+    return { raw: null, degraded: true };
+  }
 }
 
 type PriceLoader = typeof loadFairPriceIfAllowed;
@@ -906,20 +1008,29 @@ export async function loadMarketIntelV1(input: {
   loadPrice?: PriceLoader;
 }): Promise<MarketIntelV1Result> {
   const now = input.nowMs ?? Date.now();
+  sweepUnlockPartials(now);
   const cached = unlockPartials.get(input.listingId);
-  if (cached && cached.expiresAt > now && cached.result) return cached.result;
+  if (cached?.result) return cached.result;
   if (!fairPriceSpendEnabled()) {
     return { card: null, definitiveEmpty: false, upstreamRetry: false };
   }
 
   const budget = { left: MARKET_INTEL_CALL_BUDGET };
-  const get = budgetedGet(budget, input.get ?? marketCheckGet);
-  const loadPrice = input.loadPrice ?? loadFairPriceIfAllowed;
+  const get = tracingGet(budgetedGet(budget, input.get ?? marketCheckGet));
+  const baseLoadPrice = input.loadPrice ?? loadFairPriceIfAllowed;
+  const loadPrice: PriceLoader = async (trigger, vehicle, options, clock) => {
+    try {
+      return await baseLoadPrice(trigger, vehicle, options, clock);
+    } catch (error) {
+      if (upstreamRetryError(error)) tagRetryEndpoint(error, 'fair_price');
+      throw error;
+    }
+  };
   const today = input.today ?? new Date(now);
   const empty = (definitiveEmpty: boolean): MarketIntelV1Result => {
     const result = { card: null, definitiveEmpty, upstreamRetry: false };
     if (definitiveEmpty) {
-      unlockPartials.set(input.listingId, { expiresAt: now + MARKET_INTEL_PARTIAL_MS, result });
+      rememberUnlockPartial(input.listingId, { expiresAt: now + MARKET_INTEL_PARTIAL_MS, result }, now);
     }
     return result;
   };
@@ -958,12 +1069,12 @@ export async function loadMarketIntelV1(input: {
     if (subject.condition === 'used') {
       if (!fairKnown) {
         if (!(subject.zip && subject.miles != null) || budget.left <= 0) {
-          unlockPartials.set(input.listingId, {
+          rememberUnlockPartial(input.listingId, {
             expiresAt: now + MARKET_INTEL_PARTIAL_MS,
             subject,
             fairPrice: null,
             fairKnown: false,
-          });
+          }, now);
           if (!(subject.zip && subject.miles != null)) return empty(true);
           return { card: null, definitiveEmpty: false, upstreamRetry: false };
         }
@@ -981,12 +1092,12 @@ export async function loadMarketIntelV1(input: {
         }
       }
       if (!fairPrice) return empty(true);
-      unlockPartials.set(input.listingId, {
+      rememberUnlockPartial(input.listingId, {
         expiresAt: now + MARKET_INTEL_PARTIAL_MS,
         subject,
         fairPrice,
         fairKnown: true,
-      });
+      }, now);
       ({ raw: usedComps, radius: usedCompsRadius } = await searchSimilarActive(subject, near, milesRange, get));
     } else {
       ({ raw: newComps, radius: newCompsRadius } = await searchSimilarActive(subject, near, undefined, get));
@@ -1005,7 +1116,10 @@ export async function loadMarketIntelV1(input: {
             rows: 10,
           }, 8000, { strict: true }));
         } catch (error) {
-          if (upstreamRetryError(error)) throw error;
+          if (upstreamRetryError(error)) {
+            tagRetryEndpoint(error, 'search_oem_incentives_by_zip');
+            throw error;
+          }
           console.error(JSON.stringify({ event: 'mi_v1_incentives_failed', error: error instanceof Error ? error.name : 'error' }));
           incentives = null;
         }
@@ -1022,28 +1136,36 @@ export async function loadMarketIntelV1(input: {
       sort_order: 'asc',
       rows: 3,
     }, 'search_active');
-    const history = await get(`history/car/${encodeURIComponent(subject.vin)}`, {}, 'car_history');
-    const mds = subject.latitude != null && subject.longitude != null
-      ? await get('mds/car', {
+    const historyRead = await optionalEnrichment(
+      'car_history',
+      () => get(`history/car/${encodeURIComponent(subject.vin)}`, {}, 'car_history'),
+    );
+    const history = historyRead.raw;
+    let mds: Raw | null = null;
+    if (subject.latitude != null && subject.longitude != null) {
+      const mdsRead = await optionalEnrichment('mds', () => get('mds/car', {
         vin: subject.vin,
         latitude: subject.latitude,
         longitude: subject.longitude,
         radius: 100,
         exact: true,
-      }, 'mds')
-      : null;
+      }, 'mds'));
+      mds = mdsRead.raw;
+    }
     let recents: Raw | null = null;
     let recentsRadius: number | null = null;
     for (const radius of [100, 250] as const) {
       if (budget.left <= 0) break;
-      recents = await get('search/car/recents', {
+      const recentRead = await optionalEnrichment('search_recents', () => get('search/car/recents', {
         ...ymmt,
         ...near,
         radius,
         miles_range: milesRange,
         rows: 0,
         stats: 'price',
-      }, 'search_recents');
+      }, 'search_recents'));
+      if (recentRead.degraded) break;
+      recents = recentRead.raw;
       recentsRadius = radius;
       if ((pos(recents?.num_found) ?? 0) >= MIN_SIMILAR) break;
     }
@@ -1071,10 +1193,17 @@ export async function loadMarketIntelV1(input: {
       definitiveEmpty: !shown,
       upstreamRetry: false,
     };
-    unlockPartials.set(input.listingId, { expiresAt: now + MARKET_INTEL_PARTIAL_MS, result, subject, fairPrice, fairKnown: true });
+    rememberUnlockPartial(input.listingId, {
+      expiresAt: now + MARKET_INTEL_PARTIAL_MS,
+      result,
+      subject,
+      fairPrice,
+      fairKnown: true,
+    }, now);
     return result;
   } catch (error) {
     if (upstreamRetryError(error)) {
+      logMarketIntelUpstreamRetry(error);
       return { card: null, definitiveEmpty: false, upstreamRetry: true };
     }
     throw error;

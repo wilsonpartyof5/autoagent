@@ -446,6 +446,44 @@ test('a failed refund is finished by the next commit without a second charge', a
   assert.equal(repo.rows.length, 1);
 });
 
+test('an upstream retry result is remembered so the next try does not pay', async () => {
+  const repo = memoryRepo();
+  const guard = createMemoryMarketLookupGuard();
+  const deps = scriptedUnlock(memoryKeys(1), repo);
+  deps.lookupGuard = guard;
+  let loads = 0;
+  let attempts = 0;
+  const originalRemember = guard.rememberUpstreamAttempt.bind(guard);
+  guard.rememberUpstreamAttempt = async (userId, listingId, now) => {
+    attempts += 1;
+    await originalRemember(userId, listingId, now);
+  };
+  deps.loadMarketIntel = async () => {
+    loads += 1;
+    return {
+      intel: null,
+      listingFound: false,
+      returnedListingId: null,
+      cacheableMiss: false,
+      shopperMiss: false,
+      upstreamRetry: true,
+    };
+  };
+
+  const failed = await unlockMarketAndSave('shopper-1', { listingId: 'mc-listing-1' }, deps);
+  assert.equal(failed.spent, false);
+  assert.equal(failed.refunded, true);
+  assert.equal(failed.credits.balance, 1);
+  assert.equal(attempts, 1);
+  assert.equal(loads, 1);
+  await assert.rejects(
+    () => unlockMarketAndSave('shopper-1', { listingId: 'mc-listing-1' }, deps),
+    (error: unknown) => error instanceof ShopperDealError && error.code === 'rate_limited',
+  );
+  assert.equal(loads, 1);
+  assert.equal(attempts, 1);
+});
+
 test('a MarketCheck timeout does not create a shared miss', async () => {
   const repo = memoryRepo();
   const guard = createMemoryMarketLookupGuard();

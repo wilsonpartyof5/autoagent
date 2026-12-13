@@ -6,9 +6,9 @@ import { getVehicleDetailMcp } from '@/lib/marketcheck/mcp-adapter';
 import { payloadContainsSecret } from '@/lib/marketcheck/secrets';
 import { shopperDealErrorResponse, shopperPrivateError, shopperPrivateJson } from '@/lib/shopper/deals';
 import { readRequestJson } from '@/lib/shopper/deal-actions';
-import { readSavedCarList } from '@/lib/shopper/saved-car-rate-limit';
+import { readSavedCarList, saveLimitedSavedCar } from '@/lib/shopper/saved-car-rate-limit';
 import { shopperOwnsDeal, supabaseSavedCarRepository } from '@/lib/shopper/saved-car-store';
-import { saveSavedCar, type ListingLookup } from '@/lib/shopper/saved-cars';
+import type { ListingLookup } from '@/lib/shopper/saved-cars';
 import { requireShopperAuth } from '@/lib/shopper/session';
 
 /**
@@ -23,6 +23,10 @@ import { requireShopperAuth } from '@/lib/shopper/session';
  * GET reads the newest 50. At most five listing reads run at once. A row
  * past that cap comes back with listing: null and does not call MarketCheck.
  * A per-shopper limit refuses a tight refresh loop before those reads.
+ *
+ * POST has its own per-shopper limit and fails closed when that limiter is
+ * down. A repeat save of a car this shopper already kept does not call
+ * MarketCheck again.
  *
  * Create body: { "listingId": "mc-listing-1", "vin": "1GNSKCKD5RR123456", "movedToDealId": null }
  * A heart save does not spend a key. Market details plus save is
@@ -58,7 +62,7 @@ export async function POST(request: NextRequest) {
     const body = await readRequestJson(request);
     const data = await withMarketCheckContext(
       { origin: request.nextUrl.origin, subject: auth.userId },
-      () => saveSavedCar(auth.userId, body, deps()),
+      () => saveLimitedSavedCar(auth.userId, body, deps()),
     );
     const payload = { success: true, data };
     if (payloadContainsSecret(payload)) {
