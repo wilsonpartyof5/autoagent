@@ -187,6 +187,8 @@ export async function middleware(request: NextRequest) {
   return response
 }
 
+// /cars/[listingId] is a public share page. It is not matched here, so
+// www.drevvy.com and drevvy.com serve it instead of the dealer desk.
 export const config = {
   matcher: [
     '/auth',
