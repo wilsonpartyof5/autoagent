@@ -110,8 +110,15 @@ async function prepare(db: PGlite): Promise<void> {
 async function applyMigrations(db: PGlite): Promise<void> {
   const files = readdirSync(MIGRATIONS).filter((name) => name.endsWith('.sql')).sort();
   for (const file of files) {
+    let sql = readFileSync(join(MIGRATIONS, file), 'utf8');
+    // PGlite runs each exec inside a transaction. CREATE INDEX CONCURRENTLY
+    // cannot. The file on disk stays concurrent for production; this harness
+    // builds the same indexes without that keyword.
+    if (sql.startsWith('-- non-transactional')) {
+      sql = sql.replace(/\bconcurrently\b/gi, '');
+    }
     try {
-      await db.exec(readFileSync(join(MIGRATIONS, file), 'utf8'));
+      await db.exec(sql);
     } catch (error) {
       throw new Error(`${file}: ${messageOf(error)}`);
     }

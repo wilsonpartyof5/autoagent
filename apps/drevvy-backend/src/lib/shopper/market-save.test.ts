@@ -636,7 +636,31 @@ test('the stored VIN is the card VIN, not the one the shopper sent', async () =>
   assert.equal(stored, '1C4HJXDG5LW123456');
 });
 
-test('a rate limit with a held key finishes the refund instead of returning 429', async () => {
+test('an in-flight double-tap does not refund the key that is already running', async () => {
+  const deps = scriptedUnlock(memoryKeys(1), memoryRepo());
+  let refunds = 0;
+  deps.lookupGuard = {
+    claim: async () => ({ action: 'in_flight', scope: 'in_flight', hold: true }),
+    rememberMiss: async () => undefined,
+    rememberUpstreamAttempt: async () => undefined,
+    releaseRefundSlot: async () => undefined,
+    noteRefund: async () => undefined,
+  };
+  deps.refundKey = async () => {
+    refunds += 1;
+    return { refunded: true, balance: 1 };
+  };
+  await assert.rejects(
+    () => unlockMarketAndSave('shopper-1', { listingId: 'mc-listing-1' }, deps),
+    (error: unknown) => error instanceof ShopperDealError
+      && error.status === 409
+      && error.code === 'in_flight'
+      && error.message === 'This check is already running.',
+  );
+  assert.equal(refunds, 0);
+});
+
+test('a real user rate limit with a held key still finishes the refund', async () => {
   const deps = scriptedUnlock(memoryKeys(1), memoryRepo());
   let refunds = 0;
   deps.lookupGuard = {
