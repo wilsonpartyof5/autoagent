@@ -303,8 +303,13 @@ test('global messaging selects no shopper contact columns and checks admin befor
   const callback = readFileSync(join(HERE, '../../app/dealer/auth/callback/route.ts'), 'utf8');
   assert.match(callback, /userIsPlatformAdmin/);
   assert.match(callback, /rooftops.length === 0 && !platformAdmin/);
-  const denied = callback.slice(callback.indexOf('rooftops.length === 0 && !platformAdmin'));
-  assert.match(denied, /signOut/);
+  const denied = callback.slice(
+    callback.indexOf('rooftops.length === 0 && !platformAdmin'),
+    callback.indexOf('return NextResponse.redirect(homeFor'),
+  );
+  assert.match(denied, /\/dealer\/start/);
+  assert.equal(denied.includes('signOut'), false);
+  assert.equal(denied.includes('/dealer/inbox'), false);
 
   const ask = readFileSync(join(HERE, '../shopper/ask.ts'), 'utf8');
   assert.match(ask, /dealer_account/);

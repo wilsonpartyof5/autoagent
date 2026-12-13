@@ -7,6 +7,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { outboundSmsHoldReason } from '../dealer/contact-phone';
+import { suppressedQaOutreach } from '../dealer/qa-outreach-guard';
 import { insertBrainVendorEvent, type BrainVendorEvent } from './repository';
 import { selectSender, voiceNumberLeaks, type ConversationIdentity } from './identity';
 import type { IdentityRouter } from './identity-store';
@@ -386,8 +387,18 @@ export async function placeTexmlAiCall(
     testMode?: boolean;
     assignment?: LiveAssignment | null;
     script?: string | null;
+    isQa?: boolean | null;
+    onboardSource?: string | null;
+    dealerId?: string | null;
   },
-): Promise<{ callSid: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean }> {
+): Promise<{ callSid: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean; suppressed?: true }> {
+  const suppressed = suppressedQaOutreach('call', {
+    recipient: input.to,
+    isQa: input.isQa,
+    onboardSource: input.onboardSource,
+    dealerId: input.dealerId ?? input.link.dealerId,
+  });
+  if (suppressed) return suppressed;
   const resolved = await resolveLiveIdentity({
     channel: 'voice',
     testMode: input.testMode === true,
@@ -433,8 +444,18 @@ export async function placeOutboundCall(
     identity?: ConversationIdentity | null;
     testMode?: boolean;
     assignment?: LiveAssignment | null;
+    isQa?: boolean | null;
+    onboardSource?: string | null;
+    dealerId?: string | null;
   },
-): Promise<{ callControlId: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean }> {
+): Promise<{ callControlId: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean; suppressed?: true }> {
+  const suppressed = suppressedQaOutreach('call', {
+    recipient: input.to,
+    isQa: input.isQa,
+    onboardSource: input.onboardSource,
+    dealerId: input.dealerId ?? input.link.dealerId,
+  });
+  if (suppressed) return suppressed;
   const resolved = await resolveLiveIdentity({
     channel: 'voice',
     testMode: input.testMode === true,
@@ -480,8 +501,18 @@ export async function sendOutboundSms(
     tenDlcApproved?: boolean;
     assignment?: LiveAssignment | null;
     router?: IdentityRouter;
+    isQa?: boolean | null;
+    onboardSource?: string | null;
+    dealerId?: string | null;
   },
-): Promise<{ messageId: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean }> {
+): Promise<{ messageId: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean; suppressed?: true }> {
+  const suppressed = suppressedQaOutreach('sms', {
+    recipient: input.to,
+    isQa: input.isQa,
+    onboardSource: input.onboardSource,
+    dealerId: input.dealerId ?? input.link?.dealerId,
+  });
+  if (suppressed) return suppressed;
   const heldSms = outboundSmsHoldReason({
     testMode: input.testMode === true,
     tenDlcApproved: input.tenDlcApproved,
@@ -545,8 +576,18 @@ export async function sendOutboundEmail(
     assignment?: LiveAssignment | null;
     displayName?: string | null;
     router?: IdentityRouter;
+    isQa?: boolean | null;
+    onboardSource?: string | null;
+    dealerId?: string | null;
   },
-): Promise<{ messageId: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean }> {
+): Promise<{ messageId: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean; suppressed?: true }> {
+  const suppressed = suppressedQaOutreach('email', {
+    recipient: input.to,
+    isQa: input.isQa,
+    onboardSource: input.onboardSource,
+    dealerId: input.dealerId ?? input.link?.dealerId,
+  });
+  if (suppressed) return suppressed;
   const resolved = await resolveLiveIdentity({
     channel: 'email',
     testMode: input.testMode === true,
@@ -573,6 +614,9 @@ export async function sendOutboundEmail(
     html: input.html,
     webhookUrl: input.webhookUrl,
     link,
+    isQa: input.isQa,
+    onboardSource: input.onboardSource,
+    dealerId: input.dealerId ?? input.link?.dealerId,
   }, { apiKey: input.apiKey, fetchImpl: input.fetchImpl });
   if ('error' in created) return created;
   const vendorEventId = created.messageId ?? `email-${link?.dealId ?? 'na'}-${Date.now()}`;

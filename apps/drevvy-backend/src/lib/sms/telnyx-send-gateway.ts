@@ -5,6 +5,7 @@
  */
 
 import { outboundSmsHoldReason } from '@/lib/dealer/contact-phone';
+import { qaDealerOutreachDecision, logQaDealerOutreachSuppressed } from '@/lib/dealer/qa-outreach-guard';
 import { createAdminClient } from '@/lib/supabase/admin';
 
 import { normalizeSmsPhone, smsThreadKey } from './opt-out';
@@ -29,6 +30,9 @@ export type SendSmsInput = {
   body: string;
   threadKey?: string | null;
   dealId?: string | null;
+  isQa?: boolean | null;
+  onboardSource?: string | null;
+  dealerId?: string | null;
 };
 
 export type SendSmsBlocked =
@@ -38,7 +42,8 @@ export type SendSmsBlocked =
   | 'not_configured'
   | 'suppression_unavailable'
   | 'vendor_error'
-  | 'ten_dlc_pending';
+  | 'ten_dlc_pending'
+  | 'qa_outreach';
 
 export type SendSmsResult =
   | { ok: true; id: string | null; body: string; optOutLineAppended: boolean; phone: string }
@@ -56,6 +61,16 @@ export type SendSmsDeps = {
 };
 
 export async function sendSms(input: SendSmsInput, deps: SendSmsDeps = {}): Promise<SendSmsResult> {
+  const qa = qaDealerOutreachDecision({
+    recipient: input.to,
+    isQa: input.isQa,
+    onboardSource: input.onboardSource,
+    dealerId: input.dealerId,
+  });
+  if (qa.block) {
+    logQaDealerOutreachSuppressed('sms', qa.reason);
+    return { ok: false, blocked: 'qa_outreach' };
+  }
   const phone = normalizeSmsPhone(input.to);
   if (!phone) return { ok: false, blocked: 'invalid_phone' };
   if (!input.body || input.body.trim() === '') return { ok: false, blocked: 'empty_body' };

@@ -65,9 +65,7 @@ async function finishDealerSignIn(
       platformAdmin = false;
     }
     if (rooftops.length === 0 && !platformAdmin) {
-      await supabase.auth.signOut();
-      login.searchParams.set('error', 'membership');
-      return NextResponse.redirect(login);
+      return NextResponse.redirect(new URL('/dealer/start', login.origin));
     }
     return NextResponse.redirect(homeFor(platformAdmin, rooftops));
   } catch {

@@ -1,0 +1,250 @@
+'use client';
+
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useEffect, useState, type FormEvent } from 'react';
+
+import { ThemeToggle } from '@/components/glass/glass-theme';
+import { dealerAuthRedirectTo } from '@/lib/dealer/auth-redirect';
+import { ONBOARDING_MESSAGES, ONBOARDING_REDIRECT } from '@/lib/dealer/onboarding-copy';
+import { isBlockedPersonalEmail, isQaDrevvyEmail } from '@/lib/dealer/work-email';
+import { createClient } from '@/lib/supabase/client';
+
+const DRAFT_KEY = 'drevvy-dealer-start';
+
+type Draft = { email: string; dealershipName: string; website: string };
+
+export function StartForm() {
+  const router = useRouter();
+  const [email, setEmail] = useState('');
+  const [dealershipName, setDealershipName] = useState('');
+  const [website, setWebsite] = useState('');
+  const [code, setCode] = useState('');
+  const [sent, setSent] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const qa = isQaDrevvyEmail(email);
+
+  useEffect(() => {
+    const draft = readDraft();
+    if (!draft) return;
+    setEmail(draft.email);
+    setDealershipName(draft.dealershipName);
+    setWebsite(draft.website);
+    void finishIfSignedIn(draft, setError, setPending, router);
+  }, [router]);
+
+  async function sendCode(event: FormEvent) {
+    event.preventDefault();
+    const workEmail = email.trim();
+    if (isBlockedPersonalEmail(workEmail)) {
+      setError(ONBOARDING_MESSAGES.workEmail);
+      return;
+    }
+    if (!qa && dealershipName.trim().length < 2) {
+      setError(ONBOARDING_MESSAGES.invalid);
+      return;
+    }
+    setPending(true);
+    setError(null);
+    const draft = { email: workEmail, dealershipName: dealershipName.trim(), website: website.trim() };
+    writeDraft(draft);
+    try {
+      const supabase = createClient();
+      const emailRedirectTo = dealerAuthRedirectTo(window.location.origin);
+      const { error: otpError } = await supabase.auth.signInWithOtp({
+        email: workEmail,
+        options: {
+          shouldCreateUser: true,
+          ...(emailRedirectTo ? { emailRedirectTo } : {}),
+        },
+      });
+      if (otpError) {
+        setError(otpError.message || 'Drevvy could not email a sign-in code.');
+        return;
+      }
+      setSent(true);
+    } catch {
+      setError('Drevvy could not email a sign-in code.');
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function verifyCode(event: FormEvent) {
+    event.preventDefault();
+    if (!/^\d{6}$/.test(code.trim())) {
+      setError('Enter the 6-digit code from your email.');
+      return;
+    }
+    setPending(true);
+    setError(null);
+    try {
+      const supabase = createClient();
+      const { error: verifyError } = await supabase.auth.verifyOtp({
+        email: email.trim(),
+        token: code.trim(),
+        type: 'email',
+      });
+      if (verifyError) {
+        setError(verifyError.message || 'That code did not match.');
+        return;
+      }
+      await submitOnboarding(readDraft() ?? {
+        email: email.trim(),
+        dealershipName: dealershipName.trim(),
+        website: website.trim(),
+      }, setError, router);
+    } catch {
+      setError('That code did not match.');
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <div className="ob">
+      <div className="top g" style={{ marginBottom: 18 }}>
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+          <Link className="logo" href="/dealer/login">
+            D
+          </Link>
+          <div className="wm">
+            Drevvy <span>Dealer</span>
+          </div>
+        </div>
+        <ThemeToggle />
+      </div>
+      <form className="g card" style={{ padding: 28, marginTop: 18 }} onSubmit={sent ? verifyCode : sendCode}>
+        <div className="h1">Open your dealer desk</div>
+        <p className="mut" style={{ margin: '6px 0 18px' }}>
+          Use a verified work email on your dealership’s website domain. Personal
+          inboxes stay closed. After the email link, the desk opens at the inbox.
+        </p>
+        <label className="lab" htmlFor="start-email">Work email</label>
+        <input
+          id="start-email"
+          className="inp"
+          type="email"
+          autoComplete="username"
+          spellCheck={false}
+          value={email}
+          onChange={(event) => {
+            setEmail(event.target.value);
+            setError(null);
+          }}
+        />
+        {qa ? (
+          <p className="mut" style={{ margin: '12px 0' }}>
+            This QA mailbox opens the isolated Drevvy QA rooftop. It does not contact a real dealership.
+          </p>
+        ) : (
+          <>
+            <label className="lab" htmlFor="start-name">Dealership name</label>
+            <input
+              id="start-name"
+              className="inp"
+              value={dealershipName}
+              onChange={(event) => setDealershipName(event.target.value)}
+            />
+            <label className="lab" htmlFor="start-website">Dealership website</label>
+            <input
+              id="start-website"
+              className="inp"
+              inputMode="url"
+              autoComplete="url"
+              placeholder="https://rockhillgmc.com"
+              value={website}
+              onChange={(event) => setWebsite(event.target.value)}
+            />
+          </>
+        )}
+        {sent ? (
+          <>
+            <p className="mut" style={{ margin: '12px 0' }}>
+              Open the sign-in link in this browser, or enter the 6-digit code.
+            </p>
+            <label className="lab" htmlFor="start-code">One-time code</label>
+            <input
+              id="start-code"
+              className="inp"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              value={code}
+              onChange={(event) => setCode(event.target.value)}
+              placeholder="123456"
+            />
+          </>
+        ) : null}
+        {error ? <p className="dn" role="alert">{error}</p> : null}
+        <button type="submit" className="btn" style={{ width: '100%', marginTop: 8 }} disabled={pending}>
+          {sent ? 'Verify and open inbox' : 'Email me a sign-in link'}
+        </button>
+        <p className="mut" style={{ marginTop: 12, textAlign: 'center' }}>
+          Already on a rooftop?{' '}
+          <Link href="/dealer/login" style={{ color: 'var(--acc)' }}>Sign in</Link>
+        </p>
+      </form>
+    </div>
+  );
+}
+
+async function finishIfSignedIn(
+  draft: Draft,
+  setError: (value: string | null) => void,
+  setPending: (value: boolean) => void,
+  router: ReturnType<typeof useRouter>,
+) {
+  const supabase = createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return;
+  setPending(true);
+  try {
+    await submitOnboarding(draft, setError, router);
+  } finally {
+    setPending(false);
+  }
+}
+
+async function submitOnboarding(
+  draft: Draft,
+  setError: (value: string | null) => void,
+  router: ReturnType<typeof useRouter>,
+) {
+  const response = await fetch('/api/dealer/v1/onboarding', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(isQaDrevvyEmail(draft.email)
+      ? {}
+      : { dealershipName: draft.dealershipName, website: draft.website }),
+  });
+  const body = await response.json().catch(() => null) as { message?: unknown; redirectTo?: unknown } | null;
+  if (!response.ok) {
+    setError(typeof body?.message === 'string' ? body.message : ONBOARDING_MESSAGES.unavailable);
+    return;
+  }
+  window.sessionStorage.removeItem(DRAFT_KEY);
+  router.push(typeof body?.redirectTo === 'string' ? body.redirectTo : ONBOARDING_REDIRECT);
+  router.refresh();
+}
+
+function readDraft(): Draft | null {
+  try {
+    const raw = window.sessionStorage.getItem(DRAFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<Draft>;
+    if (typeof parsed.email !== 'string') return null;
+    return {
+      email: parsed.email,
+      dealershipName: typeof parsed.dealershipName === 'string' ? parsed.dealershipName : '',
+      website: typeof parsed.website === 'string' ? parsed.website : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeDraft(draft: Draft) {
+  window.sessionStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
+}
