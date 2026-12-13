@@ -7,7 +7,7 @@ import { outreachDataSource, parseOutreachRange } from '@/lib/admin/outreach/rep
 export const dynamic = 'force-dynamic';
 
 async function respond(request: Request, regenerate: boolean) {
-  const auth = await requireAdminApi();
+  const auth = await requireAdminApi({ fresh: true });
   if (isAdminAuthFailure(auth)) return auth;
   const url = new URL(request.url);
   const range = parseOutreachRange(url.searchParams.get('from') ?? undefined, url.searchParams.get('to') ?? undefined);

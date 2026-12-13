@@ -7,7 +7,7 @@ import { createAdminClient } from '@/lib/supabase/admin';
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
-  const auth = await requireAdminApi();
+  const auth = await requireAdminApi({ fresh: true });
   if (isAdminAuthFailure(auth)) return auth;
 
   const path = safeRecordingPath(request.nextUrl.searchParams.get('path') ?? '');

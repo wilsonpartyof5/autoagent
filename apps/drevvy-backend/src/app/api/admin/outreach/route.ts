@@ -6,7 +6,7 @@ import { loadOutreachReport, outreachDataSource, parseOutreachRange } from '@/li
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
-  const auth = await requireAdminApi();
+  const auth = await requireAdminApi({ fresh: true });
   if (isAdminAuthFailure(auth)) return auth;
   const url = new URL(request.url);
   const range = parseOutreachRange(url.searchParams.get('from') ?? undefined, url.searchParams.get('to') ?? undefined);

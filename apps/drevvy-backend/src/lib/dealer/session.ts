@@ -3,6 +3,11 @@ import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
 import { redirect } from 'next/navigation';
 
+import {
+  verifyBearerToken,
+  type BearerAuthOptions,
+  type BearerGetUserResult,
+} from '@/lib/auth/verified-token-cache';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { createClient } from '@/lib/supabase/server';
 import {
@@ -101,13 +106,26 @@ function parseBearerToken(authorization: string | null): string | null {
   return match?.[1] ?? null;
 }
 
+const MEMBERSHIP_COLUMNS = 'dealership_id, role, dealerships(id, name)';
+
+type MembershipAdmin = {
+  from: (table: string) => {
+    select: (columns: string) => {
+      eq: (
+        column: string,
+        value: string,
+      ) => PromiseLike<{ data: unknown; error: { message: string } | null }>;
+    };
+  };
+};
+
 export async function loadDealerMemberships(
   userId: string,
+  admin: MembershipAdmin = createAdminClient() as unknown as MembershipAdmin,
 ): Promise<DealerRooftop[]> {
-  const admin = createAdminClient();
   const memberships = await admin
     .from('user_dealerships')
-    .select('dealership_id, role')
+    .select(MEMBERSHIP_COLUMNS)
     .eq('user_id', userId);
   if (memberships.error) {
     console.error(JSON.stringify({
@@ -117,39 +135,27 @@ export async function loadDealerMemberships(
     throw new DealerAuthError('Drevvy could not load rooftop access.', 503, 'service_unavailable');
   }
 
-  const rows = (memberships.data ?? []).filter((row): row is { dealership_id: string; role: string | null } => (
-    typeof row.dealership_id === 'string' && row.dealership_id.length > 0
-  ));
-  if (rows.length === 0) return [];
-
-  const ids = [...new Set(rows.map((row) => row.dealership_id))];
-  const dealerships = await admin
-    .from('dealerships')
-    .select('id, name')
-    .in('id', ids);
-  if (dealerships.error) {
-    console.error(JSON.stringify({
-      event: 'dealer_rooftops_failed',
-      message: dealerships.error.message,
-    }));
-    throw new DealerAuthError('Drevvy could not load rooftop access.', 503, 'service_unavailable');
-  }
-
-  const names = new Map(
-    (dealerships.data ?? [])
-      .filter((row): row is { id: string; name: string } => typeof row.id === 'string')
-      .map((row) => [row.id, typeof row.name === 'string' && row.name.trim() ? row.name.trim() : 'Rooftop']),
-  );
-
+  const rows = Array.isArray(memberships.data) ? memberships.data : [];
   return rows.flatMap((row) => {
-    const name = names.get(row.dealership_id);
-    if (!name) return [];
+    if (!row || typeof row !== 'object') return [];
+    const record = row as { dealership_id?: unknown; role?: unknown; dealerships?: unknown };
+    if (typeof record.dealership_id !== 'string' || record.dealership_id.length === 0) return [];
+    const dealership = embeddedDealership(record.dealerships);
+    if (!dealership) return [];
     return [{
-      id: row.dealership_id,
-      name,
-      role: mapDealerRole(row.role),
+      id: record.dealership_id,
+      name: dealership.name,
+      role: mapDealerRole(typeof record.role === 'string' ? record.role : null),
     }];
   });
+}
+
+function embeddedDealership(value: unknown): { name: string } | null {
+  const row = Array.isArray(value) ? value[0] : value;
+  if (!row || typeof row !== 'object') return null;
+  const name = (row as { name?: unknown }).name;
+  if (typeof name === 'string' && name.trim()) return { name: name.trim() };
+  return { name: 'Rooftop' };
 }
 
 export function sessionFromUser(
@@ -223,58 +229,134 @@ export function pageSessionDecision(
   return { session: null, redirectToLogin: true };
 }
 
-async function userFromRequest(request?: Request): Promise<User | null> {
-  const token = request ? parseBearerToken(request.headers.get('authorization')) : null;
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const publishableKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!url || !publishableKey) return null;
+export type DealerAuthOptions = BearerAuthOptions & {
+  memberships?: (userId: string) => Promise<DealerRooftop[]>;
+  platformAdmin?: (userId: string) => Promise<boolean>;
+};
 
-  if (token) {
-    const supabase = createJwtClient(url, publishableKey, {
-      global: { headers: { Authorization: `Bearer ${token}` } },
-      auth: { autoRefreshToken: false, persistSession: false },
-    });
-    const { data: { user } } = await supabase.auth.getUser(token);
-    return user ?? null;
+type DealerUser = Pick<User, 'id' | 'email'>;
+
+/**
+ * Live membership plus live platform_role. Neither result is cached.
+ * The two lookups run together. A failed admin lookup still returns rooftops
+ * when the caller has one, and still fails closed when they have none.
+ */
+export async function resolveDealerAccess(
+  userId: string,
+  deps: {
+    memberships: (userId: string) => Promise<DealerRooftop[]>;
+    platformAdmin: (userId: string) => Promise<boolean>;
+  },
+): Promise<{ rooftops: DealerRooftop[]; platformAdmin: boolean }> {
+  const [rooftops, adminResult] = await Promise.all([
+    deps.memberships(userId),
+    deps.platformAdmin(userId).then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    ),
+  ]);
+
+  if (!adminResult.ok) {
+    if (rooftops.length === 0) {
+      if (adminResult.error instanceof DealerAuthError) throw adminResult.error;
+      throw new DealerAuthError('Drevvy could not load rooftop access.', 503, 'service_unavailable');
+    }
+    console.error(JSON.stringify({
+      event: 'platform_role_lookup_failed',
+      message: adminResult.error instanceof Error ? adminResult.error.message : 'unknown',
+    }));
+    return { rooftops, platformAdmin: false };
   }
 
-  const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
-  return user ?? null;
+  return { rooftops, platformAdmin: adminResult.value };
 }
 
-export async function loadDealerSession(request?: Request): Promise<DealerSession | null> {
+export async function userFromRequest(
+  request?: Request,
+  options: DealerAuthOptions = {},
+): Promise<DealerUser | null> {
+  const token = request ? parseBearerToken(request.headers.get('authorization')) : null;
+  if (token) return userFromBearer(token, options);
+
+  if (options.getUser) return null;
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return null;
+  return { id: user.id, email: user.email ?? undefined };
+}
+
+async function userFromBearer(token: string, options: DealerAuthOptions): Promise<DealerUser | null> {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const publishableKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!options.getUser && (!url || !publishableKey)) return null;
+
+  const verified = await verifyBearerToken({
+    token,
+    fresh: options.fresh === true,
+    nowMs: options.nowMs,
+    cache: options.cache,
+    getUser: options.getUser ?? ((value) => getDealerUser(value, url!, publishableKey!)),
+  });
+  if (!verified) return null;
+  return { id: verified.userId, email: verified.email ?? undefined };
+}
+
+async function getDealerUser(
+  token: string,
+  url: string,
+  publishableKey: string,
+): Promise<BearerGetUserResult> {
+  const supabase = createJwtClient(url, publishableKey, {
+    global: { headers: { Authorization: `Bearer ${token}` } },
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+  const { data: { user }, error } = await supabase.auth.getUser(token);
+  return { user, error };
+}
+
+type ResolvedDealer = {
+  user: DealerUser | null;
+  session: DealerSession | null;
+};
+
+async function resolveLiveDealer(
+  request?: Request,
+  options: DealerAuthOptions = {},
+): Promise<ResolvedDealer> {
+  let user: DealerUser | null = null;
   try {
-    const user = await userFromRequest(request);
-    if (!user) return null;
-    if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+    user = await userFromRequest(request, options);
+    if (!user) return { user: null, session: null };
+    if (!options.memberships && (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY)) {
       throw new DealerAuthError('Dealer desk is not configured.', 503, 'service_unavailable');
     }
-    const rooftops = await loadDealerMemberships(user.id);
-    let platformAdmin = false;
-    try {
-      platformAdmin = await userIsPlatformAdmin(user.id);
-    } catch (error) {
-      if (rooftops.length === 0) {
-        if (error instanceof DealerAuthError) throw error;
-        throw new DealerAuthError('Drevvy could not load rooftop access.', 503, 'service_unavailable');
-      }
-      console.error(JSON.stringify({
-        event: 'platform_role_lookup_failed',
-        message: error instanceof Error ? error.message : 'unknown',
-      }));
-      platformAdmin = false;
+    const access = await resolveDealerAccess(user.id, {
+      memberships: options.memberships ?? ((id) => loadDealerMemberships(id)),
+      platformAdmin: options.platformAdmin ?? ((id) => userIsPlatformAdmin(id)),
+    });
+    if (access.rooftops.length === 0 && !access.platformAdmin) {
+      return { user, session: null };
     }
-    if (rooftops.length === 0 && !platformAdmin) return null;
-    return sessionFromUser(user, rooftops, platformAdmin);
+    return {
+      user,
+      session: sessionFromUser(user, access.rooftops, access.platformAdmin),
+    };
   } catch (error) {
     if (error instanceof DealerAuthError) throw error;
     console.error(JSON.stringify({
       event: 'dealer_session_failed',
       message: error instanceof Error ? error.message : 'unknown',
     }));
-    return null;
+    return { user, session: null };
   }
+}
+
+export async function loadDealerSession(
+  request?: Request,
+  options?: DealerAuthOptions,
+): Promise<DealerSession | null> {
+  const resolved = await resolveLiveDealer(request, options);
+  return resolved.session;
 }
 
 async function loadDemoDealerSession(): Promise<DealerSession | null> {
@@ -284,25 +366,27 @@ async function loadDemoDealerSession(): Promise<DealerSession | null> {
   return openDemoDealerSession(jar.get(DEMO_DEALER_COOKIE)?.value, secret, Date.now());
 }
 
-export async function loadDealerPageSession(): Promise<DealerSession | null> {
-  const live = await loadDealerSession();
+export async function loadDealerPageSession(options?: DealerAuthOptions): Promise<DealerSession | null> {
+  const live = await loadDealerSession(undefined, options);
   if (live) return live;
   return loadDemoDealerSession();
 }
 
-export async function requireDealerPageSession(): Promise<DealerSession | null> {
-  const live = await loadDealerSession();
+export async function requireDealerPageSession(options?: DealerAuthOptions): Promise<DealerSession | null> {
+  const live = await loadDealerSession(undefined, options);
   const demo = live ? null : await loadDemoDealerSession();
   const decision = pageSessionDecision(live, demo, dealerPreviewEnabled());
   if (decision.redirectToLogin) redirect('/dealer/login');
   return decision.session;
 }
 
-export async function requireDealerApi(request: Request): Promise<DealerSession> {
-  const session = await loadDealerSession(request);
-  if (dealerRooftopApiAllowed(session)) return session;
-  const user = await userFromRequest(request);
-  if (user) {
+export async function requireDealerApi(
+  request: Request,
+  options?: DealerAuthOptions,
+): Promise<DealerSession> {
+  const resolved = await resolveLiveDealer(request, options);
+  if (dealerRooftopApiAllowed(resolved.session)) return resolved.session;
+  if (resolved.user) {
     throw new DealerAuthError(
       'This work email is not on a Drevvy rooftop.',
       403,
@@ -316,11 +400,13 @@ export async function requireDealerApi(request: Request): Promise<DealerSession>
  * Desk sign-in. A platform admin may have zero rooftops.
  * Per-dealer inbox routes keep using requireDealerApi.
  */
-export async function requireDeskSession(request?: Request): Promise<DealerSession> {
-  const session = await loadDealerSession(request);
-  if (session) return session;
-  const user = await userFromRequest(request);
-  if (user) {
+export async function requireDeskSession(
+  request?: Request,
+  options?: DealerAuthOptions,
+): Promise<DealerSession> {
+  const resolved = await resolveLiveDealer(request, options);
+  if (resolved.session) return resolved.session;
+  if (resolved.user) {
     throw new DealerAuthError(
       'This work email is not on a Drevvy rooftop.',
       403,
@@ -332,12 +418,16 @@ export async function requireDeskSession(request?: Request): Promise<DealerSessi
 
 /**
  * Global messaging gate. 401 with no user, 403 for any signed-in non-admin.
+ * Always a live getUser. Callers pass { fresh: true }. A cached token is never accepted.
  * Does not consult the shopper-console email allowlist or a preview flag.
  */
-export async function requirePlatformAdminApi(request?: Request): Promise<{ userId: string }> {
-  const user = await userFromRequest(request);
+export async function requirePlatformAdminApi(
+  request?: Request,
+  options?: DealerAuthOptions,
+): Promise<{ userId: string }> {
+  const user = await userFromRequest(request, { ...options, fresh: true });
   if (!user) throw new DealerAuthError('Sign in is required.', 401, 'unauthorized');
-  const allowed = await userIsPlatformAdmin(user.id);
+  const allowed = await (options?.platformAdmin ?? userIsPlatformAdmin)(user.id);
   if (!allowed) {
     throw new DealerAuthError('Platform admin access is required.', 403, 'forbidden');
   }

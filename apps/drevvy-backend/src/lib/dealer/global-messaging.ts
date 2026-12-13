@@ -424,18 +424,18 @@ async function readGlobalThread(dealId: string): Promise<GlobalThreadRead> {
 }
 
 export async function loadGlobalThreadListForCurrentAdmin(): Promise<GlobalThreadListResult | null> {
-  await requirePlatformAdminApi();
+  await requirePlatformAdminApi(undefined, { fresh: true });
   return readGlobalThreadSummaries();
 }
 
 export async function loadGlobalThreadForCurrentAdmin(dealId: string): Promise<GlobalThreadRead> {
-  await requirePlatformAdminApi();
+  await requirePlatformAdminApi(undefined, { fresh: true });
   if (!DEAL_ID.test(dealId)) return { status: 'not_found' };
   return readGlobalThread(dealId);
 }
 
 export const liveGlobalMessagingDeps: GlobalMessagingDeps = {
-  authorize: (request) => requirePlatformAdminApi(request),
+  authorize: (request) => requirePlatformAdminApi(request, { fresh: true }),
   listThreads: () => readGlobalThreadSummaries(),
   readThread: (dealId) => readGlobalThread(dealId),
 };

@@ -8,7 +8,7 @@ export async function GET(
   _request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
-  const auth = await requireAdminApi();
+  const auth = await requireAdminApi({ fresh: true });
   if (isAdminAuthFailure(auth)) return auth;
   const { id } = await params;
   const loaded = await loadShopper(id);

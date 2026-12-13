@@ -1,6 +1,12 @@
 import { createClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
 
+import {
+  verifyBearerToken,
+  type BearerAuthOptions,
+  type BearerGetUserResult,
+} from '@/lib/auth/verified-token-cache';
+
 /**
  * Shopper session gate for deal routes.
  * Matches the Sign in with Apple check: a Supabase user JWT, never the shared
@@ -21,6 +27,11 @@ export type ShopperSession = {
   userId: string;
 };
 
+export type ShopperAuthOptions = BearerAuthOptions & {
+  /** Defaults to INVENTORY_SEARCH_API_KEY. Tests pass this instead of editing the environment. */
+  inventoryApiKey?: string;
+};
+
 const SHARED_KEY_MESSAGE = 'The inventory search key is not a shopper sign-in.';
 
 export function rejectSharedInventoryCredential(
@@ -39,11 +50,14 @@ export function rejectSharedInventoryCredential(
   return null;
 }
 
-export async function requireShopperAuth(request: Request): Promise<ShopperSession> {
+export async function requireShopperAuth(
+  request: Request,
+  options: ShopperAuthOptions = {},
+): Promise<ShopperSession> {
   const sharedKeyError = rejectSharedInventoryCredential(
     request.headers.get('authorization'),
     request.headers.get('x-api-key'),
-    process.env.INVENTORY_SEARCH_API_KEY,
+    options.inventoryApiKey ?? process.env.INVENTORY_SEARCH_API_KEY,
   );
   if (sharedKeyError) throw sharedKeyError;
 
@@ -52,12 +66,33 @@ export async function requireShopperAuth(request: Request): Promise<ShopperSessi
     throw new ShopperAuthError('Sign in is required.', 401, 'unauthorized');
   }
 
+  if (!options.getUser && !shopperAuthConfigured()) {
+    throw new ShopperAuthError('Shopper sign-in is not configured.', 503, 'service_unavailable');
+  }
+
+  const verified = await verifyBearerToken({
+    token,
+    fresh: options.fresh === true,
+    nowMs: options.nowMs,
+    cache: options.cache,
+    getUser: options.getUser ?? getShopperUser,
+  });
+  if (!verified) {
+    throw new ShopperAuthError('Your sign-in has expired. Please sign in again.', 401, 'unauthorized');
+  }
+  return { userId: verified.userId };
+}
+
+function shopperAuthConfigured(): boolean {
+  return Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
+}
+
+async function getShopperUser(token: string): Promise<BearerGetUserResult> {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const publishableKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   if (!url || !publishableKey) {
     throw new ShopperAuthError('Shopper sign-in is not configured.', 503, 'service_unavailable');
   }
-
   const supabase = createClient(url, publishableKey, {
     global: { headers: { Authorization: `Bearer ${token}` } },
     auth: { autoRefreshToken: false, persistSession: false },
@@ -66,10 +101,7 @@ export async function requireShopperAuth(request: Request): Promise<ShopperSessi
     data: { user },
     error,
   } = await supabase.auth.getUser(token);
-  if (error || !user) {
-    throw new ShopperAuthError('Your sign-in has expired. Please sign in again.', 401, 'unauthorized');
-  }
-  return { userId: user.id };
+  return { user, error };
 }
 
 export function shopperAuthErrorResponse(error: ShopperAuthError): NextResponse {
