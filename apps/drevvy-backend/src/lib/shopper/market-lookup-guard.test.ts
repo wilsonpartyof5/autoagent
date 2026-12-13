@@ -121,7 +121,8 @@ test('an open refund slot blocks the next listing and a timeout stays on that sh
     listingId: 'mc-slot-next',
     now,
   });
-  assert.equal(duplicate.action, 'rate_limited');
+  assert.equal(duplicate.action, 'in_flight');
+  assert.equal(duplicate.scope, 'in_flight');
 
   const burst = createMemoryMarketLookupGuard();
   await burst.rememberUpstreamAttempt('shopper-1', 'mc-timeout', now);
@@ -182,6 +183,13 @@ test('every environment fails closed and the client IP is hashed before it is st
   assert.equal(shopperClientIp(headers), '203.0.113.10');
   assert.equal(hashShopperIp('203.0.113.10').includes('203.0.113.10'), false);
   assert.equal(hashShopperIp('203.0.113.10').length, 64);
+});
+
+test('an in-flight claim stays in flight when the key is already held', async () => {
+  const claim = await claimDurableMarketLookup({
+    rpc: async () => ({ data: [{ action: 'in_flight', scope: 'in_flight', hold: true }], error: null }),
+  } as never, { userId: 'u', ipHash: 'h', listingId: 'l' }, { failClosed: true });
+  assert.deepEqual(claim, { action: 'in_flight', scope: 'in_flight', hold: true });
 });
 
 test('a limiter error stays closed and a short miss does not call it again', async () => {
