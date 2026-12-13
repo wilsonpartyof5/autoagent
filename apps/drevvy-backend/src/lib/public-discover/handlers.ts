@@ -100,7 +100,13 @@ function mapUpstream(error: unknown): DiscoverApiError {
     return new DiscoverApiError('RATE_LIMITED', 'Inventory is busy. Please wait and try again.', retry);
   }
   if (error instanceof MarketCheckQuotaError) {
-    return new DiscoverApiError('UPSTREAM_ERROR', 'Inventory is temporarily unavailable. Please try again later.');
+    const retry: Record<string, string> = {};
+    if (error.retryAfter) retry['Retry-After'] = String(error.retryAfter);
+    return new DiscoverApiError(
+      'UPSTREAM_QUOTA',
+      'Live vehicle inventory is temporarily unavailable. Please try again later.',
+      retry,
+    );
   }
   console.error(JSON.stringify({
     event: 'discover_upstream_error',

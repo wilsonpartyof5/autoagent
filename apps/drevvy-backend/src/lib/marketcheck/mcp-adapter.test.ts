@@ -475,6 +475,28 @@ test('search page logs keep the radius and omit coordinates', async () => {
   });
 });
 
+test('an empty upstream envelope logs status and a redacted message snippet', async () => {
+  process.env.MARKETCHECK_API_KEY = SECRET;
+  resetMarketCheckCacheForTests();
+  const message = `upstream failed api_key=${SECRET} after the gate`;
+  await withFetch(() => jsonRpc({
+    success: false,
+    status_code: 500,
+    message,
+  }), async (_calls, _logs, errors) => {
+    const empty = await searchActiveCarsMcp({ latitude: 34.92431, longitude: -81.02654, radiusMiles: 10 });
+    assert.equal(empty.upstreamFailed, true);
+    const joined = errors.join('\n');
+    assert.match(joined, /mc_mcp_search_empty_envelope/);
+    assert.match(joined, /"statusCode":500/);
+    assert.match(joined, /upstream failed api_key=\[redacted\] after the gate/);
+    assert.equal(joined.includes(SECRET), false);
+    assert.equal(containsSecret(joined), false);
+    assert.equal(joined.includes('34.92431'), false);
+    assert.equal(joined.includes('-81.02654'), false);
+  });
+});
+
 test('upstream errors that echo the API key are redacted in logs', async () => {
   process.env.MARKETCHECK_API_KEY = SECRET;
   resetMarketCheckCacheForTests();

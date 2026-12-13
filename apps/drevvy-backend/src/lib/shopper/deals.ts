@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 
 import { ListingCarRateLimited } from '@/lib/marketcheck/listing-car-limit';
+import { McpQuotaError } from '@/lib/marketcheck/mcp-client';
 
 import { ShopperAuthError, shopperAuthErrorResponse } from './session';
 
@@ -243,6 +244,20 @@ export function shopperDealErrorResponse(error: unknown): NextResponse {
     return NextResponse.json(
       { success: false, error: { code: 'rate_limited', message: 'Slow down a little. Try again tomorrow.' } },
       { status: 429 },
+    );
+  }
+  if (error instanceof McpQuotaError) {
+    const headers: Record<string, string> = {};
+    if (error.retryAfter) headers['Retry-After'] = String(error.retryAfter);
+    return NextResponse.json(
+      {
+        success: false,
+        error: {
+          code: 'upstream_quota',
+          message: 'Live vehicle inventory is temporarily unavailable. Please try again later.',
+        },
+      },
+      { status: 503, headers },
     );
   }
   console.error(JSON.stringify({

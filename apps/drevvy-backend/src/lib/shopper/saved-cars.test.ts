@@ -8,6 +8,7 @@ import { GET as getSavedCars } from '../../app/api/consumer/saved-cars/route';
 import { DISCOVER_DAY_MS, DISCOVER_MINUTE_MS } from '@/lib/public-discover/constants';
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 
+import { McpQuotaError } from '../marketcheck/mcp-client';
 import { ShopperDealError, shopperPrivateError, shopperPrivateJson } from './deals';
 import {
   SAVED_CAR_LIST_DAY_COPY,
@@ -754,4 +755,46 @@ test('a down saved-car save limiter does not call MarketCheck', async () => {
       && error.message === SAVED_CAR_SAVE_UNAVAILABLE_COPY,
   );
   assert.equal(lookups, 0);
+});
+
+test('a MarketCheck quota refusal is temporarily unavailable, not a missing listing', async () => {
+  const repo = memoryRepo();
+  repo.rows.push(savedRow('shopper-1', 1, 'mc-listing-1'));
+  await assert.rejects(
+    () => listSavedCars('shopper-1', {
+      repo,
+      ownsDeal: async () => false,
+      lookup: async () => {
+        throw new McpQuotaError();
+      },
+      now: new Date('2026-10-14T12:00:00.000Z'),
+    }),
+    (error: unknown) => error instanceof McpQuotaError,
+  );
+  assert.equal(repo.rows.length, 1);
+  assert.equal(repo.rows[0]?.listingId, 'mc-listing-1');
+
+  await assert.rejects(
+    () => saveSavedCar('shopper-1', { listingId: 'mc-quota-new' }, {
+      repo: memoryRepo(),
+      ownsDeal: async () => false,
+      lookup: async () => {
+        throw new McpQuotaError(120);
+      },
+      now: new Date('2026-10-14T12:00:00.000Z'),
+    }),
+    (error: unknown) => error instanceof McpQuotaError && error.retryAfter === 120,
+  );
+
+  const response = shopperPrivateError(new McpQuotaError(120));
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get('retry-after'), '120');
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  const body = await response.json() as {
+    success: boolean;
+    error: { code: string; message: string };
+  };
+  assert.equal(body.success, false);
+  assert.equal(body.error.code, 'upstream_quota');
+  assert.equal(body.error.message, 'Live vehicle inventory is temporarily unavailable. Please try again later.');
 });

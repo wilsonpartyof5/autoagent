@@ -100,8 +100,10 @@ export async function fetchMarketCheckListing(listingId: string): Promise<Record
     });
     if (response.status === 402) throw new McpQuotaError();
     if (response.status === 429) {
-      const retryAfter = parseInt(response.headers.get('retry-after') ?? '60', 10);
-      throw new McpRateLimitError(Number.isNaN(retryAfter) ? 60 : retryAfter);
+      const retryAfter = retryAfterSeconds(response);
+      const body = await readBoundedText(response);
+      if (quotaMessage(body)) throw new McpQuotaError(retryAfter);
+      throw new McpRateLimitError(retryAfter ?? 60);
     }
     if (response.status === 404 || response.status === 422) return null;
     if (!response.ok) {
@@ -127,4 +129,55 @@ export async function fetchMarketCheckListing(listingId: string): Promise<Record
   } finally {
     clearTimeout(timer);
   }
+}
+
+const UPSTREAM_ERROR_BODY_LIMIT = 2048;
+
+function retryAfterSeconds(response: Response): number | undefined {
+  const raw = response.headers.get('retry-after');
+  if (!raw?.trim()) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** Read at most a couple of kilobytes. A quota body is a short JSON message. */
+async function readBoundedText(response: Response): Promise<string> {
+  try {
+    if (!response.body) return (await response.text()).slice(0, UPSTREAM_ERROR_BODY_LIMIT);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let out = '';
+    try {
+      while (out.length < UPSTREAM_ERROR_BODY_LIMIT) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) out += decoder.decode(value, { stream: true });
+      }
+      out += decoder.decode();
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {
+        // The body is already closed.
+      }
+    }
+    return out.slice(0, UPSTREAM_ERROR_BODY_LIMIT);
+  } catch {
+    return '';
+  }
+}
+
+function quotaMessage(body: string): boolean {
+  const trimmed = body.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const message = (parsed as { message?: unknown }).message;
+      return typeof message === 'string' && /quota/i.test(message);
+    }
+  } catch {
+    return /quota/i.test(trimmed);
+  }
+  return /quota/i.test(trimmed);
 }
