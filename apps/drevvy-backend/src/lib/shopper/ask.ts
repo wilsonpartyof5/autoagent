@@ -14,6 +14,13 @@
  * database. A missing or malformed id is replaced with a new one. A
  * well-formed id signed for a different shopper is 403 conversation_forbidden.
  *
+ * previousFilters, when present, is the prior response's filters object.
+ * Every field is checked with the same allowlists as a live parse. When the
+ * field is omitted and the shopper presents a verified conversationId, an
+ * in-memory cache of the last public filters for that thread is used instead.
+ * The cache key is a sha256 of the user id and conversation id. Nothing is
+ * written to the database.
+ *
  * After auth, the checks run in this order: Content-Length, rate limit,
  * dealer membership, then the model calls.
  *
@@ -40,6 +47,12 @@ import type { CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 import { createAdminClient } from '@/lib/supabase/admin';
 
 import { callAskModel, type AskModelContext, type AskModelResult } from './ask-model';
+import {
+  mergeAskTurn,
+  readAskFilterCache,
+  writeAskFilterCache,
+  type AskCarriedFilters,
+} from './ask-context';
 import { DurableRateLimitUnavailable, takeDurableLimits, type DurableWindow } from './durable-rate-limit';
 import { hashShopperIp } from './market-lookup-guard';
 import { redactShopperDealerIdentity } from './redact-dealer';
@@ -59,7 +72,7 @@ const UNAVAILABLE = 'Ask is unavailable right now. Try again in a minute.';
 const DEALER_COPY = 'Dealer accounts can\'t use Ask.';
 const SIGN_IN = 'Sign in is required.';
 
-const ASK_KEYS = new Set(['message', 'conversationId', 'lat', 'lng', 'zip']);
+const ASK_KEYS = new Set(['message', 'conversationId', 'lat', 'lng', 'zip', 'previousFilters']);
 
 export const ASK_ERROR_CODES = [
   'invalid_request',
@@ -90,6 +103,11 @@ export type AskRequest = {
   lat?: number;
   lng?: number;
   zip?: string;
+  /**
+   * Prior response filters. When this key is present it wins over the
+   * in-memory conversation cache, including when every field is dropped.
+   */
+  previousFilters?: Record<string, unknown>;
 };
 
 const SIGNED_CONVERSATION = /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.([0-9a-f]{64})$/i;
@@ -143,6 +161,15 @@ export function resolveAskConversation(input: {
     return { ok: false, reason: 'mismatch' };
   }
   return { ok: true, conversationId: `${id}.${expected}` };
+}
+
+/** The presented id verified for this shopper. A missing or replaced id does not. */
+function verifiedPresentedConversation(presented: string | undefined, resolved: string): string | null {
+  const trimmed = presented?.trim() ?? '';
+  const match = trimmed.match(SIGNED_CONVERSATION);
+  if (!match) return null;
+  if (!resolved.toLowerCase().startsWith(`${match[1].toLowerCase()}.`)) return null;
+  return resolved;
 }
 
 export type AskProvider = 'gateway' | 'openai' | 'parser';
@@ -256,7 +283,11 @@ export function readAskRequest(body: unknown): AskRequest {
   const record = body as Record<string, unknown>;
   for (const key of Object.keys(record)) {
     if (!ASK_KEYS.has(key)) {
-      throw new AskError('Send a message, and optionally a conversation id, location, or ZIP.', 400, 'invalid_request');
+      throw new AskError(
+        'Send a message, and optionally a conversation id, location, ZIP, or previous filters.',
+        400,
+        'invalid_request',
+      );
     }
   }
   if (typeof record.message !== 'string' || !record.message.trim()) {
@@ -294,7 +325,19 @@ export function readAskRequest(body: unknown): AskRequest {
   if ('zip' in record && record.zip != null && record.zip !== '') {
     request.zip = parseZip(record.zip);
   }
+  if ('previousFilters' in record) {
+    if (!isPlainObject(record.previousFilters)) {
+      throw new AskError('Send previous filters as an object, or leave them out.', 400, 'invalid_request');
+    }
+    request.previousFilters = record.previousFilters;
+  }
   return request;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
 
 function optionalCoord(value: unknown, min: number, max: number, _name: string): number | undefined {
@@ -388,6 +431,11 @@ function filtersBeforeResolver(parsed: ParseOpenAIResult): ParseOpenAIResult {
   };
 }
 
+/** Text allowlist, then Discover schema. One bad field is dropped. */
+export function applyAskFilterGuards(parsed: ParseOpenAIResult): ParseOpenAIResult {
+  return filtersBeforeResolver(allowAskFilterFields(parsed));
+}
+
 /** Two decimals is about 1 km. MarketCheck takes these as floats plus a radius. */
 export function roundAskCoordinate(value: number): number {
   return Number(value.toFixed(2));
@@ -472,6 +520,87 @@ export function publicAskFilters(canonical: CanonicalFilters, location?: string)
 
 const ASK_POWERTRAINS = new Set(['BEV', 'HEV', 'PHEV', 'MHEV', 'FCEV', 'EREV', 'Combustion']);
 const ASK_FUELS = new Set(['Diesel']);
+
+/**
+ * Keep only canonical public filter keys, and only values that would survive
+ * a live Ask parse. Unknown keys and malformed values are dropped.
+ */
+export function sanitizeCarriedAskFilters(input: object): AskCarriedFilters {
+  if (Array.isArray(input)) return {};
+  const discoverInput: LiveSearchFilters = {};
+  const make = carriedFilterText(ownValue(input, 'make'));
+  if (make) discoverInput.make = make;
+  const model = carriedFilterText(ownValue(input, 'model'));
+  if (model) discoverInput.model = model;
+  const trim = carriedFilterText(ownValue(input, 'trim'));
+  if (trim) discoverInput.trim = trim;
+  const year = carriedFiniteNumber(ownValue(input, 'year'));
+  if (year != null) discoverInput.year = year;
+  const minYear = carriedFiniteNumber(ownValue(input, 'minYear'));
+  if (minYear != null) discoverInput.minYear = minYear;
+  const maxYear = carriedFiniteNumber(ownValue(input, 'maxYear'));
+  if (maxYear != null) discoverInput.maxYear = maxYear;
+  const minPrice = carriedFiniteNumber(ownValue(input, 'minPrice'));
+  if (minPrice != null) discoverInput.minPrice = minPrice;
+  const maxPrice = carriedFiniteNumber(ownValue(input, 'maxPrice'));
+  if (maxPrice != null) discoverInput.maxPrice = maxPrice;
+  const maxMiles = carriedFiniteNumber(ownValue(input, 'maxMiles'));
+  if (maxMiles != null) discoverInput.maxMiles = maxMiles;
+  const condition = carriedFilterText(ownValue(input, 'condition'));
+  if (condition === 'new' || condition === 'used' || condition === 'certified') {
+    discoverInput.condition = condition;
+  }
+  const bodyType = carriedFilterText(ownValue(input, 'bodyType'));
+  if (bodyType) discoverInput.bodyType = bodyType;
+
+  const safe = discoverSafeFilters(discoverInput);
+  const filters: AskCarriedFilters = {};
+  if (safe.make) filters.make = safe.make;
+  if (safe.model) filters.model = safe.model;
+  if (safe.trim) filters.trim = safe.trim;
+  if (safe.year != null) filters.year = safe.year;
+  if (safe.minYear != null) filters.minYear = safe.minYear;
+  if (safe.maxYear != null) filters.maxYear = safe.maxYear;
+  if (safe.minPrice != null) filters.minPrice = safe.minPrice;
+  if (safe.maxPrice != null) filters.maxPrice = safe.maxPrice;
+  if (safe.maxMiles != null) filters.maxMiles = safe.maxMiles;
+  if (safe.condition) filters.condition = safe.condition;
+  if (safe.bodyType) filters.bodyType = safe.bodyType;
+
+  const color = carriedFilterText(ownValue(input, 'exteriorColor'));
+  if (color) filters.exteriorColor = color;
+  const powertrain = carriedFilterText(ownValue(input, 'powertrainType'));
+  if (powertrain && ASK_POWERTRAINS.has(powertrain)) filters.powertrainType = powertrain;
+  const fuel = carriedFilterText(ownValue(input, 'fuelType'));
+  if (fuel && ASK_FUELS.has(fuel)) filters.fuelType = fuel;
+  const seats = carriedFiniteNumber(ownValue(input, 'seatingCapacity'));
+  if (seats != null && Number.isInteger(seats) && seats >= 1 && seats <= 15) {
+    filters.seatingCapacity = seats;
+  }
+  const location = ownValue(input, 'location');
+  if (typeof location === 'string') {
+    const place = toMapboxPlace(location);
+    if (place) filters.location = place.slice(0, ASK_LOCATION_MAX);
+  }
+  return filters;
+}
+
+function ownValue(input: object, key: string): unknown {
+  if (!Object.prototype.hasOwnProperty.call(input, key)) return undefined;
+  return (input as Record<string, unknown>)[key];
+}
+
+function carriedFilterText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!ASK_FILTER_TEXT.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function carriedFiniteNumber(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  return value;
+}
 
 function pluralWord(value: string): string {
   if (/s$/i.test(value)) return value;
@@ -711,7 +840,8 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       return finish(askErrorResponse(error));
     }
 
-    const parsed = filtersBeforeResolver(allowAskFilterFields(
+    const nowMs = deps.nowMs ?? Date.now();
+    const current = applyAskFilterGuards(
       await (deps.parse ?? ((message: string) => parseAskQuery(message, {
         env: deps.env,
         askModel: deps.askModel,
@@ -720,7 +850,21 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
         },
       })))(ask.message)
         ?? { filters: {}, explicitFields: [], confidence: 0 },
-    ));
+    );
+    const verifiedConversationId = verifiedPresentedConversation(ask.conversationId, thread.conversationId);
+    let carried: AskCarriedFilters | undefined;
+    if (ask.previousFilters) {
+      carried = sanitizeCarriedAskFilters(ask.previousFilters);
+    } else if (verifiedConversationId) {
+      const cached = readAskFilterCache(auth.userId, verifiedConversationId, nowMs);
+      if (cached) carried = sanitizeCarriedAskFilters(cached);
+    }
+    const parsed = applyAskFilterGuards(mergeAskTurn({
+      message: ask.message,
+      current,
+      prior: carried,
+      requestHasLocation: (ask.lat != null && ask.lng != null) || Boolean(ask.zip),
+    }));
     const hasFilters = parsed.explicitFields.length > 0;
     const hasPlace = Boolean(parsed.filters.locationText) || (ask.lat != null && ask.lng != null) || Boolean(ask.zip);
     if (!hasFilters && !hasPlace) {
@@ -771,6 +915,12 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
         if (powertrain && ASK_POWERTRAINS.has(powertrain)) safe.powertrainType = powertrain;
         const fuel = params.filters?.fuelType;
         if (fuel && ASK_FUELS.has(fuel)) safe.fuelType = fuel;
+        const color = params.filters?.exteriorColor;
+        if (typeof color === 'string' && ASK_FILTER_TEXT.test(color)) safe.exteriorColor = color;
+        const seats = params.filters?.seatingCapacity;
+        if (typeof seats === 'number' && Number.isInteger(seats) && seats >= 1 && seats <= 15) {
+          safe.seatingCapacity = seats;
+        }
         const result = await (deps.search ?? searchActiveCarsMcp)({ ...params, filters: safe });
         return {
           vehicles: result.vehicles,
@@ -824,6 +974,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
     if (payloadContainsSecret(payload)) {
       return finish(askErrorResponse(new AskError(UNAVAILABLE, 503, 'ask_unavailable')));
     }
+    writeAskFilterCache(auth.userId, thread.conversationId, filters, nowMs);
     return finish(NextResponse.json(payload));
   } catch (error) {
     if (error instanceof AskError) return finish(askErrorResponse(error));
