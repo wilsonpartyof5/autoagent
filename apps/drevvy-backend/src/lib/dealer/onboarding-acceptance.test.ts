@@ -51,7 +51,7 @@ test('fixture onboarding records rooftops and the two commitments without a live
   assert.equal(recorded.record.commitments.includes('itemized-otd'), true);
   assert.equal(JSON.stringify(recorded.record).includes('@'), false);
 
-  assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET }), SECRET);
+  assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET, NODE_ENV: 'test' }), SECRET);
   assert.equal(demoSessionSecret({ SUPABASE_JWT_SECRET: SECRET, CRON_SECRET: SECRET }), null);
   const token = sealDemoDealerSession(SECRET, Date.parse(NOW), undefined, recorded.record);
   const read = readDemoAcceptance(token, SECRET, Date.parse(NOW) + 1000);
