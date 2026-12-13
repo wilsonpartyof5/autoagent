@@ -1,8 +1,58 @@
-import type { ConversationDetail } from './types';
+import type { ConversationDetail, ConversationStage } from './types';
 
-/** Canonical desk URL for one conversation. */
-export function threadHref(id: string): string {
-  return `/dealer/leads/${encodeURIComponent(id)}`;
+const DESK_TABS = ['needs_reply', 'in_chat', 'all'] as const;
+export type DeskTab = (typeof DESK_TABS)[number];
+
+export function readDeskFilter(value: string | null | undefined): DeskTab | null {
+  if (value === 'needs_reply' || value === 'in_chat' || value === 'all') return value;
+  return null;
+}
+
+/** Bucket a thread would land in when the dealer has not picked a tab. */
+export function filterForConversation(conversation: {
+  needsReply: boolean;
+  stage: ConversationStage;
+} | null): DeskTab {
+  if (!conversation) return 'needs_reply';
+  if (conversation.needsReply) return 'needs_reply';
+  if (
+    conversation.stage === 'new_request'
+    || conversation.stage === 'in_conversation'
+    || conversation.stage === 'numbers_shared'
+  ) {
+    return 'in_chat';
+  }
+  return 'all';
+}
+
+/**
+ * The tab the dealer picked wins. All stays All when a thread from another
+ * bucket is opened. A missing tab falls back to that thread's bucket.
+ */
+export function filterAfterThreadOpen(
+  selected: string | null | undefined,
+  conversation: { needsReply: boolean; stage: ConversationStage } | null,
+): DeskTab {
+  return readDeskFilter(selected) ?? filterForConversation(conversation);
+}
+
+/** Canonical desk URL for one conversation. The active tab is kept in the query. */
+export function threadHref(id: string, filter?: string | null): string {
+  const path = `/dealer/leads/${encodeURIComponent(id)}`;
+  const tab = readDeskFilter(filter);
+  if (!tab) return path;
+  return `${path}?filter=${encodeURIComponent(tab)}`;
+}
+
+export function inboxHref(filter?: string | null): string {
+  const tab = readDeskFilter(filter);
+  if (!tab) return '/dealer/inbox';
+  return `/dealer/inbox?filter=${encodeURIComponent(tab)}`;
+}
+
+export function deskFilterFromQuery(value: string | string[] | undefined): string | null {
+  if (Array.isArray(value)) return value[0] ?? null;
+  return value ?? null;
 }
 
 /**

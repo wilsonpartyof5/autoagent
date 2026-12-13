@@ -4,6 +4,7 @@ import { useState } from 'react';
 
 import { SignOutButton } from '@/components/dealer/sign-out-button';
 import { LocalStamp } from '@/components/dealer/local-stamp';
+import { showsPlaceholderCard } from '@/lib/dealer/desk-pages';
 import { CLOSE_FEE_COPY, formatMoney } from '@/lib/dealer/format';
 import { DEMO_ROOFTOPS } from '@/lib/dealer/demo-org';
 import type { BillingSnapshot } from '@/lib/dealer/types';
@@ -18,15 +19,21 @@ export function SettingsPanel({
   rooftops?: Array<{ id: string; name: string }>;
 }) {
   const live = billing.source === 'live';
-  const stores = rooftops && rooftops.length > 0
-    ? rooftops.map((rooftop) => ({ id: rooftop.id, name: rooftop.name, detail: 'Onboarded rooftop' }))
+  const accountRooftops = (rooftops ?? []).map((rooftop) => ({
+    id: rooftop.id,
+    name: rooftop.name,
+    detail: live ? 'Onboarded rooftop' : 'Demo rooftop',
+  }));
+  const stores = accountRooftops.length > 0 || live
+    ? accountRooftops
     : DEMO_ROOFTOPS.map((rooftop) => ({
         id: rooftop.id,
         name: rooftop.name,
         detail: `${rooftop.city} · doc fee ${rooftop.docFee}`,
       }));
-  const [name, setName] = useState(profile?.name ?? 'Maya R.');
-  const [email, setEmail] = useState(profile?.email ?? 'maya@lakesidehonda.com');
+  const showDemoCard = showsPlaceholderCard(billing);
+  const [name, setName] = useState(live ? (profile?.name ?? '') : (profile?.name || 'Maya R.'));
+  const [email, setEmail] = useState(live ? (profile?.email ?? '') : (profile?.email || 'maya@lakesidehonda.com'));
   const [alerts, setAlerts] = useState(true);
   const [cardNote, setCardNote] = useState<string | null>(null);
 
@@ -37,7 +44,7 @@ export function SettingsPanel({
         <p className="mut">
           {live
             ? 'Signed in with your work email. Name is for this page only.'
-            : 'Demo only. These fields stay on this page.'}
+            : 'Demo preview. These fields stay on this page.'}
         </p>
         <label className="lab" htmlFor="profile-name">
           Name
@@ -77,16 +84,20 @@ export function SettingsPanel({
         <p className="mut">
           {live
             ? 'Rooftops from user_dealerships. Owner/GM can switch across stores in the top bar.'
-            : 'Demo rooftops for the Owner/GM switcher. Live matching still uses dealerships plus user_dealerships.'}
+            : 'Demo preview. Sample rooftops for the Owner/GM switcher. Live matching still uses dealerships plus user_dealerships.'}
         </p>
-        <ul>
-          {stores.map(rooftop => (
-            <li key={rooftop.id} className="kc">
-              <b>{rooftop.name}</b>
-              <div className="mut">{rooftop.detail}</div>
-            </li>
-          ))}
-        </ul>
+        {stores.length === 0 ? (
+          <p className="mut">No rooftops are on this account yet.</p>
+        ) : (
+          <ul>
+            {stores.map(rooftop => (
+              <li key={rooftop.id} className="kc">
+                <b>{rooftop.name}</b>
+                <div className="mut">{rooftop.detail}</div>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
       <section className="g card">
@@ -99,28 +110,34 @@ export function SettingsPanel({
           Stripe is not connected. Shopper keys never appear here.
         </p>
         <div className="otd" style={{ marginTop: 12 }}>
-          <p className="lab">Payment method</p>
-          <p>
-            {billing.paymentMethod.brand} ···· {billing.paymentMethod.last4}
-          </p>
-          <button
-            type="button"
-            className="btn2"
-            style={{ marginTop: 8 }}
-            onClick={() =>
-              setCardNote('No card was saved. Stripe is not connected.')
-            }
-          >
-            Replace card
-          </button>
-          {cardNote ? (
-            <p className="mut" role="status">
-              {cardNote}
-            </p>
-          ) : null}
+          {showDemoCard && billing.paymentMethod ? (
+            <>
+              <p className="lab">Demo payment method</p>
+              <p>
+                {billing.paymentMethod.brand} ···· {billing.paymentMethod.last4}
+              </p>
+              <button
+                type="button"
+                className="btn2"
+                style={{ marginTop: 8 }}
+                onClick={() =>
+                  setCardNote('No card was saved. Stripe is not connected.')
+                }
+              >
+                Replace card
+              </button>
+              {cardNote ? (
+                <p className="mut" role="status">
+                  {cardNote}
+                </p>
+              ) : null}
+            </>
+          ) : (
+            <p className="mut">Not connected yet. Stripe is not connected, so there is no card on file.</p>
+          )}
         </div>
         <h3 className="lab" style={{ marginTop: 16 }}>
-          Recent charges
+          {live ? 'Recent charges' : 'Demo charges'}
         </h3>
         {billing.charges.length === 0 ? (
           <p className="mut">No close fees yet.</p>

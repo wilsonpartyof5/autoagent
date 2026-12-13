@@ -182,7 +182,7 @@ describe('dealer desk mock', { concurrency: false }, () => {
     assert.equal(before.dayToDay, 'free');
     assert.equal(before.closeFeeCents, CLOSE_FEE_CENTS);
     assert.equal(before.closeFeeLabel, '$300 when the shopper confirms a purchase');
-    assert.equal(before.paymentMethod.placeholder, true);
+    assert.equal(before.paymentMethod?.placeholder, true);
     assert.equal(before.charges[0]?.conversationId, 'conv_sportage');
     assert.equal(before.charges[0]?.amountCents, 30_000);
 
