@@ -23,6 +23,7 @@ import {
   askFilterCacheKeysForTests,
   createAskFilterCache,
   mergeAskTurn,
+  messageForAskParse,
   messageResetsAskFilters,
   readAskFilterCache,
   resetAskFilterCacheForTests,
@@ -223,6 +224,131 @@ test('multi-turn Ask filter carry-over', { concurrency: false }, async (t) => {
     });
     assert.equal(second.status, 200);
     assert.deepEqual(second.calls[0], { make: 'Honda', model: 'Civic' });
+  });
+
+  await t.test('a reset or vehicle pivot keeps pickup trucks and drops the previous search', async () => {
+    const prior: AskCarriedFilters = { ...NARROWED };
+    const pickup: LiveSearchFilters = { bodyType: 'Pickup', maxPrice: 35000 };
+
+    const startOver = await ask(nextUser(), {
+      message: 'Start over, show me pickup trucks under $35,000',
+      ...GPS,
+      previousFilters: prior,
+    });
+    assert.equal(startOver.status, 200);
+    assert.deepEqual(startOver.calls[0], pickup);
+    assert.equal(startOver.calls[0]?.powertrainType, undefined);
+    assert.equal(startOver.calls[0]?.maxMiles, undefined);
+    assert.equal(startOver.json.filters?.bodyType, 'Pickup');
+    assert.equal(startOver.json.filters?.maxPrice, 35000);
+
+    let parsedMessage = '';
+    const modelSaidTruck = await ask(nextUser(), {
+      message: 'Start over, show me pickup trucks under $35,000',
+      ...GPS,
+      previousFilters: prior,
+    }, {
+      parse: async (message) => {
+        parsedMessage = message;
+        return {
+          filters: { bodyType: 'Truck', maxPrice: 35000 },
+          explicitFields: ['bodyType', 'maxPrice'],
+          confidence: 0.8,
+        };
+      },
+    });
+    assert.equal(parsedMessage, 'show me pickup trucks under $35,000');
+    assert.equal(modelSaidTruck.status, 200);
+    assert.deepEqual(modelSaidTruck.calls[0], pickup);
+    assert.equal(modelSaidTruck.calls[0]?.powertrainType, undefined);
+    assert.equal(modelSaidTruck.calls[0]?.maxMiles, undefined);
+
+    const freshSearch = await ask(nextUser(), {
+      message: 'New search: show me pickup trucks under $35,000',
+      ...GPS,
+      previousFilters: prior,
+    });
+    assert.equal(freshSearch.status, 200);
+    assert.deepEqual(freshSearch.calls[0], pickup);
+    assert.equal(freshSearch.calls[0]?.condition, undefined);
+
+    const actually = await ask(nextUser(), {
+      message: 'Actually show me pickup trucks under $35,000',
+      ...GPS,
+      previousFilters: prior,
+    });
+    assert.equal(actually.status, 200);
+    assert.deepEqual(actually.calls[0], pickup);
+    assert.equal(actually.calls[0]?.powertrainType, undefined);
+    assert.equal(actually.calls[0]?.bodyType, 'Pickup');
+    assert.equal(actually.calls[0]?.maxPrice, 35000);
+    assert.equal(actually.calls[0]?.maxMiles, undefined);
+
+    const tighten = await ask(nextUser(), {
+      message: 'Actually make it under $28,000',
+      ...GPS,
+      previousFilters: prior,
+    });
+    assert.equal(tighten.status, 200);
+    assert.deepEqual(tighten.calls[0], {
+      bodyType: 'SUV',
+      powertrainType: 'HEV',
+      maxPrice: 28000,
+      maxMiles: 40000,
+    });
+
+    const showCheaper = await ask(nextUser(), {
+      message: 'Actually show me under $28,000',
+      ...GPS,
+      previousFilters: prior,
+    });
+    assert.equal(showCheaper.status, 200);
+    assert.deepEqual(showCheaper.calls[0], {
+      bodyType: 'SUV',
+      powertrainType: 'HEV',
+      maxPrice: 28000,
+      maxMiles: 40000,
+    });
+
+    const justPrice = await ask(nextUser(), {
+      message: 'actually under $28,000',
+      ...GPS,
+      previousFilters: prior,
+    });
+    assert.equal(justPrice.status, 200);
+    assert.deepEqual(justPrice.calls[0], {
+      bodyType: 'SUV',
+      powertrainType: 'HEV',
+      maxPrice: 28000,
+      maxMiles: 40000,
+    });
+
+    assert.equal(messageForAskParse('Start over, show me pickup trucks under $35,000'), 'show me pickup trucks under $35,000');
+    assert.equal(messageForAskParse('New search: show me pickup trucks under $35,000'), 'show me pickup trucks under $35,000');
+    assert.equal(messageForAskParse('Reset, show me pickup trucks under $35,000'), 'show me pickup trucks under $35,000');
+    assert.equal(messageForAskParse('From scratch, show me pickup trucks under $35,000'), 'show me pickup trucks under $35,000');
+    assert.equal(messageForAskParse('please start over, show me trucks'), 'show me trucks');
+    assert.equal(messageForAskParse('start over'), 'start over');
+    assert.equal(messageForAskParse('please reset'), 'please reset');
+
+    for (const message of [
+      'Actually show me pickup trucks under $35,000',
+      'Instead show me pickup trucks',
+      'Switch to trucks',
+      'Never mind, show me pickups',
+      'never mind show me a Honda Civic',
+    ]) {
+      assert.equal(messageResetsAskFilters(message), true, message);
+    }
+    for (const message of [
+      'Actually make it under $28,000',
+      'actually under $28,000',
+      'Actually show me under $28,000',
+      'narrow that to under $30,000 with under 40,000 miles',
+      NARROW,
+    ]) {
+      assert.equal(messageResetsAskFilters(message), false, message);
+    }
   });
 
   await t.test('a new make, body, or powertrain clears the conflicting prior fields', async () => {

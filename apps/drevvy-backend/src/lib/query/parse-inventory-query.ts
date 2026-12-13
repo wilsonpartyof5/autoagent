@@ -211,8 +211,13 @@ function normalizeModel(model: string, make?: string): string {
   return trimmed.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
 }
 
+/** MarketCheck body_type. "Truck" and "Pickup Truck" match nothing; "Pickup" does. */
+export function canonicalBodyType(bodyType: string): string {
+  return normalizeBodyType(bodyType);
+}
+
 function normalizeBodyType(bodyType: string): string {
-  const normalized = bodyType.toUpperCase().trim();
+  const normalized = bodyType.toUpperCase().trim().replace(/\s+/g, ' ');
   // All values verified against MarketCheck facets API near Charlotte.
   // Invalid values that return 0: "Van", "Truck", "Pickup Truck", "Sports Car",
   // "Crossover", "Station Wagon", "Roadster".
@@ -233,7 +238,12 @@ function normalizeBodyType(bodyType: string): string {
     // Sports Car is not a MarketCheck value — closest is Coupe
     'SPORTS CAR': 'Coupe', 'SPORT CAR': 'Coupe',
     // Trucks — "Truck" and "Pickup Truck" return 0, only "Pickup" works
-    TRUCK: 'Pickup', PICKUP: 'Pickup', 'PICKUP TRUCK': 'Pickup',
+    TRUCK: 'Pickup', TRUCKS: 'Pickup',
+    PICKUP: 'Pickup', PICKUPS: 'Pickup',
+    'PICK UP': 'Pickup', 'PICK-UP': 'Pickup',
+    'PICKUP TRUCK': 'Pickup', 'PICKUP TRUCKS': 'Pickup',
+    'PICK UP TRUCK': 'Pickup', 'PICK UP TRUCKS': 'Pickup',
+    'PICK-UP TRUCK': 'Pickup', 'PICK-UP TRUCKS': 'Pickup',
     // Van family — "Van" returns 0; use specific MarketCheck variants
     VAN: 'Minivan', MINIVAN: 'Minivan', 'MINI VAN': 'Minivan',
     'CARGO VAN': 'Cargo Van',
@@ -528,7 +538,7 @@ export const VEHICLE_FILTER_SCHEMA: Record<string, unknown> = {
           description: 'Vehicle condition. Return null if not mentioned.',
         },
         maxMiles: nullableType('number', 'Maximum mileage. Return null if not mentioned.'),
-        bodyType: nullableType('string', 'Body type (SUV, Sedan, Truck, etc.). Return null if not mentioned.'),
+        bodyType: nullableType('string', 'Body type. Use SUV, Sedan, Pickup, Coupe, Hatchback, or Minivan. A pickup or truck is Pickup. Return null if not mentioned.'),
         exteriorColor: nullableType('string', 'Exterior color. Return null if not mentioned.'),
         interiorColor: nullableType('string', 'Interior color. Return null if not mentioned.'),
         trim: nullableType('string', 'Trim level. Return null if not mentioned.'),
@@ -562,7 +572,7 @@ Rules for filters:
 - For years: "2023 or newer" -> minYear: 2023. "older than 2020" -> maxYear: 2019
 - For condition: "new" -> "new", "used" -> "used", "certified" or "CPO" -> "certified"
 - For miles: "under 50k miles" -> maxMiles: 50000
-- For body types: Standardize to SUV, Sedan, Truck, Coupe, Van, etc.
+- For body types: Use SUV, Sedan, Pickup, Coupe, Hatchback, or Minivan. A pickup or truck is Pickup, never Truck.
 - For seatingCapacity: Extract the number from "7-seat", "seats 8", "fits 6 people", "8-passenger" etc.
 - For powertrainType: "electric"/"EV"/"all-electric" -> "BEV", "hybrid" -> "HEV", "plug-in hybrid"/"PHEV" -> "PHEV", "gas"/"gasoline" -> "Combustion"
 - For locations: Extract from phrases like "in Rock Hill, SC", "near Charlotte", "90210"
