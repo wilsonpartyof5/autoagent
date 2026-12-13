@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { evictVerifiedToken } from '@/lib/auth/verified-token-cache';
 import {
   consumerAuthErrorResponse,
   recordConsumerAuthEvent,
@@ -9,7 +10,8 @@ import { createAdminClient } from '@/lib/supabase/admin';
 
 export async function POST(request: NextRequest) {
   try {
-    const auth = await requireConsumerAuth(request);
+    const auth = await requireConsumerAuth(request, { fresh: true });
+    evictVerifiedToken(auth.token);
     const admin = createAdminClient();
     const { error } = await admin.auth.admin.signOut(auth.token);
     if (error) throw new Error(error.message);

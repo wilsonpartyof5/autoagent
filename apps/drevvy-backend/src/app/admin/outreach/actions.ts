@@ -15,7 +15,7 @@ import { parseSmsOptOutLineForm } from '@/lib/sms/opt-out-line';
 import { persistSmsOptOutLineSetting } from '@/lib/sms/settings-admin';
 
 export async function saveSmsOptOutLineSettingAction(formData: FormData): Promise<void> {
-  const admin = await requireAdmin();
+  const admin = await requireAdmin({ fresh: true });
   const from = dateField(formData.get('from'));
   const to = dateField(formData.get('to'));
   const parsed = parseSmsOptOutLineForm({
@@ -32,7 +32,7 @@ export async function saveSmsOptOutLineSettingAction(formData: FormData): Promis
 }
 
 export async function addSmsPoolNumber(formData: FormData): Promise<void> {
-  await requireAdmin();
+  await requireAdmin({ fresh: true });
   const saved = await savePoolNumber({
     phone: field(formData, 'phone'),
     label: field(formData, 'label'),
@@ -42,7 +42,7 @@ export async function addSmsPoolNumber(formData: FormData): Promise<void> {
 }
 
 export async function addVoiceNumber(formData: FormData): Promise<void> {
-  await requireAdmin();
+  await requireAdmin({ fresh: true });
   const saved = await saveVoiceNumber({
     state: field(formData, 'state'),
     phone: field(formData, 'phone'),
@@ -52,7 +52,7 @@ export async function addVoiceNumber(formData: FormData): Promise<void> {
 }
 
 export async function savePoolSettings(formData: FormData): Promise<void> {
-  await requireAdmin();
+  await requireAdmin({ fresh: true });
   const saved = await saveCooldown({
     cooldownDays: field(formData, 'cooldownDays'),
     watermark: field(formData, 'watermark'),
@@ -61,13 +61,13 @@ export async function savePoolSettings(formData: FormData): Promise<void> {
 }
 
 export async function reviewUnmatched(formData: FormData): Promise<void> {
-  await requireAdmin();
+  await requireAdmin({ fresh: true });
   await markUnmatchedReviewed(field(formData, 'id'));
   finish(formData, 'Marked reviewed.');
 }
 
 export async function releaseConversationNumber(formData: FormData): Promise<void> {
-  await requireAdmin();
+  await requireAdmin({ fresh: true });
   const dealId = field(formData, 'dealId');
   const dealerId = field(formData, 'dealerId');
   if (dealId && dealerId) await releaseIdentityNumber(dealId, dealerId);

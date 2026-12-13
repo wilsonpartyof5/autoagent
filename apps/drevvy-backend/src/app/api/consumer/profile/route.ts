@@ -61,7 +61,9 @@ export async function PATCH(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
-  return handleConsumerProfileDelete(request);
+  return handleConsumerProfileDelete(request, {
+    requireAuth: (incoming) => requireConsumerAuth(incoming, { fresh: true }),
+  });
 }
 
 function profileFromRow(userId: string, data: unknown) {

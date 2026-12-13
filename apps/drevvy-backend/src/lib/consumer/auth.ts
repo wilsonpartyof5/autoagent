@@ -2,6 +2,11 @@ import { createClient, type SupabaseClient, type User } from '@supabase/supabase
 import { NextResponse } from 'next/server';
 import { randomUUID } from 'crypto';
 
+import {
+  verifyBearerToken,
+  type BearerAuthOptions,
+  type BearerGetUserResult,
+} from '@/lib/auth/verified-token-cache';
 import { createAdminClient } from '@/lib/supabase/admin';
 
 function parseBearerToken(authorization: string | null): string | null {
@@ -69,11 +74,14 @@ export function publicConsumerSession(input: {
   };
 }
 
-export async function requireConsumerAuth(request: Request): Promise<ConsumerAuth> {
+export async function requireConsumerAuth(
+  request: Request,
+  options: BearerAuthOptions & { inventoryApiKey?: string } = {},
+): Promise<ConsumerAuth> {
   const sharedKeyError = rejectSharedInventoryCredential(
     request.headers.get('authorization'),
     request.headers.get('x-api-key'),
-    process.env.INVENTORY_SEARCH_API_KEY,
+    options.inventoryApiKey ?? process.env.INVENTORY_SEARCH_API_KEY,
   );
   if (sharedKeyError) throw sharedKeyError;
 
@@ -84,25 +92,56 @@ export async function requireConsumerAuth(request: Request): Promise<ConsumerAut
 
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const publishableKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!url || !publishableKey) {
+  if (!options.getUser && (!url || !publishableKey)) {
     throw new ConsumerAuthError('Consumer sign-in is not configured.', 503, 'service_unavailable');
+  }
+
+  const verified = await verifyBearerToken({
+    token,
+    fresh: options.fresh === true,
+    nowMs: options.nowMs,
+    cache: options.cache,
+    getUser: options.getUser ?? ((value) => getConsumerUser(value, url!, publishableKey!)),
+  });
+  if (!verified) {
+    throw new ConsumerAuthError('Your sign-in has expired. Please sign in again.', 401, 'unauthorized');
+  }
+
+  if (!url || !publishableKey) {
+    return { token, userId: verified.userId, supabase: unconfiguredConsumerClient() };
   }
 
   const supabase = createClient(url, publishableKey, {
     global: { headers: { Authorization: `Bearer ${token}` } },
     auth: { autoRefreshToken: false, persistSession: false },
   });
+  return { token, userId: verified.userId, supabase };
+}
 
+/** Test seam only. Production returns 503 before this when sign-in is not configured. */
+function unconfiguredConsumerClient(): SupabaseClient {
+  return new Proxy({} as SupabaseClient, {
+    get(_target, property) {
+      if (property === 'then') return undefined;
+      throw new ConsumerAuthError('Consumer sign-in is not configured.', 503, 'service_unavailable');
+    },
+  });
+}
+
+async function getConsumerUser(
+  token: string,
+  url: string,
+  publishableKey: string,
+): Promise<BearerGetUserResult> {
+  const supabase = createClient(url, publishableKey, {
+    global: { headers: { Authorization: `Bearer ${token}` } },
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
   const {
     data: { user },
     error,
   } = await supabase.auth.getUser(token);
-
-  if (error || !user) {
-    throw new ConsumerAuthError('Your sign-in has expired. Please sign in again.', 401, 'unauthorized');
-  }
-
-  return { token, userId: user.id, supabase };
+  return { user, error };
 }
 
 export function consumerAuthErrorResponse(error: unknown): NextResponse {

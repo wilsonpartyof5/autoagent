@@ -4,7 +4,19 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
 import { adminPreviewEnabled, isAllowlistedAdmin, parseAdminEmails } from './access';
 
-export async function requireAdmin(): Promise<{ email: string }> {
+export type AdminAuthOptions = {
+  /** Admin routes always call live getUser. Pass fresh: true at every call site. */
+  fresh?: boolean;
+};
+
+function liveAdminCheck(options?: AdminAuthOptions): void {
+  if (options?.fresh === false) {
+    console.error(JSON.stringify({ event: 'admin_cached_auth_rejected' }));
+  }
+}
+
+export async function requireAdmin(options?: AdminAuthOptions): Promise<{ email: string }> {
+  liveAdminCheck(options);
   if (adminPreviewEnabled()) return { email: 'preview@local' };
   if (parseAdminEmails(process.env.ADMIN_EMAILS).length === 0) notFound();
 
@@ -15,7 +27,8 @@ export async function requireAdmin(): Promise<{ email: string }> {
   return { email: user.email ?? '' };
 }
 
-export async function requireAdminApi(): Promise<{ email: string } | NextResponse> {
+export async function requireAdminApi(options?: AdminAuthOptions): Promise<{ email: string } | NextResponse> {
+  liveAdminCheck(options);
   if (adminPreviewEnabled()) return { email: 'preview@local' };
   if (parseAdminEmails(process.env.ADMIN_EMAILS).length === 0) {
     return NextResponse.json({ error: 'not_found' }, { status: 404 });

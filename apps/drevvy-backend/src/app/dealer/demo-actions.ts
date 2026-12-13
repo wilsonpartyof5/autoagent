@@ -12,6 +12,7 @@ import {
   sealDemoDealerSession,
 } from '@/lib/dealer/demo-session';
 import { knownDemoRooftopIds, recordOnboardingFixture } from '@/lib/dealer/onboarding-acceptance';
+import { evictVerifiedToken } from '@/lib/auth/verified-token-cache';
 import { createClient } from '@/lib/supabase/server';
 
 export async function saveDemoRooftops(formData: FormData) {
@@ -55,6 +56,13 @@ export async function signOutDealer() {
   );
   try {
     const supabase = await createClient();
+    try {
+      const { data } = await supabase.auth.getSession();
+      const accessToken = data.session?.access_token;
+      if (accessToken) evictVerifiedToken(accessToken);
+    } catch {
+      // The cookie session can still be signed out below.
+    }
     await supabase.auth.signOut();
   } catch {
     // The demo cookie is already cleared. The browser client signs out too.

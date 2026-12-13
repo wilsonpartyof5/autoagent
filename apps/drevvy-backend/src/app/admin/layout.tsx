@@ -7,7 +7,7 @@ import { missingRequiredEnv } from '@/lib/admin/required-env';
 export const dynamic = 'force-dynamic';
 
 export default async function AdminLayout({ children }: { children: ReactNode }) {
-  const admin = await requireAdmin();
+  const admin = await requireAdmin({ fresh: true });
   const missingEnv = missingRequiredEnv(process.env);
   return (
     <>

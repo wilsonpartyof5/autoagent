@@ -18,5 +18,6 @@ export async function GET(request: Request) {
       const result = billingHttp();
       return NextResponse.json(result.body, { status: result.status });
     },
+    { fresh: true },
   );
 }

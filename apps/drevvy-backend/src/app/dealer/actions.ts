@@ -56,7 +56,7 @@ async function liveItems(leadId: string, conversation: ConversationDetail): Prom
 export async function markConversationSold(
   leadId: string,
 ): Promise<DeskMutation> {
-  const session = await requireDealerPageSession();
+  const session = await requireDealerPageSession({ fresh: true });
   const fixtureOn = threadFixtureEnabled();
   if (isLiveDealerSession(session) && deskWriteTarget(true, leadId, fixtureOn) === 'live') {
     const result = await markLiveSold(session, leadId);
