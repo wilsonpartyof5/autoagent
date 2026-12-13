@@ -104,6 +104,8 @@ interface MCListing {
 interface MCSearchResponse {
   success?: boolean;
   service?: string;
+  status_code?: number;
+  message?: string;
   data?: {
     listings?: MCListing[];
     num_found?: number;
@@ -623,6 +625,7 @@ async function searchOnePage(
       event: 'mc_mcp_search_empty_envelope',
       radiusMiles: params.radiusMiles,
       latencyMs,
+      ...emptyEnvelopeDiagnostics(raw),
     }));
     return { vehicles: [], numFound: 0, returned: 0, start, rows, fromCache: false, latencyMs, upstreamFailed: true };
   }
@@ -714,6 +717,27 @@ function safeError(error: unknown): string {
   return redactSecrets(error instanceof Error ? error.message : String(error));
 }
 
+const EMPTY_ENVELOPE_MESSAGE_LIMIT = 120;
+
+function emptyEnvelopeDiagnostics(raw: MCSearchResponse | null): { statusCode?: number; message?: string } {
+  if (!raw) return {};
+  const statusCode = typeof raw.status_code === 'number' && Number.isFinite(raw.status_code)
+    ? raw.status_code
+    : undefined;
+  const redacted = redactSecrets(typeof raw.message === 'string' ? raw.message : '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const message = redacted ? redacted.slice(0, EMPTY_ENVELOPE_MESSAGE_LIMIT) : undefined;
+  return {
+    ...(statusCode !== undefined ? { statusCode } : {}),
+    ...(message ? { message } : {}),
+  };
+}
+
+function rethrowQuota(error: unknown): void {
+  if (error instanceof McpQuotaError) throw error;
+}
+
 async function loadListingShell(listingId: string, vin?: string): Promise<MCListing | null> {
   if (vin) {
     const searchRes = await callMcpTool<MCSearchResponse>('search_active_cars', {
@@ -750,10 +774,12 @@ export async function getVehicleDetailMcp(
   const [listingShell, vinSpecsFirst, historyRaw] = await Promise.all([
     needListing ? loadListingShell(listingId, vin) : Promise.resolve(null),
     wantVin && vin ? decodeVinBasic(vin).catch((e) => {
+      rethrowQuota(e);
       console.error(JSON.stringify({ event: 'mc_detail_vin_threw', error: safeError(e) }));
       return null;
     }) : Promise.resolve(null),
     wantHistory ? callMcpTool<MCCarHistoryEntry[]>('get_car_history', vin ? { vin } : { listing_id: listingId }).catch((e) => {
+      rethrowQuota(e);
       console.error(JSON.stringify({ event: 'mc_detail_history_threw', error: safeError(e) }));
       return null;
     }) : Promise.resolve(null),
@@ -764,6 +790,7 @@ export async function getVehicleDetailMcp(
     const discovered = typeof listingShell?.vin === 'string' ? listingShell.vin : undefined;
     if (discovered) {
       vinData = await decodeVinBasic(discovered).catch((e) => {
+        rethrowQuota(e);
         console.error(JSON.stringify({ event: 'mc_detail_vin_threw', error: safeError(e) }));
         return null;
       });

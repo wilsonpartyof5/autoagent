@@ -266,7 +266,7 @@ test('a missing MarketCheck envelope is 502, not an empty demo page', async () =
   assert.equal('data' in body, false);
 });
 
-test('MarketCheck quota becomes 502 UPSTREAM_ERROR with no demo rows', async () => {
+test('MarketCheck quota becomes 503 UPSTREAM_QUOTA with no demo rows', async () => {
   const store = new MemoryRateLimitStore();
   const response = await handleDiscoverSearch(
     searchRequest({ latitude: 35.2271, longitude: -80.8431 }),
@@ -278,8 +278,12 @@ test('MarketCheck quota becomes 502 UPSTREAM_ERROR with no demo rows', async () 
     },
   );
   const { status, body } = await readJson(response);
-  assert.equal(status, 502);
-  assert.equal((body.error as { code: string }).code, 'UPSTREAM_ERROR');
+  assert.equal(status, 503);
+  assert.equal((body.error as { code: string }).code, 'UPSTREAM_QUOTA');
+  assert.equal(
+    (body.error as { message: string }).message,
+    'Live vehicle inventory is temporarily unavailable. Please try again later.',
+  );
   assert.equal('data' in body, false);
 });
 
