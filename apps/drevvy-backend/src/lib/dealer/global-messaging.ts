@@ -16,7 +16,12 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { createAdminClient } from '@/lib/supabase/admin';
 
-import { deriveConversationStage } from './live-store';
+import {
+  DealerDeskQueryError,
+  deriveConversationStage,
+  MESSAGE_BATCH_OPTIONS,
+  selectInBatches,
+} from './live-store';
 import { isOpenStage, STAGE_LABEL } from './format';
 import { shopperFirstNameOnly } from './rooftop-match';
 import {
@@ -335,6 +340,25 @@ function adminOrNull(): SupabaseClient | null {
   }
 }
 
+async function selectMessageRows(
+  supabase: SupabaseClient,
+  dealIds: string[],
+): Promise<MessageRow[] | null> {
+  try {
+    return await selectInBatches<MessageRow>(
+      supabase,
+      'shopper_dealer_messages',
+      GLOBAL_MESSAGE_COLUMNS,
+      'deal_id',
+      dealIds,
+      MESSAGE_BATCH_OPTIONS,
+    );
+  } catch (error) {
+    if (error instanceof DealerDeskQueryError) return null;
+    throw error;
+  }
+}
+
 async function selectRows<T>(
   supabase: SupabaseClient,
   table: string,
@@ -360,7 +384,7 @@ async function sourcesForConversations(
   const rooftopIds = [...new Set(conversations.map((row) => row.rooftop_id))];
   const [dealerships, messages, deals, lifecycle] = await Promise.all([
     selectRows<{ id: string; name: string | null }>(supabase, 'dealerships', GLOBAL_DEALERSHIP_COLUMNS, 'id', rooftopIds),
-    selectRows<MessageRow>(supabase, 'shopper_dealer_messages', GLOBAL_MESSAGE_COLUMNS, 'deal_id', dealIds),
+    selectMessageRows(supabase, dealIds),
     selectRows<{ id: string; status: string | null }>(supabase, 'shopper_deals', GLOBAL_DEAL_COLUMNS, 'id', dealIds),
     selectRows<{ deal_id: string; end_state: string | null; bought: boolean | null }>(
       supabase,

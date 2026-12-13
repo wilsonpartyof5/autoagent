@@ -5,6 +5,7 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 
+import { closeFeeForPurchase, matchMethodForDeal, recordDealerCloseFee } from '@/lib/shopper/close-fee';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { shopperFirstNameOnly } from './rooftop-match';
 import { presentFromConversation, toInboxItem } from './present';
@@ -50,6 +51,22 @@ const RANGE_DAYS: Record<AnalyticsRange, number> = { '7d': 7, '30d': 30, '90d': 
 
 /** PostgREST puts `.in` filters in the URL. Stay under common proxy limits. */
 export const SELECT_IN_BATCH = 100;
+
+/** PostgREST's default max-rows. A page of this size is the truncation signal. */
+export const POSTGREST_PAGE_SIZE = 1_000;
+
+/**
+ * One lead per message read. A shared 1,000-row cap across many leads can drop
+ * another lead's newest messages. Paging stays inside this lead.
+ */
+export const MESSAGE_LEAD_BATCH = 1;
+
+/** Newest messages kept for one lead. Older rows past this cap are dropped. */
+export const MESSAGE_ROWS_PER_LEAD = 2_000;
+
+/** In-memory reply idempotency. Swept on read and write; hard-capped oldest-first. */
+export const LIVE_REPLY_KEY_TTL_MS = 24 * 60 * 60 * 1000;
+export const LIVE_REPLY_KEY_MAX = 5_000;
 
 /** Additive cap on the rooftop conversation list. Newest rows are kept. */
 export const DESK_CONVERSATION_LIMIT = 500;
@@ -396,18 +413,126 @@ function chunkIds(ids: string[], size: number): string[][] {
   return batches;
 }
 
+export type SelectInBatchesOrder = {
+  column: string;
+  ascending: boolean;
+};
+
 export type SelectInBatchesOptions = {
   /**
    * Optional tables that are not migrated yet. A missing relation or schema-cache
    * error returns []. Network, timeout, and other database errors still throw.
    */
   allowMissingRelation?: boolean;
+  /** Id chunk size. Defaults to SELECT_IN_BATCH. Use 1 for per-lead message caps. */
+  batchSize?: number;
+  /**
+   * Deterministic order applied before each `.range` page. Message reads pass
+   * newest-first so a row cap keeps the latest rows for that lead.
+   */
+  orderBy?: readonly SelectInBatchesOrder[];
+  /** Page size for `.range`. Defaults to POSTGREST_PAGE_SIZE when paging. */
+  pageSize?: number;
+  /** Stop a paged batch after this many rows and warn. Defaults to one page. */
+  maxRowsPerBatch?: number;
 };
+
+/**
+ * Message reads: one lead at a time, newest `sent_at` then `id`, paged with
+ * `.range` up to MESSAGE_ROWS_PER_LEAD. A full cap logs a truncation warning.
+ */
+export const MESSAGE_BATCH_OPTIONS: SelectInBatchesOptions = {
+  batchSize: MESSAGE_LEAD_BATCH,
+  pageSize: POSTGREST_PAGE_SIZE,
+  maxRowsPerBatch: MESSAGE_ROWS_PER_LEAD,
+  orderBy: [
+    { column: 'sent_at', ascending: false },
+    { column: 'id', ascending: false },
+  ],
+};
+
+type BatchError = { message?: string; code?: string };
+type BatchResponse<T> = { data: T[] | null; error: BatchError | null };
+type BatchQuery<T> = PromiseLike<BatchResponse<T>> & {
+  order: (column: string, options: { ascending: boolean }) => BatchQuery<T>;
+  range: (from: number, to: number) => BatchQuery<T>;
+};
+
+type BatchRead<T> = { rows: T[]; missing: boolean; truncated: boolean };
+
+function warnBatchTruncated(input: {
+  table: string;
+  batchSize: number;
+  pageSize: number;
+  rowsReturned: number;
+}): void {
+  console.warn(JSON.stringify({
+    event: 'dealer_desk_batch_truncated',
+    table: input.table,
+    batchSize: input.batchSize,
+    pageSize: input.pageSize,
+    rowsReturned: input.rowsReturned,
+  }));
+}
+
+function throwBatchError(table: string, error: BatchError): never {
+  const message = error.message ?? 'query failed';
+  console.error(JSON.stringify({ event: 'dealer_desk_query_failed', table, message }));
+  throw new DealerDeskQueryError(message);
+}
+
+async function readIdBatch<T>(
+  supabase: SupabaseClient,
+  table: string,
+  columns: string,
+  column: string,
+  batch: string[],
+  options: SelectInBatchesOptions,
+): Promise<BatchRead<T>> {
+  const orderBy = options.orderBy ?? [];
+  const pageSize = Math.max(1, options.pageSize ?? POSTGREST_PAGE_SIZE);
+  if (orderBy.length === 0) {
+    const { data, error } = await supabase.from(table).select(columns).in(column, batch);
+    if (error) {
+      if (options.allowMissingRelation && isMissingDeskRelation(error)) {
+        return { rows: [], missing: true, truncated: false };
+      }
+      throwBatchError(table, error);
+    }
+    const rows = (data ?? []) as T[];
+    return { rows, missing: false, truncated: rows.length >= POSTGREST_PAGE_SIZE };
+  }
+
+  const cap = Math.max(pageSize, options.maxRowsPerBatch ?? pageSize);
+  const rows: T[] = [];
+  let from = 0;
+  while (rows.length < cap) {
+    const take = Math.min(pageSize, cap - rows.length);
+    let query = supabase.from(table).select(columns).in(column, batch) as unknown as BatchQuery<T>;
+    for (const order of orderBy) {
+      query = query.order(order.column, { ascending: order.ascending });
+    }
+    const { data, error } = await query.range(from, from + take - 1);
+    if (error) {
+      if (options.allowMissingRelation && isMissingDeskRelation(error)) {
+        return { rows: [], missing: true, truncated: false };
+      }
+      throwBatchError(table, error);
+    }
+    const page = ((data ?? []) as T[]).slice(0, take);
+    rows.push(...page);
+    if (page.length < take) return { rows, missing: false, truncated: false };
+    from += page.length;
+  }
+  return { rows, missing: false, truncated: true };
+}
 
 /**
  * `.in` lookups for one column, in parallel batches of at most SELECT_IN_BATCH.
  * A Supabase error throws. An empty list is a real miss, not a hidden failure.
  * `allowMissingRelation` is only for a table that may not exist yet.
+ * Ordered reads page with `.range` so a PostgREST max-rows cap cannot silently
+ * drop the newest rows. A batch that fills its cap logs counts only.
  */
 export async function selectInBatches<T>(
   supabase: SupabaseClient,
@@ -417,20 +542,26 @@ export async function selectInBatches<T>(
   ids: string[],
   options: SelectInBatchesOptions = {},
 ): Promise<T[]> {
-  const batches = chunkIds(ids, SELECT_IN_BATCH);
+  const batchSize = Math.max(1, options.batchSize ?? SELECT_IN_BATCH);
+  const batches = chunkIds(ids, batchSize);
   if (batches.length === 0) return [];
   let missingRelation = false;
+  const pageSize = options.pageSize ?? POSTGREST_PAGE_SIZE;
   const parts = await Promise.all(batches.map(async (batch) => {
-    const { data, error } = await supabase.from(table).select(columns).in(column, batch);
-    if (error) {
-      if (options.allowMissingRelation && isMissingDeskRelation(error)) {
-        missingRelation = true;
-        return [] as T[];
-      }
-      console.error(JSON.stringify({ event: 'dealer_desk_query_failed', table, message: error.message }));
-      throw new DealerDeskQueryError(error.message);
+    const loaded = await readIdBatch<T>(supabase, table, columns, column, batch, options);
+    if (loaded.missing) {
+      missingRelation = true;
+      return [] as T[];
     }
-    return (data ?? []) as T[];
+    if (loaded.truncated) {
+      warnBatchTruncated({
+        table,
+        batchSize: batch.length,
+        pageSize,
+        rowsReturned: loaded.rows.length,
+      });
+    }
+    return loaded.rows;
   }));
   if (missingRelation) {
     console.warn(JSON.stringify({ event: 'dealer_desk_relation_pending', table }));
@@ -476,7 +607,14 @@ export async function loadLiveDeskBundle(
   const dealIds = conversations.map((row) => row.deal_id);
   const [deals, messages, warnings, lifecycle] = await Promise.all([
     selectInBatches<DealRow>(supabase, 'shopper_deals', 'id, listing_id, status, vehicle_snapshot, created_at', 'id', dealIds),
-    selectInBatches<MessageRow>(supabase, 'shopper_dealer_messages', 'id, deal_id, author, kind, body, sent_at', 'deal_id', dealIds),
+    selectInBatches<MessageRow>(
+      supabase,
+      'shopper_dealer_messages',
+      'id, deal_id, author, kind, body, sent_at',
+      'deal_id',
+      dealIds,
+      MESSAGE_BATCH_OPTIONS,
+    ),
     selectInBatches<WarningRow>(supabase, 'dealer_otd_warnings', 'deal_id, warning_number, body, removal_notice, created_at', 'deal_id', dealIds),
     selectInBatches<LifecycleRow>(
       supabase,
@@ -710,7 +848,54 @@ async function mutateLive(
   return { ok: true, data: next };
 }
 
-const liveReplyKeys = new Map<string, Set<string>>();
+type LiveReplyKeyHit = { seenAt: number };
+
+/** conversationId + NUL + idempotency key. Insertion order is oldest-first. */
+const liveReplyKeys = new Map<string, LiveReplyKeyHit>();
+
+function liveReplyKeyId(conversationId: string, key: string): string {
+  return `${conversationId}\0${key}`;
+}
+
+function sweepLiveReplyKeys(nowMs: number): void {
+  const cutoff = nowMs - LIVE_REPLY_KEY_TTL_MS;
+  for (const [id, hit] of liveReplyKeys) {
+    if (hit.seenAt <= cutoff) liveReplyKeys.delete(id);
+  }
+}
+
+function evictLiveReplyKeys(): void {
+  while (liveReplyKeys.size > LIVE_REPLY_KEY_MAX) {
+    const oldest = liveReplyKeys.keys().next().value;
+    if (oldest === undefined) return;
+    liveReplyKeys.delete(oldest);
+  }
+}
+
+export function liveReplyKeysFor(conversationId: string, nowMs: number): ReadonlySet<string> {
+  sweepLiveReplyKeys(nowMs);
+  const prefix = `${conversationId}\0`;
+  const keys = new Set<string>();
+  for (const id of liveReplyKeys.keys()) {
+    if (!id.startsWith(prefix)) continue;
+    keys.add(id.slice(prefix.length));
+  }
+  return keys;
+}
+
+export function rememberLiveReplyKey(conversationId: string, key: string, nowMs: number): void {
+  const trimmed = key.trim();
+  if (!trimmed) return;
+  sweepLiveReplyKeys(nowMs);
+  const id = liveReplyKeyId(conversationId, trimmed);
+  if (liveReplyKeys.has(id)) liveReplyKeys.delete(id);
+  liveReplyKeys.set(id, { seenAt: nowMs });
+  evictLiveReplyKeys();
+}
+
+export function resetLiveReplyKeysForTests(): void {
+  liveReplyKeys.clear();
+}
 
 export async function postLiveMessage(
   session: DealerSession,
@@ -723,7 +908,12 @@ export async function postLiveMessage(
   if (!text) return fail('empty_message');
   if (text.length > MESSAGE_LIMIT) return fail('message_too_long');
   return mutateLive(session, dealId, now, async (supabase, conversation) => {
-    if (isDuplicateDealerReply(conversation.messages, text, idempotencyKey, liveReplyKeys.get(conversation.id))) {
+    if (isDuplicateDealerReply(
+      conversation.messages,
+      text,
+      idempotencyKey,
+      liveReplyKeysFor(conversation.id, now.getTime()),
+    )) {
       return { ok: true, data: undefined };
     }
     const sentAt = now.toISOString();
@@ -738,11 +928,7 @@ export async function postLiveMessage(
     if (Object.keys(patch).length > 0) await patchConversation(supabase, conversation.id, patch);
     await afterDealerReply(supabase, conversation, text, now);
     const key = idempotencyKey?.trim();
-    if (key) {
-      const bucket = liveReplyKeys.get(conversation.id) ?? new Set<string>();
-      bucket.add(key);
-      liveReplyKeys.set(conversation.id, bucket);
-    }
+    if (key) rememberLiveReplyKey(conversation.id, key, now.getTime());
     return { ok: true, data: undefined };
   });
 }
@@ -795,18 +981,83 @@ export async function shareLiveNumbers(
   });
 }
 
+type SoldClaim = 'claimed' | 'already_sold' | 'failed';
+
+/**
+ * Conditional update: only the first writer sets dealer_marked_sold_at.
+ * Zero rows or unique violation 23505 is an idempotent success.
+ */
+async function claimDealerMarkedSold(
+  supabase: SupabaseClient,
+  dealId: string,
+  soldAt: string,
+): Promise<SoldClaim> {
+  const updated = await supabase
+    .from('shopper_dealer_conversations')
+    .update({ dealer_marked_sold_at: soldAt })
+    .eq('deal_id', dealId)
+    .is('dealer_marked_sold_at', null)
+    .select('deal_id');
+  if (updated.error) {
+    if (updated.error.code === '23505') return 'already_sold';
+    console.error(JSON.stringify({
+      event: 'dealer_conversation_patch_failed',
+      dealId,
+      message: updated.error.message,
+    }));
+    return 'failed';
+  }
+  return (updated.data ?? []).length > 0 ? 'claimed' : 'already_sold';
+}
+
+/**
+ * One close-fee row per deal. A duplicate insert (23505) is success, not a
+ * second fee and not a 500. QA allowlist deals stay unbilled, matching the
+ * shopper confirm path. Desk mark-sold and shopper confirm share this row.
+ */
+async function ensureSoldCloseFee(
+  supabase: SupabaseClient,
+  conversation: Pick<Conversation, 'id' | 'rooftopId'>,
+  now: Date,
+): Promise<'ok' | 'failed'> {
+  const method = await matchMethodForDeal(supabase, conversation.id);
+  if (method === 'qa_allowlist') return 'ok';
+  const fee = await recordDealerCloseFee(supabase, closeFeeForPurchase({
+    dealId: conversation.id,
+    rooftopId: conversation.rooftopId,
+    at: now.toISOString(),
+  }));
+  if (fee.recorded || fee.alreadyRecorded) return 'ok';
+  return 'failed';
+}
+
+export async function commitLiveSold(
+  supabase: SupabaseClient,
+  conversation: Pick<Conversation, 'id' | 'stage' | 'rooftopId'>,
+  now: Date,
+): Promise<DealerResult<void>> {
+  if (conversation.stage === 'closed' || conversation.stage === 'no_reply') {
+    return fail('conversation_closed');
+  }
+  const claim = await claimDealerMarkedSold(supabase, conversation.id, now.toISOString());
+  if (claim === 'failed') {
+    throw new DealerDeskQueryError('Could not mark the conversation sold.');
+  }
+  const fee = await ensureSoldCloseFee(supabase, conversation, now);
+  if (fee === 'failed') {
+    throw new DealerDeskQueryError('Could not record the close fee.');
+  }
+  return { ok: true, data: undefined };
+}
+
 export async function markLiveSold(
   session: DealerSession,
   dealId: string,
   now = new Date(),
 ): Promise<DealerResult<ConversationDetail>> {
-  return mutateLive(session, dealId, now, async (supabase, conversation) => {
-    if (!isOpenStage(conversation.stage)) return fail('conversation_closed');
-    await patchConversation(supabase, conversation.id, {
-      dealer_marked_sold_at: now.toISOString(),
-    });
-    return { ok: true, data: undefined };
-  });
+  return mutateLive(session, dealId, now, (supabase, conversation) => (
+    commitLiveSold(supabase, conversation, now)
+  ));
 }
 
 export function parseInboxFilter(url: string): InboxFilter | null {
