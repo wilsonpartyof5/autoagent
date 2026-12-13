@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { withMarketCheckContext } from '@/lib/marketcheck/context';
 import {
   getShopperCar,
   readHiddenBody,
@@ -8,6 +9,7 @@ import {
   setShopperDealHidden,
   shopperDeps,
 } from '@/lib/shopper/deal-actions';
+import { enrichShopperDealReads } from '@/lib/shopper/deal-photos';
 import { shopperDealErrorResponse, shopperPrivateError, shopperPrivateJson } from '@/lib/shopper/deals';
 import { requireShopperAuth } from '@/lib/shopper/session';
 
@@ -22,7 +24,8 @@ import { requireShopperAuth } from '@/lib/shopper/session';
  * MarketCheck Price for a used or CPO car when fair-price spend is enabled.
  * The ZIP is the onboarded rooftop's stored ZIP, then the shopper profile
  * ZIP. `?zip` is not used for pricing, and listing detail is not fetched
- * to learn it.
+ * to learn it. `photoUrl` is a separate live MarketCheck read and is not
+ * written to the deal. A missing or unsafe photo is null.
  * DELETE removes the car from the shopper's list. It does not return a key,
  * including a cancel inside 30 minutes before outreach.
  */
@@ -37,7 +40,12 @@ export async function GET(
     const auth = await requireShopperAuth(request);
     const { id } = await params;
     const deps = await shopperDeps(auth.userId);
-    const data = await getShopperCar(auth.userId, id, deps);
+    const loaded = await getShopperCar(auth.userId, id, deps);
+    const [enriched] = await withMarketCheckContext(
+      { origin: request.nextUrl.origin, subject: auth.userId },
+      () => enrichShopperDealReads([loaded], { mode: 'detail', subject: auth.userId }),
+    );
+    const data = enriched ?? { ...loaded, photoUrl: null };
     return shopperPrivateJson({ success: true, data });
   } catch (error) {
     return shopperPrivateError(error);
