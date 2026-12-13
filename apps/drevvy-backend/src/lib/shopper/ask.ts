@@ -16,9 +16,9 @@
  *
  * After auth, the checks run in this order: Content-Length, rate limit,
  * then dealer membership is resolved before a search. The membership lookup
- * runs alongside reading the message and the initial parse. A dealer account
- * still returns 403 before search, and a membership failure still wins over
- * a later parse error.
+ * overlaps reading the JSON body. parseAskQuery runs only after that lookup
+ * resolves to a shopper, so a 403 dealer account or a 503 membership failure
+ * never starts a paid parse.
  *
  * Ask does not spend shopper keys or call the market intel routes.
  */
@@ -688,7 +688,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
     });
 
     const dealerPromise = shopperHasDealerMembership(auth.userId, deps.dealerLookup);
-    const initialPromise = (async () => {
+    const preparedPromise = (async () => {
       let body: unknown;
       try {
         body = await request.json();
@@ -708,19 +708,9 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
           ? new AskError('That conversation belongs to another shopper.', 403, 'conversation_forbidden')
           : new AskError(UNAVAILABLE, 503, 'ask_unavailable');
       }
-      const parsed = filtersBeforeResolver(allowAskFilterFields(
-        await (deps.parse ?? ((message: string) => parseAskQuery(message, {
-          env: deps.env,
-          askModel: deps.askModel,
-          onProvider: (next) => {
-            provider = next;
-          },
-        })))(ask.message)
-          ?? { filters: {}, explicitFields: [], confidence: 0 },
-      ));
-      return { ask, conversationId: thread.conversationId, parsed };
+      return { ask, conversationId: thread.conversationId };
     })();
-    const initialSettled = initialPromise.then(
+    const preparedSettled = preparedPromise.then(
       (value) => ({ ok: true as const, value }),
       (error: unknown) => ({ ok: false as const, error }),
     );
@@ -730,9 +720,19 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       return finish(askErrorResponse(new AskError(DEALER_COPY, 403, 'dealer_account')));
     }
 
-    const initial = await initialSettled;
-    if (!initial.ok) throw initial.error;
-    const { ask, conversationId, parsed } = initial.value;
+    const prepared = await preparedSettled;
+    if (!prepared.ok) throw prepared.error;
+    const { ask, conversationId } = prepared.value;
+    const parsed = filtersBeforeResolver(allowAskFilterFields(
+      await (deps.parse ?? ((message: string) => parseAskQuery(message, {
+        env: deps.env,
+        askModel: deps.askModel,
+        onProvider: (next) => {
+          provider = next;
+        },
+      })))(ask.message)
+        ?? { filters: {}, explicitFields: [], confidence: 0 },
+    ));
     const hasFilters = parsed.explicitFields.length > 0;
     const hasPlace = Boolean(parsed.filters.locationText) || (ask.lat != null && ask.lng != null) || Boolean(ask.zip);
     if (!hasFilters && !hasPlace) {

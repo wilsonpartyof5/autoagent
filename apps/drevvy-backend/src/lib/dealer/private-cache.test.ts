@@ -15,6 +15,7 @@ const AUTHENTICATED_ROUTES = [
   'app/api/dealer/v1/inbox/route.ts',
   'app/api/dealer/v1/leads/[leadId]/route.ts',
   'app/api/consumer/deals/route.ts',
+  'app/api/consumer/deals/[id]/messages/route.ts',
   'app/api/consumer/keys/conversation/route.ts',
   'app/api/consumer/keys/market-save/route.ts',
   'app/api/consumer/saved-cars/route.ts',
@@ -50,6 +51,7 @@ test('authenticated dealer and shopper routes send private, no-store', async () 
   assert.match(inboxDesk, /cache: 'no-store'/);
 
   const { POST: postDeal } = await import('@/app/api/consumer/deals/route');
+  const { GET: getMessages, POST: postMessages } = await import('@/app/api/consumer/deals/[id]/messages/route');
   const { POST: postConversationKey } = await import('@/app/api/consumer/keys/conversation/route');
   const { POST: postMarketSave } = await import('@/app/api/consumer/keys/market-save/route');
   const { GET: listSaved, POST: saveCar } = await import('@/app/api/consumer/saved-cars/route');
@@ -62,6 +64,18 @@ test('authenticated dealer and shopper routes send private, no-store', async () 
   const anonymous = new Request('https://shop.example/api/consumer/deals', { method: 'POST' });
   const responses = await Promise.all([
     postDeal(anonymous as never),
+    getMessages(
+      new Request('https://shop.example/api/consumer/deals/deal-1/messages') as never,
+      { params: Promise.resolve({ id: 'deal-1' }) },
+    ),
+    postMessages(
+      new Request('https://shop.example/api/consumer/deals/deal-1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ body: 'hello' }),
+      }) as never,
+      { params: Promise.resolve({ id: 'deal-1' }) },
+    ),
     postConversationKey(new Request('https://shop.example/api/consumer/keys/conversation', { method: 'POST' }) as never),
     postMarketSave(new Request('https://shop.example/api/consumer/keys/market-save', { method: 'POST' }) as never),
     listSaved(new Request('https://shop.example/api/consumer/saved-cars') as never),

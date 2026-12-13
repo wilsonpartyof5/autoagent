@@ -1033,13 +1033,21 @@ test('ask uses OpenAI direct, then the parser', async () => {
   }
 });
 
-test('ask runs the dealer lookup beside the initial parse and still prefers that lookup', async () => {
+test('ask overlaps the body read with dealer membership and parses only for a shopper', async () => {
   let dealerFinished = false;
-  let parseStarted = false;
+  let bodyRead = false;
+  let parseCalls = 0;
   let releaseDealer: () => void = () => undefined;
   const dealerGate = new Promise<void>((resolve) => {
     releaseDealer = resolve;
   });
+  const request = askRequest({ message: FORT_MILL });
+  const originalJson = request.json.bind(request);
+  request.json = async () => {
+    bodyRead = true;
+    assert.equal(dealerFinished, false);
+    return originalJson();
+  };
   const overlapped = harness({
     dealerLookup: async () => {
       await dealerGate;
@@ -1047,8 +1055,8 @@ test('ask runs the dealer lookup beside the initial parse and still prefers that
       return false;
     },
     parse: async () => {
-      parseStarted = true;
-      assert.equal(dealerFinished, false);
+      parseCalls += 1;
+      assert.equal(dealerFinished, true);
       return {
         filters: {
           make: 'Ford',
@@ -1061,41 +1069,39 @@ test('ask runs the dealer lookup beside the initial parse and still prefers that
       };
     },
   });
-  const pending = handleConsumerAsk(askRequest({ message: FORT_MILL }), overlapped.deps);
-  for (let attempt = 0; attempt < 20 && !parseStarted; attempt += 1) {
+  const pending = handleConsumerAsk(request, overlapped.deps);
+  for (let attempt = 0; attempt < 20 && !bodyRead; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
-  assert.equal(parseStarted, true);
+  assert.equal(bodyRead, true);
+  assert.equal(parseCalls, 0);
   assert.equal(dealerFinished, false);
   releaseDealer();
   const response = await pending;
   assert.equal(response.status, 200);
+  assert.equal(parseCalls, 1);
   assert.equal(overlapped.calls.length, 1);
 
-  let finishParse: () => void = () => undefined;
-  const slowParse = new Promise<null>((resolve) => {
-    finishParse = () => resolve(null);
-  });
   const dealer = harness({
     dealerLookup: async () => true,
-    parse: () => slowParse,
+    parse: async () => {
+      parseCalls += 1;
+      return null;
+    },
   });
-  const rejected = handleConsumerAsk(askRequest({ message: FORT_MILL }), dealer.deps);
-  try {
-    const status = await Promise.race([
-      rejected.then((result) => result.status),
-      new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 300)),
-    ]);
-    assert.equal(status, 403);
-    assert.equal(dealer.calls.length, 0);
-  } finally {
-    finishParse();
-    await rejected;
-  }
+  const rejected = await handleConsumerAsk(askRequest({ message: FORT_MILL }), dealer.deps);
+  assert.equal(rejected.status, 403);
+  assertConsumerError(await errorBody(rejected), 'dealer_account');
+  assert.equal(dealer.calls.length, 0);
+  assert.equal(parseCalls, 1);
 
   const down = harness({
     dealerLookup: async () => {
       throw new Error('user_dealerships down');
+    },
+    parse: async () => {
+      parseCalls += 1;
+      return null;
     },
   });
   const unavailable = await handleConsumerAsk(new Request('https://api.drevvy.com/api/consumer/ask', {
@@ -1110,4 +1116,19 @@ test('ask runs the dealer lookup beside the initial parse and still prefers that
   }), down.deps);
   assert.equal(unavailable.status, 503);
   assertConsumerError(await errorBody(unavailable), 'ask_unavailable');
+  assert.equal(parseCalls, 1);
+
+  const downWithBody = harness({
+    dealerLookup: async () => {
+      throw new Error('user_dealerships down');
+    },
+    parse: async () => {
+      parseCalls += 1;
+      return null;
+    },
+  });
+  const unavailableBody = await handleConsumerAsk(askRequest({ message: FORT_MILL }), downWithBody.deps);
+  assert.equal(unavailableBody.status, 503);
+  assertConsumerError(await errorBody(unavailableBody), 'ask_unavailable');
+  assert.equal(parseCalls, 1);
 });

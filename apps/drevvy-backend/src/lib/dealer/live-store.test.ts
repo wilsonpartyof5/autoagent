@@ -280,3 +280,69 @@ test('selectInBatches runs id filters in parallel batches and throws on a databa
     (error: unknown) => error instanceof DealerDeskQueryError && error.message === 'relation does not exist',
   );
 });
+
+function queryErrorClient(error: { message: string; code?: string }) {
+  return {
+    from() {
+      return {
+        select() {
+          return {
+            in() {
+              return Promise.resolve({ data: null, error });
+            },
+          };
+        },
+      };
+    },
+  };
+}
+
+test('a missing shopper_deal_lifecycle relation is empty and other failures still throw', async () => {
+  const store = readFileSync(join(HERE, 'live-store.ts'), 'utf8');
+  assert.equal(store.split('allowMissingRelation: true').length - 1, 1);
+  assert.match(store, /'shopper_deal_lifecycle'[\s\S]{0,240}allowMissingRelation: true/);
+
+  const missing = [
+    { message: 'relation "public.shopper_deal_lifecycle" does not exist', code: '42P01' },
+    { message: "Could not find the table 'public.shopper_deal_lifecycle' in the schema cache", code: 'PGRST205' },
+    { message: 'relation does not exist' },
+    { message: 'schema cache miss for shopper_deal_lifecycle' },
+  ];
+  for (const error of missing) {
+    const rows = await selectInBatches(
+      queryErrorClient(error) as unknown as SupabaseClient,
+      'shopper_deal_lifecycle',
+      'deal_id, end_state, bought',
+      'deal_id',
+      ['deal-1'],
+      { allowMissingRelation: true },
+    );
+    assert.deepEqual(rows, [], error.message);
+  }
+
+  await assert.rejects(
+    () => selectInBatches(
+      queryErrorClient({ message: 'connection refused', code: '08006' }) as unknown as SupabaseClient,
+      'shopper_deal_lifecycle',
+      'deal_id, end_state, bought',
+      'deal_id',
+      ['deal-1'],
+      { allowMissingRelation: true },
+    ),
+    (error: unknown) => error instanceof DealerDeskQueryError && error.message === 'connection refused',
+  );
+
+  for (const table of ['shopper_deals', 'shopper_dealer_messages', 'dealer_otd_warnings'] as const) {
+    await assert.rejects(
+      () => selectInBatches(
+        queryErrorClient({ message: 'relation does not exist', code: '42P01' }) as unknown as SupabaseClient,
+        table,
+        'id',
+        'id',
+        ['deal-1'],
+      ),
+      (error: unknown) => error instanceof DealerDeskQueryError && error.message === 'relation does not exist',
+      table,
+    );
+  }
+});

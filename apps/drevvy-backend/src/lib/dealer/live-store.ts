@@ -396,9 +396,18 @@ function chunkIds(ids: string[], size: number): string[][] {
   return batches;
 }
 
+export type SelectInBatchesOptions = {
+  /**
+   * Optional tables that are not migrated yet. A missing relation or schema-cache
+   * error returns []. Network, timeout, and other database errors still throw.
+   */
+  allowMissingRelation?: boolean;
+};
+
 /**
  * `.in` lookups for one column, in parallel batches of at most SELECT_IN_BATCH.
  * A Supabase error throws. An empty list is a real miss, not a hidden failure.
+ * `allowMissingRelation` is only for a table that may not exist yet.
  */
 export async function selectInBatches<T>(
   supabase: SupabaseClient,
@@ -406,18 +415,37 @@ export async function selectInBatches<T>(
   columns: string,
   column: string,
   ids: string[],
+  options: SelectInBatchesOptions = {},
 ): Promise<T[]> {
   const batches = chunkIds(ids, SELECT_IN_BATCH);
   if (batches.length === 0) return [];
+  let missingRelation = false;
   const parts = await Promise.all(batches.map(async (batch) => {
     const { data, error } = await supabase.from(table).select(columns).in(column, batch);
     if (error) {
+      if (options.allowMissingRelation && isMissingDeskRelation(error)) {
+        missingRelation = true;
+        return [] as T[];
+      }
       console.error(JSON.stringify({ event: 'dealer_desk_query_failed', table, message: error.message }));
       throw new DealerDeskQueryError(error.message);
     }
     return (data ?? []) as T[];
   }));
+  if (missingRelation) {
+    console.warn(JSON.stringify({ event: 'dealer_desk_relation_pending', table }));
+    return [];
+  }
   return parts.flat();
+}
+
+function isMissingDeskRelation(error: { message?: string; code?: string }): boolean {
+  const code = error.code ?? '';
+  const message = (error.message ?? '').toLowerCase();
+  return code === '42P01'
+    || code === 'PGRST205'
+    || message.includes('does not exist')
+    || message.includes('schema cache');
 }
 
 export async function loadLiveDeskBundle(
@@ -450,7 +478,14 @@ export async function loadLiveDeskBundle(
     selectInBatches<DealRow>(supabase, 'shopper_deals', 'id, listing_id, status, vehicle_snapshot, created_at', 'id', dealIds),
     selectInBatches<MessageRow>(supabase, 'shopper_dealer_messages', 'id, deal_id, author, kind, body, sent_at', 'deal_id', dealIds),
     selectInBatches<WarningRow>(supabase, 'dealer_otd_warnings', 'deal_id, warning_number, body, removal_notice, created_at', 'deal_id', dealIds),
-    selectInBatches<LifecycleRow>(supabase, 'shopper_deal_lifecycle', 'deal_id, end_state, bought', 'deal_id', dealIds),
+    selectInBatches<LifecycleRow>(
+      supabase,
+      'shopper_deal_lifecycle',
+      'deal_id, end_state, bought',
+      'deal_id',
+      dealIds,
+      { allowMissingRelation: true },
+    ),
   ]);
 
   return { conversations, deals, messages, warnings, lifecycle };
