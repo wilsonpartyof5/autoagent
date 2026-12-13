@@ -16,14 +16,16 @@ const DEMO_EMAIL = 'derek@lakesidehonda.com';
 
 /**
  * Demo desk is a non-production walkthrough.
- * Off on Vercel production, and off whenever NODE_ENV is production
- * unless this deployment is a Vercel preview.
+ * Off when NODE_ENV is unset, on Vercel production, and whenever NODE_ENV
+ * is production unless this deployment is a Vercel preview.
  */
 export function isDemoDeskAllowed(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
   if (env.VERCEL_ENV === 'production') return false;
-  if (env.NODE_ENV === 'production' && env.VERCEL_ENV !== 'preview') return false;
+  const nodeEnv = env.NODE_ENV?.trim();
+  if (!nodeEnv) return false;
+  if (nodeEnv === 'production' && env.VERCEL_ENV !== 'preview') return false;
   return true;
 }
 

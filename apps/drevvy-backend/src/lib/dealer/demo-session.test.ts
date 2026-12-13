@@ -23,6 +23,12 @@ test('demo desk is off in production and does not reuse another secret', () => {
   assert.equal(isDemoDeskAllowed({ NODE_ENV: 'development' }), true);
   assert.equal(isDemoDeskAllowed({ NODE_ENV: 'test' }), true);
   assert.equal(isDemoDeskAllowed({ NODE_ENV: 'production', VERCEL_ENV: 'preview' }), true);
+  assert.equal(isDemoDeskAllowed({}), false);
+  assert.equal(isDemoDeskAllowed({ NODE_ENV: undefined }), false);
+  assert.equal(isDemoDeskAllowed({ NODE_ENV: '' }), false);
+  assert.equal(isDemoDeskAllowed({ NODE_ENV: '   ' }), false);
+  assert.equal(isDemoDeskAllowed({ VERCEL_ENV: 'preview' }), false);
+  assert.equal(isDemoDeskAllowed({ VERCEL_ENV: 'development' }), false);
   assert.equal(isDemoDeskAllowed({ VERCEL_ENV: 'production' }), false);
   assert.equal(isDemoDeskAllowed({ NODE_ENV: 'production' }), false);
   assert.equal(isDemoDeskAllowed({ NODE_ENV: 'production', VERCEL_ENV: 'production' }), false);
@@ -32,7 +38,11 @@ test('demo desk is off in production and does not reuse another secret', () => {
   assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: 'short' }), null);
   assert.equal(demoSessionSecret({ CRON_SECRET: SECRET }), null);
   assert.equal(demoSessionSecret({ SUPABASE_JWT_SECRET: SECRET }), null);
-  assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET, CRON_SECRET: 'other-secret-value' }), SECRET);
+  assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET }), null);
+  assert.equal(
+    demoSessionSecret({ DEMO_DESK_SECRET: SECRET, NODE_ENV: 'test', CRON_SECRET: 'other-secret-value' }),
+    SECRET,
+  );
   assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET, VERCEL_ENV: 'production' }), null);
   assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET, NODE_ENV: 'production' }), null);
   assert.equal(
@@ -68,7 +78,8 @@ test('demo session cookie round-trips and rejects tampering', () => {
   assert.equal(demoSessionSecret({}), null);
   assert.equal(demoSessionSecret({ CRON_SECRET: 'short' }), null);
   assert.equal(demoSessionSecret({ SUPABASE_JWT_SECRET: SECRET }), null);
-  assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET }), SECRET);
+  assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET }), null);
+  assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET, NODE_ENV: 'test' }), SECRET);
 
   const token = sealDemoDealerSession(SECRET, NOW);
   const session = openDemoDealerSession(token, SECRET, NOW + 1000);

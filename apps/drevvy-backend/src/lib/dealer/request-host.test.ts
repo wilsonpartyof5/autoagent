@@ -13,6 +13,14 @@ test('admin host match is the exact desk hostname', () => {
   assert.equal(requestHostname('Admin.Drevvy.com:443'), 'admin.drevvy.com');
   assert.equal(requestHostname('admin.drevvy.com.'), 'admin.drevvy.com');
   assert.equal(requestHostname('[::1]:3000'), '::1');
+  assert.equal(requestHostname('[::1]'), '::1');
+  assert.equal(requestHostname('[2001:db8::1]:443'), '2001:db8::1');
+  assert.equal(requestHostname('[::ffff:127.0.0.1]:80'), '::ffff:127.0.0.1');
+  assert.equal(requestHostname('[admin.drevvy.com]'), '[admin.drevvy.com]');
+  assert.equal(requestHostname('[admin.drevvy.com]:443'), '[admin.drevvy.com]:443');
+  assert.equal(requestHostname('[127.0.0.1]'), '[127.0.0.1]');
+  assert.equal(isExactAdminHost('[admin.drevvy.com]'), false);
+  assert.equal(isExactAdminHost('[admin.drevvy.com]:443'), false);
   assert.equal(isExactAdminHost('admin.drevvy.com'), true);
   assert.equal(isExactAdminHost('admin.drevvy.com:443'), true);
   assert.equal(isExactAdminHost('admin.evil.com'), false);
@@ -28,7 +36,7 @@ test('desk surfaces stay off marketing and API hosts', () => {
   const preview = { NODE_ENV: 'production', VERCEL_ENV: 'preview' };
   const development = { NODE_ENV: 'development' };
 
-  for (const host of ['drevvy.com', 'www.drevvy.com', 'api.drevvy.com', 'admin.evil.com']) {
+  for (const host of ['drevvy.com', 'www.drevvy.com', 'api.drevvy.com', 'admin.evil.com', '[admin.drevvy.com]', '[admin.drevvy.com]:443']) {
     assert.equal(deskSurfaceAllowed(host, production), false, host);
     assert.equal(deskSurfaceAllowed(host, preview), false, host);
     assert.equal(deskSurfaceAllowed(host, development), false, host);

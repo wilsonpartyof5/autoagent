@@ -1,4 +1,7 @@
 import { lookup } from 'node:dns/promises';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import type { LookupFunction } from 'node:net';
 
 /**
  * Outbound URL guard for dealer-site fetches.
@@ -88,14 +91,18 @@ export async function defaultLookup(hostname: string): Promise<string[]> {
   return records.map((record) => record.address);
 }
 
-export async function assertPublicResolution(
+/**
+ * Resolve once and return only addresses that were checked.
+ * Callers pin these on the connection so a later DNS answer cannot swap in a private target.
+ */
+export async function resolvePublicAddresses(
   hostname: string,
   lookupFn: HostLookup = defaultLookup,
-): Promise<void> {
+): Promise<string[]> {
   const name = normalizeHostname(hostname);
   if (isBlockedHostname(name)) throw new SsrfError('Host is not public.');
   if (classifyIPv4(name) === 'public' || (name.includes(':') && !isBlockedAddress(name))) {
-    return;
+    return [name];
   }
   let addresses: string[];
   try {
@@ -107,6 +114,143 @@ export async function assertPublicResolution(
   if (addresses.length === 0 || addresses.some((address) => isBlockedAddress(address))) {
     throw new SsrfError('Host is not public.');
   }
+  return addresses;
+}
+
+export async function assertPublicResolution(
+  hostname: string,
+  lookupFn: HostLookup = defaultLookup,
+): Promise<void> {
+  await resolvePublicAddresses(hostname, lookupFn);
+}
+
+/** DNS callback that always returns the already vetted addresses. */
+export function createPinnedLookup(addresses: readonly string[]): LookupFunction {
+  const records = addresses.map((address) => ({
+    address,
+    family: address.includes(':') ? 6 as const : 4 as const,
+  }));
+  return (_hostname, options, callback) => {
+    if (records.length === 0) {
+      const error = Object.assign(new Error('Host is not public.'), { code: 'ENOTFOUND' });
+      callback(error, '', 0);
+      return;
+    }
+    if (options.all) {
+      callback(null, records.map((record) => ({ address: record.address, family: record.family })));
+      return;
+    }
+    const first = records[0];
+    callback(null, first.address, first.family);
+  };
+}
+
+type PinnedDispatchOptions = {
+  path: string;
+  origin: string;
+  method: string;
+  headers?: unknown;
+};
+
+type PinnedDispatchHandler = {
+  onConnect: (abort: (reason?: unknown) => void) => void;
+  onHeaders: (
+    status: number,
+    rawHeaders: Buffer[],
+    resume: () => void,
+    statusText: string,
+  ) => boolean | void;
+  onData: (chunk: Buffer) => boolean | void;
+  onComplete: (trailers?: unknown) => void;
+  onError: (error: Error) => void;
+};
+
+export type PinnedDispatcher = {
+  lookup: LookupFunction;
+  dispatch: (options: PinnedDispatchOptions, handler: PinnedDispatchHandler) => boolean;
+  close: () => Promise<void>;
+  destroy: () => Promise<void>;
+};
+
+/**
+ * Dispatcher for Node's built-in fetch (undici).
+ * `connect.lookup` is pinned, so the socket uses the vetted addresses and the original host stays on Host and SNI.
+ */
+export function createPinnedDispatcher(addresses: readonly string[]): PinnedDispatcher {
+  const pinnedLookup = createPinnedLookup(addresses);
+  return {
+    lookup: pinnedLookup,
+    close: () => Promise.resolve(),
+    destroy: () => Promise.resolve(),
+    dispatch(options, handler) {
+      let target: URL;
+      try {
+        target = new URL(options.path, options.origin);
+      } catch (error) {
+        handler.onError(error instanceof Error ? error : new Error('URL is not allowed.'));
+        return true;
+      }
+      const servername = target.hostname.startsWith('[') && target.hostname.endsWith(']')
+        ? target.hostname.slice(1, -1)
+        : target.hostname;
+      let settled = false;
+      const fail = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        handler.onError(error);
+      };
+      const requestOptions = {
+        method: options.method,
+        headers: headersForPinnedRequest(options.headers),
+        lookup: pinnedLookup,
+        agent: false as const,
+      };
+      const req = target.protocol === 'https:'
+        ? httpsRequest(target, { ...requestOptions, servername })
+        : httpRequest(target, requestOptions);
+      handler.onConnect((reason) => {
+        const error = reason instanceof Error
+          ? reason
+          : new DOMException('The operation was aborted.', 'AbortError');
+        req.destroy(error);
+      });
+      req.on('error', (error) => fail(error));
+      req.on('response', (res) => {
+        const rawHeaders: Buffer[] = [];
+        for (let index = 0; index < res.rawHeaders.length; index += 1) {
+          rawHeaders.push(Buffer.from(res.rawHeaders[index], 'latin1'));
+        }
+        try {
+          handler.onHeaders(res.statusCode ?? 0, rawHeaders, () => res.resume(), res.statusMessage ?? '');
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error('Response headers failed.'));
+          res.destroy();
+          return;
+        }
+        res.on('data', (chunk: Buffer) => {
+          if (settled) return;
+          try {
+            if (handler.onData(chunk) === false) res.pause();
+          } catch (error) {
+            fail(error instanceof Error ? error : new Error('Response body failed.'));
+            res.destroy();
+          }
+        });
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          handler.onComplete([]);
+        });
+        res.on('error', (error) => fail(error));
+      });
+      try {
+        req.end();
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error('Request failed.'));
+      }
+      return true;
+    },
+  };
 }
 
 const PASSTHROUGH_PROTOCOLS = new Set(['data:', 'blob:', 'about:']);
@@ -156,31 +300,61 @@ export async function fetchPublicText(
   let current = assertPageFetchUrl(rawUrl);
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    await assertPublicResolution(current.hostname, lookupFn);
+    const addresses = await resolvePublicAddresses(current.hostname, lookupFn);
     const timer = timeoutSignal(options.timeoutMs);
-    let response: Response;
     try {
-      response = await fetchImpl(current.toString(), {
+      const response = await fetchImpl(current.toString(), {
         method: 'GET',
         redirect: 'manual',
         credentials: 'omit',
         signal: timer.signal,
         headers: options.headers,
-      });
+        dispatcher: createPinnedDispatcher(addresses),
+      } as unknown as Parameters<typeof fetch>[1]);
+      if (!isRedirect(response.status)) {
+        const text = await readCapped(response, maxBytes, timer.signal);
+        return { finalUrl: current.toString(), status: response.status, text };
+      }
+      await cancelBody(response);
+      if (hop === maxRedirects) break;
+      const location = response.headers.get('location');
+      if (!location) throw new SsrfError('Redirect is missing a location.');
+      current = assertPageFetchUrl(new URL(location, current).toString());
     } finally {
       timer.cancel();
     }
-    if (!isRedirect(response.status)) {
-      const text = await readCapped(response, maxBytes);
-      return { finalUrl: current.toString(), status: response.status, text };
-    }
-    await cancelBody(response);
-    if (hop === maxRedirects) break;
-    const location = response.headers.get('location');
-    if (!location) throw new SsrfError('Redirect is missing a location.');
-    current = assertPageFetchUrl(new URL(location, current).toString());
   }
   throw new SsrfError('Too many redirects.');
+}
+
+export type FetchPauseDecision = 'continue-request' | 'continue-response' | 'fail';
+
+/**
+ * Allow or fail one browser request, including the redirect response.
+ * Playwright 1.49 does not deliver redirect hops to page.route after continue(),
+ * so the caller checks this decision before the browser follows Location.
+ */
+export async function guardFetchPause(
+  event: {
+    request: { url: string };
+    responseStatusCode?: number;
+    responseHeaders?: Array<{ name: string; value: string }>;
+  },
+  lookupFn: HostLookup = defaultLookup,
+): Promise<FetchPauseDecision> {
+  if (event.responseStatusCode === undefined) {
+    return (await outboundUrlAllowed(event.request.url, lookupFn)) ? 'continue-request' : 'fail';
+  }
+  if (!isRedirect(event.responseStatusCode)) return 'continue-response';
+  const location = headerValue(event.responseHeaders, 'location');
+  if (!location) return 'fail';
+  let next: string;
+  try {
+    next = new URL(location, event.request.url).toString();
+  } catch {
+    return 'fail';
+  }
+  return (await outboundUrlAllowed(next, lookupFn)) ? 'continue-response' : 'fail';
 }
 
 function isRedirect(status: number): boolean {
@@ -191,7 +365,8 @@ async function cancelBody(response: Response): Promise<void> {
   await response.body?.cancel().catch(() => undefined);
 }
 
-async function readCapped(response: Response, maxBytes: number): Promise<string> {
+async function readCapped(response: Response, maxBytes: number, signal?: AbortSignal): Promise<string> {
+  if (signal?.aborted) throw abortError(signal);
   const advertised = response.headers.get('content-length');
   if (advertised !== null) {
     if (!/^\d+$/.test(advertised) || Number(advertised) > maxBytes) {
@@ -204,23 +379,33 @@ async function readCapped(response: Response, maxBytes: number): Promise<string>
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let stopReader = false;
   try {
     while (total < maxBytes) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readOrAbort(reader, signal);
       if (done) break;
       if (!value || value.byteLength === 0) continue;
       const room = maxBytes - total;
       if (value.byteLength > room) {
         chunks.push(value.subarray(0, room));
         total += room;
-        await reader.cancel().catch(() => undefined);
+        stopReader = true;
         break;
       }
       chunks.push(value);
       total += value.byteLength;
+      if (total >= maxBytes) {
+        stopReader = true;
+        break;
+      }
     }
   } finally {
-    reader.releaseLock();
+    if (stopReader || signal?.aborted) await reader.cancel().catch(() => undefined);
+    try {
+      reader.releaseLock();
+    } catch {
+      // cancel already dropped the reader.
+    }
   }
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -229,6 +414,68 @@ async function readCapped(response: Response, maxBytes: number): Promise<string>
     offset += chunk.byteLength;
   }
   return new TextDecoder('utf-8', { fatal: false }).decode(merged);
+}
+
+function abortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function readOrAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal?: AbortSignal,
+): ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']> {
+  if (!signal) return reader.read();
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    const pending = reader.read();
+    const onAbort = () => {
+      reader.cancel().catch(() => undefined);
+      reject(abortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    pending.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) reject(abortError(signal));
+        else resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function headerValue(
+  headers: Array<{ name: string; value: string }> | undefined,
+  name: string,
+): string | null {
+  if (!headers) return null;
+  const found = headers.find((header) => header.name.toLowerCase() === name);
+  const value = found?.value.trim();
+  return value ? value : null;
+}
+
+function headersForPinnedRequest(headers: unknown): Record<string, string> {
+  const out: Record<string, string> = { connection: 'close' };
+  if (Array.isArray(headers)) {
+    for (const entry of headers) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const key = String(entry[0]);
+      if (key.toLowerCase() === 'host' || key.toLowerCase() === 'connection') continue;
+      out[key] = String(entry[1]);
+    }
+    return out;
+  }
+  if (headers && typeof headers === 'object') {
+    for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+      if (key.toLowerCase() === 'host' || key.toLowerCase() === 'connection') continue;
+      if (typeof value === 'string') out[key] = value;
+    }
+  }
+  return out;
 }
 
 function timeoutSignal(ms: number): { signal: AbortSignal; cancel: () => void } {
@@ -273,6 +520,9 @@ function classifyIPv4(value: string): IPv4Class {
   if (a === 172 && b >= 16 && b <= 31) return 'blocked';
   if (a === 192 && b === 168) return 'blocked';
   if (a === 100 && b >= 64 && b <= 127) return 'blocked';
+  if (a === 192 && b === 0 && octets[2] === 0 && octets[3] === 192) return 'blocked';
+  if (a >= 224 && a <= 239) return 'blocked';
+  if (a >= 240) return 'blocked';
   return 'public';
 }
 
@@ -285,6 +535,19 @@ function isBlockedIPv6(groups: number[]): boolean {
   if (mapped) return true;
   if ((groups[0] & 0xffc0) === 0xfe80) return true;
   if ((groups[0] & 0xfe00) === 0xfc00) return true;
+  // Deprecated IPv4-compatible addresses (::/96), including embedded private IPv4.
+  if (groups.slice(0, 6).every((group) => group === 0)) return true;
+  // NAT64 well-known prefix 64:ff9b::/96.
+  if (
+    groups[0] === 0x64
+    && groups[1] === 0xff9b
+    && groups[2] === 0
+    && groups[3] === 0
+    && groups[4] === 0
+    && groups[5] === 0
+  ) return true;
+  // 6to4 2002::/16.
+  if (groups[0] === 0x2002) return true;
   return false;
 }
 
