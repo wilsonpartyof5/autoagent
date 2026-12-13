@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
 
+import { privateNoStore } from '@/lib/http/private-no-store';
 import { handleConsumerAsk } from '@/lib/shopper/ask';
 
 /**
@@ -17,6 +18,8 @@ import { handleConsumerAsk } from '@/lib/shopper/ask';
 
 export const dynamic = 'force-dynamic';
 
+export const maxDuration = 30;
+
 export async function POST(request: NextRequest) {
-  return handleConsumerAsk(request, { origin: request.nextUrl.origin });
+  return privateNoStore(await handleConsumerAsk(request, { origin: request.nextUrl.origin }));
 }

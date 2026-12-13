@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { privateNoStore } from '@/lib/http/private-no-store';
 import { shopperDealErrorResponse } from '@/lib/shopper/deals';
 import { shopperOwnsDeal, supabaseSavedCarRepository } from '@/lib/shopper/saved-car-store';
 import { deleteSavedCar } from '@/lib/shopper/saved-cars';
@@ -27,8 +28,8 @@ export async function DELETE(
       lookup: async () => null,
       now: new Date(),
     });
-    return NextResponse.json({ success: true, data });
+    return privateNoStore(NextResponse.json({ success: true, data }));
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return privateNoStore(shopperDealErrorResponse(error));
   }
 }

@@ -94,41 +94,102 @@ export function marketCheckFailureReason(error: unknown): 'timeout' | 'error' {
   return 'error';
 }
 
+/** In-instance directory cache. A failed read is not stored. */
+export const ROOFTOP_DIRECTORY_TTL_MS = 60_000;
+
+/** PostgREST puts `.in` filters in the URL. Stay under common proxy limits. */
+export const ROOFTOP_LOOKUP_BATCH = 100;
+
+const ROOFTOP_MEMBERSHIP_PAGE = 1_000;
+const ROOFTOP_MEMBERSHIP_MAX_ROWS = 50_000;
+
+export class OnboardedRooftopDirectoryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OnboardedRooftopDirectoryError';
+  }
+}
+
+type RooftopDirectoryMemo = { expiresAt: number; value: OnboardedRooftop[] };
+
+let rooftopDirectoryMemo: RooftopDirectoryMemo | null = null;
+let rooftopDirectoryInflight: Promise<OnboardedRooftop[]> | null = null;
+
+export type LoadOnboardedRooftopsOptions = {
+  nowMs?: number;
+  /** Skip the in-instance memo and do not refresh it. Tests use this. */
+  bypassMemo?: boolean;
+};
+
+/** Drops the in-instance directory memo. Tests call this between cases. */
+export function resetOnboardedRooftopMemoForTests(): void {
+  rooftopDirectoryMemo = null;
+  rooftopDirectoryInflight = null;
+}
+
 /**
  * Rooftops a salesperson can open on the dealer dashboard: a dealerships row
  * with at least one user_dealerships membership.
+ * Membership pages and dealership id lookups are bounded. A database error
+ * throws so a failed directory is not treated as an empty, off-network list.
  */
-export async function loadOnboardedRooftops(supabase: SupabaseClient): Promise<OnboardedRooftop[]> {
-  const memberships = await supabase.from('user_dealerships').select('dealership_id');
-  if (memberships.error) {
-    console.error(JSON.stringify({
-      event: 'onboarded_rooftops_failed',
-      message: memberships.error.message,
-    }));
-    return [];
+export async function loadOnboardedRooftops(
+  supabase: SupabaseClient,
+  options: LoadOnboardedRooftopsOptions = {},
+): Promise<OnboardedRooftop[]> {
+  const now = options.nowMs ?? Date.now();
+  if (!options.bypassMemo) {
+    const cached = readOnboardedRooftopMemo(now);
+    if (cached) return cached;
+    if (rooftopDirectoryInflight) return rooftopDirectoryInflight;
   }
 
-  const ids = [...new Set(
-    (memberships.data ?? [])
-      .map((row) => row.dealership_id)
-      .filter((id): id is string => typeof id === 'string' && id.length > 0),
-  )];
+  const pending = fetchOnboardedRooftops(supabase).then((value) => {
+    if (!options.bypassMemo) {
+      rooftopDirectoryMemo = {
+        expiresAt: now + ROOFTOP_DIRECTORY_TTL_MS,
+        value: value.map((row) => ({ ...row })),
+      };
+    }
+    return value.map((row) => ({ ...row }));
+  });
+  if (options.bypassMemo) return pending;
+
+  const shared = pending.finally(() => {
+    if (rooftopDirectoryInflight === shared) rooftopDirectoryInflight = null;
+  });
+  rooftopDirectoryInflight = shared;
+  return shared;
+}
+
+function readOnboardedRooftopMemo(now: number): OnboardedRooftop[] | null {
+  if (!rooftopDirectoryMemo) return null;
+  if (now >= rooftopDirectoryMemo.expiresAt) {
+    rooftopDirectoryMemo = null;
+    return null;
+  }
+  return rooftopDirectoryMemo.value.map((row) => ({ ...row }));
+}
+
+async function fetchOnboardedRooftops(supabase: SupabaseClient): Promise<OnboardedRooftop[]> {
+  const ids = await loadMembershipDealershipIds(supabase);
   if (ids.length === 0) return [];
 
-  const { data, error } = await supabase
-    .from('dealerships')
-    .select('id, name, marketcheck_dealer_id, marketcheck_website_url')
-    .in('id', ids);
-
-  if (error) {
-    console.error(JSON.stringify({
-      event: 'onboarded_rooftops_failed',
-      message: error.message,
-    }));
-    return [];
+  const batches: string[][] = [];
+  for (let index = 0; index < ids.length; index += ROOFTOP_LOOKUP_BATCH) {
+    batches.push(ids.slice(index, index + ROOFTOP_LOOKUP_BATCH));
   }
+  const parts = await Promise.all(batches.map(async (batch) => {
+    const loaded = await supabase
+      .from('dealerships')
+      .select('id, name, marketcheck_dealer_id, marketcheck_website_url')
+      .in('id', batch)
+      .limit(batch.length);
+    if (loaded.error) throw directoryError(loaded.error.message);
+    return loaded.data ?? [];
+  }));
 
-  return (data ?? []).flatMap((row) => {
+  return parts.flat().flatMap((row) => {
     const id = typeof row.id === 'string' ? row.id : '';
     if (!id) return [];
     return [{
@@ -138,6 +199,35 @@ export async function loadOnboardedRooftops(supabase: SupabaseClient): Promise<O
       websiteUrl: typeof row.marketcheck_website_url === 'string' ? row.marketcheck_website_url : null,
     }];
   });
+}
+
+async function loadMembershipDealershipIds(supabase: SupabaseClient): Promise<string[]> {
+  const ids: string[] = [];
+  let from = 0;
+  for (;;) {
+    const page = await supabase
+      .from('user_dealerships')
+      .select('dealership_id')
+      .order('dealership_id', { ascending: true })
+      .range(from, from + ROOFTOP_MEMBERSHIP_PAGE - 1);
+    if (page.error) throw directoryError(page.error.message);
+    const rows = page.data ?? [];
+    for (const row of rows) {
+      const id = row.dealership_id;
+      if (typeof id === 'string' && id.length > 0) ids.push(id);
+    }
+    if (rows.length < ROOFTOP_MEMBERSHIP_PAGE) break;
+    from += ROOFTOP_MEMBERSHIP_PAGE;
+    if (from >= ROOFTOP_MEMBERSHIP_MAX_ROWS) {
+      throw directoryError('Onboarded rooftop directory exceeded the safety bound.');
+    }
+  }
+  return [...new Set(ids)];
+}
+
+function directoryError(message: string): OnboardedRooftopDirectoryError {
+  console.error(JSON.stringify({ event: 'onboarded_rooftops_failed', message }));
+  return new OnboardedRooftopDirectoryError(message);
 }
 
 type RawListing = {

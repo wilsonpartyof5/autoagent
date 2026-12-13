@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 
 import { withDealerApi } from '@/lib/dealer/desk-api';
+import { privateNoStore } from '@/lib/http/private-no-store';
 import { mergeIsolatedInbox } from '@/lib/dealer/isolated-thread';
 import { listLiveInbox, parseInboxFilter, parseRooftopQuery } from '@/lib/dealer/live-store';
 import { inboxHttp } from '@/lib/dealer/mock';
@@ -9,7 +10,7 @@ import type { InboxItem } from '@/lib/dealer/types';
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
-  return withDealerApi(
+  return privateNoStore(await withDealerApi(
     request,
     async (session) => {
       const filter = parseInboxFilter(request.url);
@@ -28,5 +29,5 @@ export async function GET(request: Request) {
       }
       return NextResponse.json(result.body, { status: result.status });
     },
-  );
+  ));
 }

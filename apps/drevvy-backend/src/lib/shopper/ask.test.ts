@@ -1032,3 +1032,82 @@ test('ask uses OpenAI direct, then the parser', async () => {
     console.warn = originalWarn;
   }
 });
+
+test('ask runs the dealer lookup beside the initial parse and still prefers that lookup', async () => {
+  let dealerFinished = false;
+  let parseStarted = false;
+  let releaseDealer: () => void = () => undefined;
+  const dealerGate = new Promise<void>((resolve) => {
+    releaseDealer = resolve;
+  });
+  const overlapped = harness({
+    dealerLookup: async () => {
+      await dealerGate;
+      dealerFinished = true;
+      return false;
+    },
+    parse: async () => {
+      parseStarted = true;
+      assert.equal(dealerFinished, false);
+      return {
+        filters: {
+          make: 'Ford',
+          model: 'F-150',
+          maxPrice: 45000,
+          locationText: 'Fort Mill, SC',
+        },
+        explicitFields: ['make', 'model', 'maxPrice', 'locationText'],
+        confidence: 1,
+      };
+    },
+  });
+  const pending = handleConsumerAsk(askRequest({ message: FORT_MILL }), overlapped.deps);
+  for (let attempt = 0; attempt < 20 && !parseStarted; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.equal(parseStarted, true);
+  assert.equal(dealerFinished, false);
+  releaseDealer();
+  const response = await pending;
+  assert.equal(response.status, 200);
+  assert.equal(overlapped.calls.length, 1);
+
+  let finishParse: () => void = () => undefined;
+  const slowParse = new Promise<null>((resolve) => {
+    finishParse = () => resolve(null);
+  });
+  const dealer = harness({
+    dealerLookup: async () => true,
+    parse: () => slowParse,
+  });
+  const rejected = handleConsumerAsk(askRequest({ message: FORT_MILL }), dealer.deps);
+  try {
+    const status = await Promise.race([
+      rejected.then((result) => result.status),
+      new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 300)),
+    ]);
+    assert.equal(status, 403);
+    assert.equal(dealer.calls.length, 0);
+  } finally {
+    finishParse();
+    await rejected;
+  }
+
+  const down = harness({
+    dealerLookup: async () => {
+      throw new Error('user_dealerships down');
+    },
+  });
+  const unavailable = await handleConsumerAsk(new Request('https://api.drevvy.com/api/consumer/ask', {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer shopper-jwt',
+      'content-type': 'application/json',
+      'content-length': '1',
+      'x-forwarded-for': '203.0.113.10',
+    },
+    body: '{',
+  }), down.deps);
+  assert.equal(unavailable.status, 503);
+  assertConsumerError(await errorBody(unavailable), 'ask_unavailable');
+});

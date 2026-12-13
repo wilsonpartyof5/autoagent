@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { supabaseRooftopDirectory } from '@/lib/dealer/rooftop-store';
+import { privateNoStore } from '@/lib/http/private-no-store';
 import { withListingCarLimits } from '@/lib/marketcheck/listing-car-limit';
 import { discoverClientIp } from '@/lib/public-discover/client-ip';
 import { startDealerConversation } from '@/lib/shopper/conversation';
@@ -41,7 +42,7 @@ export async function POST(request: NextRequest) {
         rooftops: supabaseRooftopDirectory(supabase),
       }),
     );
-    return NextResponse.json({
+    return privateNoStore(NextResponse.json({
       success: true,
       data: result.deal,
       credits: result.credits,
@@ -53,8 +54,8 @@ export async function POST(request: NextRequest) {
         shopperFirstName: result.shopperFirstName,
         opener: result.match.opener,
       },
-    });
+    }));
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return privateNoStore(shopperDealErrorResponse(error));
   }
 }

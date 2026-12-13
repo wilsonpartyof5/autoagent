@@ -15,7 +15,10 @@
  * well-formed id signed for a different shopper is 403 conversation_forbidden.
  *
  * After auth, the checks run in this order: Content-Length, rate limit,
- * dealer membership, then the model calls.
+ * then dealer membership is resolved before a search. The membership lookup
+ * runs alongside reading the message and the initial parse. A dealer account
+ * still returns 403 before search, and a membership failure still wins over
+ * a later parse error.
  *
  * Ask does not spend shopper keys or call the market intel routes.
  */
@@ -684,43 +687,52 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       env: deps.env,
     });
 
-    const dealer = await shopperHasDealerMembership(auth.userId, deps.dealerLookup);
+    const dealerPromise = shopperHasDealerMembership(auth.userId, deps.dealerLookup);
+    const initialPromise = (async () => {
+      let body: unknown;
+      try {
+        body = await request.json();
+      } catch {
+        throw new AskError('Send a message.', 400, 'invalid_request');
+      }
+      const ask = readAskRequest(body);
+      const secret = askConversationSecret(deps.env ?? process.env);
+      const thread = resolveAskConversation({
+        userId: auth.userId,
+        presented: ask.conversationId,
+        secret,
+        uuid: deps.uuid,
+      });
+      if (!thread.ok) {
+        throw thread.reason === 'mismatch'
+          ? new AskError('That conversation belongs to another shopper.', 403, 'conversation_forbidden')
+          : new AskError(UNAVAILABLE, 503, 'ask_unavailable');
+      }
+      const parsed = filtersBeforeResolver(allowAskFilterFields(
+        await (deps.parse ?? ((message: string) => parseAskQuery(message, {
+          env: deps.env,
+          askModel: deps.askModel,
+          onProvider: (next) => {
+            provider = next;
+          },
+        })))(ask.message)
+          ?? { filters: {}, explicitFields: [], confidence: 0 },
+      ));
+      return { ask, conversationId: thread.conversationId, parsed };
+    })();
+    const initialSettled = initialPromise.then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+
+    const dealer = await dealerPromise;
     if (dealer) {
       return finish(askErrorResponse(new AskError(DEALER_COPY, 403, 'dealer_account')));
     }
 
-    let body: unknown;
-    try {
-      body = await request.json();
-    } catch {
-      return finish(askErrorResponse(new AskError('Send a message.', 400, 'invalid_request')));
-    }
-    const ask = readAskRequest(body);
-
-    const secret = askConversationSecret(deps.env ?? process.env);
-    const thread = resolveAskConversation({
-      userId: auth.userId,
-      presented: ask.conversationId,
-      secret,
-      uuid: deps.uuid,
-    });
-    if (!thread.ok) {
-      const error = thread.reason === 'mismatch'
-        ? new AskError('That conversation belongs to another shopper.', 403, 'conversation_forbidden')
-        : new AskError(UNAVAILABLE, 503, 'ask_unavailable');
-      return finish(askErrorResponse(error));
-    }
-
-    const parsed = filtersBeforeResolver(allowAskFilterFields(
-      await (deps.parse ?? ((message: string) => parseAskQuery(message, {
-        env: deps.env,
-        askModel: deps.askModel,
-        onProvider: (next) => {
-          provider = next;
-        },
-      })))(ask.message)
-        ?? { filters: {}, explicitFields: [], confidence: 0 },
-    ));
+    const initial = await initialSettled;
+    if (!initial.ok) throw initial.error;
+    const { ask, conversationId, parsed } = initial.value;
     const hasFilters = parsed.explicitFields.length > 0;
     const hasPlace = Boolean(parsed.filters.locationText) || (ask.lat != null && ask.lng != null) || Boolean(ask.zip);
     if (!hasFilters && !hasPlace) {
@@ -816,7 +828,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
 
     const payload = {
       reply,
-      conversationId: thread.conversationId,
+      conversationId,
       filters,
       listings,
       total: searched.total,

@@ -110,6 +110,7 @@ export function InboxDesk({
     setLoadingId(id);
     try {
       const response = await fetch(`/api/dealer/v1/leads/${encodeURIComponent(id)}`, {
+        cache: 'no-store',
         headers: { accept: 'application/json' },
       });
       if (!alive.current || loadToken.current !== token) return;

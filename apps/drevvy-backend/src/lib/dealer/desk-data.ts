@@ -6,9 +6,10 @@ import {
   threadFixtureEnabled,
 } from './isolated-thread';
 import {
+  analyticsForLiveBundle,
   listLiveInbox,
-  liveAnalytics,
   liveBilling,
+  loadLiveDeskBundle,
   presentLiveConversation,
 } from './live-store';
 import {
@@ -17,7 +18,7 @@ import {
   billingSnapshot,
   presentConversation,
 } from './mock';
-import { isLiveDealerSession, type DealerSession } from './session';
+import { isLiveDealerSession, sessionRooftopIds, type DealerSession } from './session';
 import type {
   AnalyticsRange,
   AnalyticsSummary,
@@ -98,8 +99,8 @@ export async function loadDeskAnalytics(session: DealerSession | null): Promise<
         numbersShared: 0,
       }));
     }
-    const summaries = await Promise.all(ranges.map((range) => liveAnalytics(session, range, null)));
-    if (summaries.every((summary) => summary != null)) return summaries as AnalyticsSummary[];
+    const bundle = await loadLiveDeskBundle(sessionRooftopIds(session, null));
+    if (bundle) return analyticsForLiveBundle(bundle, ranges);
   }
   return ranges.map((range) => analyticsSummary(range));
 }

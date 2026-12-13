@@ -4,13 +4,20 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import type { SupabaseClient } from '@supabase/supabase-js';
+
 import { inNetworkOpener } from './rooftop-match';
 import {
+  analyticsForLiveBundle,
   assembleLiveAnalytics,
   assembleLiveConversation,
   assembleLiveInbox,
+  DealerDeskQueryError,
+  DESK_CONVERSATION_LIMIT,
   deriveConversationStage,
   deskVehicleFromSnapshot,
+  SELECT_IN_BATCH,
+  selectInBatches,
   shopperRefFromDealId,
   type LiveDeskBundle,
 } from './live-store';
@@ -177,4 +184,99 @@ test('composer routes persist through live store helpers, not mock.ts', () => {
   assert.match(analytics, /liveAnalytics/);
   assert.match(actions, /postLiveMessage/);
   assert.match(actions, /requireDealerPageSession/);
+
+  const store = readFileSync(join(HERE, 'live-store.ts'), 'utf8');
+  const desk = readFileSync(join(HERE, 'desk-data.ts'), 'utf8');
+  assert.equal(SELECT_IN_BATCH, 100);
+  assert.equal(DESK_CONVERSATION_LIMIT, 500);
+  assert.match(store, /\.order\('created_at', \{ ascending: false \}\)\s*\.limit\(DESK_CONVERSATION_LIMIT\)/);
+  const deskAnalytics = desk.slice(desk.indexOf('export async function loadDeskAnalytics'));
+  assert.match(deskAnalytics, /loadLiveDeskBundle\(/);
+  assert.match(deskAnalytics, /analyticsForLiveBundle\(/);
+  assert.equal(deskAnalytics.includes('liveAnalytics('), false);
+});
+
+test('one live bundle feeds every analytics range', () => {
+  const bundle: LiveDeskBundle = {
+    conversations: [ROW],
+    deals: [DEAL],
+    messages: [],
+    warnings: [],
+    lifecycle: [],
+  };
+  const summaries = analyticsForLiveBundle(bundle, ['7d', '30d', '90d'], NOW);
+  assert.deepEqual(summaries.map((summary) => summary.range), ['7d', '30d', '90d']);
+  assert.ok(summaries.every((summary) => summary.conversationsStarted === 1));
+  assert.equal(summaries[0]?.source, 'live');
+});
+
+test('selectInBatches runs id filters in parallel batches and throws on a database error', async () => {
+  const ids = Array.from({ length: SELECT_IN_BATCH * 2 + 5 }, (_, index) => `deal-${index}`);
+  const seen: string[][] = [];
+  let started = 0;
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const supabase = {
+    from(table: string) {
+      assert.equal(table, 'shopper_deals');
+      return {
+        select(columns: string) {
+          assert.equal(columns, 'id');
+          return {
+            in(column: string, batch: string[]) {
+              assert.equal(column, 'id');
+              seen.push(batch);
+              started += 1;
+              return gate.then(() => ({
+                data: batch.map((id) => ({ id })),
+                error: null,
+              }));
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const pending = selectInBatches<{ id: string }>(
+    supabase as unknown as SupabaseClient,
+    'shopper_deals',
+    'id',
+    'id',
+    [...ids, ids[0] ?? ''],
+  );
+  assert.equal(started, 3);
+  assert.deepEqual(seen.map((batch) => batch.length), [SELECT_IN_BATCH, SELECT_IN_BATCH, 5]);
+  release();
+  const rows = await pending;
+  assert.equal(rows.length, ids.length);
+
+  const empty = await selectInBatches(
+    { from() { throw new Error('should not query'); } } as unknown as SupabaseClient,
+    'shopper_deals',
+    'id',
+    'id',
+    [],
+  );
+  assert.deepEqual(empty, []);
+
+  const failing = {
+    from() {
+      return {
+        select() {
+          return {
+            in() {
+              return Promise.resolve({ data: null, error: { message: 'relation does not exist' } });
+            },
+          };
+        },
+      };
+    },
+  };
+  await assert.rejects(
+    () => selectInBatches(failing as unknown as SupabaseClient, 'shopper_deals', 'id', 'id', ['deal-1']),
+    (error: unknown) => error instanceof DealerDeskQueryError && error.message === 'relation does not exist',
+  );
 });

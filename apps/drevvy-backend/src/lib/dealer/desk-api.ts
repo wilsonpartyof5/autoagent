@@ -1,5 +1,8 @@
 import { NextResponse } from 'next/server';
 
+import { privateNoStore } from '@/lib/http/private-no-store';
+
+import { DealerDeskQueryError } from './live-store';
 import {
   DealerAuthError,
   dealerAuthErrorResponse,
@@ -15,18 +18,25 @@ export async function withDealerApi(
 ): Promise<NextResponse> {
   try {
     const session = await requireDealerApi(request);
-    return await live(session);
+    return privateNoStore(await live(session));
   } catch (error) {
     if (error instanceof DealerAuthError) {
       if (error.code === 'unauthorized' && dealerPreviewEnabled()) {
-        return await preview();
+        return privateNoStore(await preview());
       }
-      return dealerAuthErrorResponse(error);
+      return privateNoStore(dealerAuthErrorResponse(error));
+    }
+    if (error instanceof DealerDeskQueryError) {
+      console.error(JSON.stringify({
+        event: 'dealer_desk_query_failed',
+        message: error.message,
+      }));
+      return privateNoStore(NextResponse.json({ error: 'unavailable' }, { status: 503 }));
     }
     console.error(JSON.stringify({
       event: 'dealer_api_failed',
       message: error instanceof Error ? error.message : 'unknown',
     }));
-    return NextResponse.json({ error: 'internal_error' }, { status: 500 });
+    return privateNoStore(NextResponse.json({ error: 'internal_error' }, { status: 500 }));
   }
 }
