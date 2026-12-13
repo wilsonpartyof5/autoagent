@@ -21,20 +21,20 @@ const FAKE = ['Maya', 'Derek', 'Lena', 'Chris', 'Tasha', 'Omar', 'Lakeside', 'Mi
 test('a live account lists the signed-in person and real rooftops only', () => {
   const session = sessionFromUser(
     { id: 'user-qa', email: 'qa.glass@drevvy.com' },
-    [{ id: 'roof-qa', name: 'QA Glass Desk', role: 'owner_gm' }],
+    [{ id: 'roof-qa', name: 'QA Glass Desk', role: 'gm' }],
   );
   assert.equal(deskMode(session), 'live');
   const team = teamMembers(session);
   assert.deepEqual(team, [{
     name: 'Qa',
-    role: 'Owner/GM',
+    role: 'GM / General Manager',
     rooftops: 'QA Glass Desk',
     status: 'Signed in',
   }]);
   assert.deepEqual(liveRooftops(session), [{
     id: 'roof-qa',
     name: 'QA Glass Desk',
-    role: 'Owner/GM',
+    role: 'GM / General Manager',
   }]);
   const packed = JSON.stringify({ team, rooftops: liveRooftops(session) });
   for (const token of FAKE) {

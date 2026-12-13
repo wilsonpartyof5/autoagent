@@ -1,21 +1,19 @@
 /**
- * Read-only cross-dealer threads for a platform admin.
+ * Read-only cross-dealer threads for an Alpha Admin.
  *
- * Gate: requirePlatformAdminApi checks the signed-in user, then reads that
- * user's own profiles.platform_role with the service role. Clients cannot
- * write platform_role. shopper_dealer_messages grants SELECT only to
- * service_role, so a user JWT cannot list every thread through RLS.
- *
- * The service-role message read runs only after that check returns. Per-dealer
- * inbox routes still use requireDealerApi and stay scoped to user_dealerships.
- * This module does not use the shopper-console email allowlist or the dealer preview flag.
+ * Gate: requireAlphaAdminApi requires both ADMIN_EMAILS and
+ * profiles.platform_role = platform_admin. The service-role read runs only
+ * after record_alpha_admin_access succeeds. A failed audit returns 500 and
+ * no thread rows. Per-dealer inbox routes still use requireDealerApi.
  */
 
 import { NextResponse } from 'next/server';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
+import { isAdminAuthFailure, requireAlphaAdminApi } from '@/lib/admin/guard';
 import { createAdminClient } from '@/lib/supabase/admin';
 
+import { rejectDealerInspectBypass } from './inspect-isolation';
 import {
   DealerDeskQueryError,
   deriveConversationStage,
@@ -27,7 +25,8 @@ import { shopperFirstNameOnly } from './rooftop-match';
 import {
   DealerAuthError,
   dealerAuthErrorResponse,
-  requirePlatformAdminApi,
+  userFromRequest,
+  userIsPlatformAdmin,
 } from './session';
 import type { ConversationStage, MessageAuthor } from './types';
 
@@ -122,11 +121,50 @@ type MessageRow = {
   sent_at: string;
 };
 
+export type GlobalAdminActor = {
+  userId: string;
+  email: string;
+};
+
 export type GlobalMessagingDeps = {
-  authorize: (request: Request) => Promise<{ userId: string }>;
+  authorize: (request: Request) => Promise<GlobalAdminActor>;
+  auditAccess: (actor: GlobalAdminActor, route: string) => Promise<void>;
   listThreads: () => Promise<GlobalThreadListResult | null>;
   readThread: (dealId: string) => Promise<GlobalThreadRead>;
 };
+
+export async function authorizeGlobalAlphaAdmin(
+  request?: Request,
+  deps?: {
+    emails?: string | null;
+    getUser: () => Promise<{ id: string; email?: string | null } | null>;
+    platformRole: (userId: string) => Promise<string | null>;
+  },
+): Promise<GlobalAdminActor> {
+  const user = deps
+    ? await deps.getUser()
+    : await userFromRequest(request, { fresh: true });
+  if (!user) throw new DealerAuthError('Sign in is required.', 401, 'unauthorized');
+
+  const result = await requireAlphaAdminApi({
+    fresh: true,
+    deps: {
+      preview: false,
+      emails: deps ? deps.emails : process.env.ADMIN_EMAILS,
+      getUser: async () => ({ id: user.id, email: user.email }),
+      platformRole: deps
+        ? deps.platformRole
+        : async (userId) => (await userIsPlatformAdmin(userId) ? 'platform_admin' : null),
+    },
+  });
+  if (isAdminAuthFailure(result)) {
+    if (result.status === 503) {
+      throw new DealerAuthError('Alpha Admin access is unavailable.', 503, 'service_unavailable');
+    }
+    throw new DealerAuthError('Alpha Admin access is required.', 403, 'forbidden');
+  }
+  return { userId: result.userId, email: result.email };
+}
 
 function isAuthor(value: string): value is MessageAuthor {
   return value === 'drevvy' || value === 'shopper' || value === 'salesperson';
@@ -282,15 +320,33 @@ function globalErrorResponse(error: unknown): NextResponse {
   return globalJson({ error: 'internal_error' }, 500);
 }
 
+async function auditedActor(
+  request: Request,
+  deps: GlobalMessagingDeps,
+): Promise<GlobalAdminActor | NextResponse> {
+  let actor: GlobalAdminActor;
+  try {
+    actor = await deps.authorize(request);
+  } catch (error) {
+    return globalErrorResponse(error);
+  }
+  try {
+    await deps.auditAccess(actor, new URL(request.url).pathname);
+  } catch (error) {
+    if (error instanceof DealerAuthError) return globalErrorResponse(error);
+    return globalJson({ error: 'audit_failed' }, 500);
+  }
+  return actor;
+}
+
 export async function handleListGlobalThreads(
   request: Request,
   deps: GlobalMessagingDeps,
 ): Promise<NextResponse> {
-  try {
-    await deps.authorize(request);
-  } catch (error) {
-    return globalErrorResponse(error);
-  }
+  const blocked = rejectDealerInspectBypass(request);
+  if (blocked) return blocked;
+  const actor = await auditedActor(request, deps);
+  if (actor instanceof NextResponse) return actor;
   try {
     const listed = await deps.listThreads();
     if (!listed) return globalJson({ error: 'unavailable' }, 503);
@@ -309,11 +365,10 @@ export async function handleReadGlobalThread(
   dealId: string,
   deps: GlobalMessagingDeps,
 ): Promise<NextResponse> {
-  try {
-    await deps.authorize(request);
-  } catch (error) {
-    return globalErrorResponse(error);
-  }
+  const blocked = rejectDealerInspectBypass(request);
+  if (blocked) return blocked;
+  const actor = await auditedActor(request, deps);
+  if (actor instanceof NextResponse) return actor;
   if (!DEAL_ID.test(dealId)) {
     return globalJson({ error: 'not_found' }, 404);
   }
@@ -447,19 +502,36 @@ async function readGlobalThread(dealId: string): Promise<GlobalThreadRead> {
   return { status: 'ok', thread: projectGlobalThread(source) };
 }
 
+async function recordGlobalAccess(actor: GlobalAdminActor, route: string): Promise<void> {
+  const admin = createAdminClient();
+  const { error } = await admin.rpc('record_alpha_admin_access', {
+    p_admin_user_id: actor.userId,
+    p_admin_email: actor.email,
+    p_route: route,
+    p_ip_hash: null,
+  });
+  if (error) {
+    console.error(JSON.stringify({ event: 'alpha_admin_audit_failed' }));
+    throw new Error('audit_failed');
+  }
+}
+
 export async function loadGlobalThreadListForCurrentAdmin(): Promise<GlobalThreadListResult | null> {
-  await requirePlatformAdminApi(undefined, { fresh: true });
+  const actor = await authorizeGlobalAlphaAdmin(undefined);
+  await recordGlobalAccess(actor, '/dealer/global');
   return readGlobalThreadSummaries();
 }
 
 export async function loadGlobalThreadForCurrentAdmin(dealId: string): Promise<GlobalThreadRead> {
-  await requirePlatformAdminApi(undefined, { fresh: true });
+  const actor = await authorizeGlobalAlphaAdmin(undefined);
+  await recordGlobalAccess(actor, '/dealer/global');
   if (!DEAL_ID.test(dealId)) return { status: 'not_found' };
   return readGlobalThread(dealId);
 }
 
 export const liveGlobalMessagingDeps: GlobalMessagingDeps = {
-  authorize: (request) => requirePlatformAdminApi(request, { fresh: true }),
+  authorize: (request) => authorizeGlobalAlphaAdmin(request),
+  auditAccess: (actor, route) => recordGlobalAccess(actor, route),
   listThreads: () => readGlobalThreadSummaries(),
   readThread: (dealId) => readGlobalThread(dealId),
 };

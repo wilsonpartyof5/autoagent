@@ -1,5 +1,5 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { isAdminAuthFailure, requireAdminApi } from '@/lib/admin/guard';
+import { NextRequest } from 'next/server';
+import { adminJson, isAdminAuthFailure, requireAdminApi } from '@/lib/admin/guard';
 import { queryShoppers, type ShopperSort } from '@/lib/admin/repository';
 
 export const dynamic = 'force-dynamic';
@@ -14,5 +14,5 @@ export async function GET(request: NextRequest) {
     sort: sort ?? undefined,
     dir,
   });
-  return NextResponse.json({ success: true, data, source: 'mock' });
+  return adminJson({ success: true, data, source: 'mock' });
 }

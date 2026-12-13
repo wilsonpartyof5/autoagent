@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 
 import { privateNoStore } from '@/lib/http/private-no-store';
+import { rejectDealerInspectBypass } from './inspect-isolation';
 
 import { DealerDeskQueryError } from './live-store';
 import {
@@ -18,6 +19,8 @@ export async function withDealerApi(
   preview: () => NextResponse | Promise<NextResponse>,
   options?: DealerAuthOptions,
 ): Promise<NextResponse> {
+  const blocked = rejectDealerInspectBypass(request);
+  if (blocked) return blocked;
   try {
     const session = await requireDealerApi(request, options);
     return privateNoStore(await live(session));

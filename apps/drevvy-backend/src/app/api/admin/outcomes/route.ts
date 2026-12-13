@@ -1,6 +1,4 @@
-import { NextResponse } from 'next/server';
-
-import { isAdminAuthFailure, requireAdminApi } from '@/lib/admin/guard';
+import { adminJson, isAdminAuthFailure, requireAdminApi } from '@/lib/admin/guard';
 import { listBuyOutcomes } from '@/lib/shopper/deal-actions';
 import { getLifecycleRepository } from '@/lib/shopper/lifecycle-store';
 
@@ -18,5 +16,5 @@ export async function GET() {
   if (isAdminAuthFailure(auth)) return auth;
   const lifecycle = getLifecycleRepository();
   const data = await listBuyOutcomes(lifecycle);
-  return NextResponse.json({ success: true, source: lifecycle.source, data });
+  return adminJson({ success: true, source: lifecycle.source, data });
 }

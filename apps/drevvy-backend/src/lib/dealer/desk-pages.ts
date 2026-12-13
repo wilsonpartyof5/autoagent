@@ -1,4 +1,5 @@
 import { DEALER_ROLES, DEMO_GROUP, DEMO_ROOFTOPS, DEMO_TEAM, TERMS_VERSION } from './demo-org';
+import { dealerRoleLabel, mapCanonicalDealerRole } from './roles';
 
 /** Live memberships never fall through to the invite-walkthrough fixtures. */
 export type DeskMode = 'live' | 'demo';
@@ -15,7 +16,9 @@ export function deskMode(session: { source: 'live' | 'demo' } | null): DeskMode 
 }
 
 export function roleLabel(role: string): string {
-  return DEALER_ROLES.find((item) => item.id === role)?.label ?? 'Salesperson';
+  const demo = DEALER_ROLES.find((item) => item.id === role)?.label;
+  if (demo) return demo;
+  return dealerRoleLabel(mapCanonicalDealerRole(role));
 }
 
 export type TeamMemberRow = {

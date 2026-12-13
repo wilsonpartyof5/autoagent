@@ -11,6 +11,7 @@ import {
   GLOBAL_DEALERSHIP_COLUMNS,
   GLOBAL_LIFECYCLE_COLUMNS,
   GLOBAL_MESSAGE_COLUMNS,
+  authorizeGlobalAlphaAdmin,
   handleListGlobalThreads,
   handleReadGlobalThread,
   projectGlobalThread,
@@ -116,12 +117,15 @@ function assertNoSentinels(value: unknown) {
 
 function countingDeps(overrides: Partial<GlobalMessagingDeps> & Pick<GlobalMessagingDeps, 'authorize'>): {
   deps: GlobalMessagingDeps;
-  reads: { list: number; detail: number };
+  reads: { list: number; detail: number; audits: number };
 } {
-  const reads = { list: 0, detail: 0 };
+  const reads = { list: 0, detail: 0, audits: 0 };
   return {
     reads,
     deps: {
+      auditAccess: async () => {
+        reads.audits += 1;
+      },
       listThreads: async () => {
         reads.list += 1;
         const threads = projectGlobalThreads(sources());
@@ -223,7 +227,7 @@ test('a non-admin dealer gets 403 and no rows', async () => {
 
 test('a platform admin sees threads from more than one dealership', async () => {
   const { deps, reads } = countingDeps({
-    authorize: async () => ({ userId: 'fixture-admin' }),
+    authorize: async () => ({ userId: 'fixture-admin', email: 'dw@drevvy.com' }),
   });
   const request = new Request('https://desk.example/api/dealer/v1/global/threads');
   const listed = await handleListGlobalThreads(request, deps);
@@ -268,13 +272,19 @@ test('global messaging selects no shopper contact columns and checks admin befor
     source.indexOf('export async function handleListGlobalThreads'),
     source.indexOf('export async function handleReadGlobalThread'),
   );
-  assert.ok(listHandler.indexOf('authorize') >= 0);
-  assert.ok(listHandler.indexOf('authorize') < listHandler.indexOf('listThreads'));
+  const gate = source.slice(
+    source.indexOf('async function auditedActor'),
+    source.indexOf('export async function handleListGlobalThreads'),
+  );
+  assert.ok(gate.indexOf('authorize') < gate.indexOf('auditAccess'));
+  assert.ok(listHandler.indexOf('auditedActor') < listHandler.indexOf('listThreads'));
   const pageLoader = source.slice(source.indexOf('export async function loadGlobalThreadListForCurrentAdmin'));
-  assert.ok(pageLoader.indexOf('requirePlatformAdminApi') < pageLoader.indexOf('readGlobalThreadSummaries'));
+  assert.ok(pageLoader.indexOf('recordGlobalAccess') < pageLoader.indexOf('readGlobalThreadSummaries'));
+  assert.match(source, /requireAlphaAdminApi/);
+  assert.match(source, /record_alpha_admin_access/);
+  assert.match(source, /ADMIN_EMAILS/);
   assert.match(source, /platform_role/);
   assert.match(source, /private, no-store/);
-  assert.equal(source.includes('ADMIN_EMAILS'), false);
 
   const listRoute = readFileSync(join(HERE, '../../app/api/dealer/v1/global/threads/route.ts'), 'utf8');
   const detailRoute = readFileSync(join(HERE, '../../app/api/dealer/v1/global/threads/[dealId]/route.ts'), 'utf8');
@@ -303,7 +313,7 @@ test('global messaging selects no shopper contact columns and checks admin befor
 
 test('an invalid thread id is not found only after the admin check', async () => {
   const { deps, reads } = countingDeps({
-    authorize: async () => ({ userId: 'fixture-admin' }),
+    authorize: async () => ({ userId: 'fixture-admin', email: 'dw@drevvy.com' }),
     readThread: async (): Promise<GlobalThreadRead> => {
       reads.detail += 1;
       return { status: 'not_found' };
@@ -317,4 +327,68 @@ test('an invalid thread id is not found only after the admin check', async () =>
   assert.equal(missing.status, 404);
   assertPrivateNoStore(missing);
   assert.equal(reads.detail, 0);
+});
+
+test('global threads require both the allowlist and platform_role, and audit before any read', async () => {
+  const request = new Request('https://desk.example/api/dealer/v1/global/threads');
+  const actor = { id: '11111111-1111-4111-8111-111111111111' };
+
+  const deniedEmail = countingDeps({
+    authorize: () => authorizeGlobalAlphaAdmin(request, {
+      emails: 'dw@drevvy.com',
+      getUser: async () => ({ ...actor, email: 'other@example.com' }),
+      platformRole: async () => 'platform_admin',
+    }),
+  });
+  const emailDenied = await handleListGlobalThreads(request, deniedEmail.deps);
+  assert.equal(emailDenied.status, 403);
+  assert.equal(deniedEmail.reads.list, 0);
+  assert.equal(deniedEmail.reads.audits, 0);
+  const emailBody = await emailDenied.json() as { threads?: unknown };
+  assert.equal(emailBody.threads, undefined);
+
+  const deniedRole = countingDeps({
+    authorize: () => authorizeGlobalAlphaAdmin(request, {
+      emails: 'dw@drevvy.com',
+      getUser: async () => ({ ...actor, email: 'dw@drevvy.com' }),
+      platformRole: async () => 'dealer',
+    }),
+  });
+  const roleDenied = await handleReadGlobalThread(request, NORTH, deniedRole.deps);
+  assert.equal(roleDenied.status, 403);
+  assert.equal(deniedRole.reads.detail, 0);
+  const roleBody = await roleDenied.json() as { thread?: unknown };
+  assert.equal(roleBody.thread, undefined);
+
+  const audits: string[] = [];
+  const failedAudit = countingDeps({
+    authorize: async () => ({ userId: actor.id, email: 'dw@drevvy.com' }),
+    auditAccess: async () => {
+      throw new Error('audit down');
+    },
+  });
+  const failed = await handleListGlobalThreads(request, failedAudit.deps);
+  assert.equal(failed.status, 500);
+  assertPrivateNoStore(failed);
+  const failedBody = await failed.json() as { error?: string; threads?: unknown };
+  assert.equal(failedBody.error, 'audit_failed');
+  assert.equal(failedBody.threads, undefined);
+  assert.equal(failedAudit.reads.list, 0);
+
+  const allowed = countingDeps({
+    authorize: () => authorizeGlobalAlphaAdmin(request, {
+      emails: 'dw@drevvy.com',
+      getUser: async () => ({ ...actor, email: 'dw@drevvy.com' }),
+      platformRole: async () => 'platform_admin',
+    }),
+    auditAccess: async (admin, route) => {
+      audits.push(`${admin.email} ${route}`);
+    },
+  });
+  const listed = await handleListGlobalThreads(request, allowed.deps);
+  assert.equal(listed.status, 200);
+  assert.deepEqual(audits, ['dw@drevvy.com /api/dealer/v1/global/threads']);
+  assert.equal(allowed.reads.list, 1);
+  const listedBody = await listed.json() as { threads?: unknown[] };
+  assert.equal(Array.isArray(listedBody.threads), true);
 });

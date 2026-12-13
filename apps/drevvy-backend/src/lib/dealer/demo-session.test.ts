@@ -85,7 +85,7 @@ test('demo session cookie round-trips and rejects tampering', () => {
   const session = openDemoDealerSession(token, SECRET, NOW + 1000);
   assert.equal(session?.source, 'demo');
   assert.equal(session?.email, 'derek@lakesidehonda.com');
-  assert.equal(session?.role, 'owner_gm');
+  assert.equal(session?.role, 'owner');
 
   assert.equal(openDemoDealerSession(token, SECRET, NOW + 13 * 60 * 60 * 1000), null);
   assert.equal(openDemoDealerSession(token, 'another-secret-value', NOW), null);

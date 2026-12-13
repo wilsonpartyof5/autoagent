@@ -18,7 +18,7 @@ export type BillingGate =
   | { ok: true; rooftopIds: string[] }
   | { ok: false; response: NextResponse };
 
-/** 403 unless this caller is `owner_gm` on the selected rooftop. */
+/** 403 unless this caller is owner or gm on the selected rooftop. */
 export function authorizeBilling(session: DealerSession, url: string): BillingGate {
   try {
     return { ok: true, rooftopIds: billingRooftopIds(session, parseRooftopQuery(url)) };
@@ -30,7 +30,7 @@ export function authorizeBilling(session: DealerSession, url: string): BillingGa
   }
 }
 
-/** 403 unless this caller is `owner_gm` on the lead's rooftop. Null means the write may proceed. */
+/** 403 unless this caller is owner or gm on the lead's rooftop. Null means the write may proceed. */
 export function authorizeMarkSold(session: DealerSession, rooftopId: string): NextResponse | null {
   if (ownerGmOnRooftop(session, rooftopId)) return null;
   return forbiddenRooftopResponse();

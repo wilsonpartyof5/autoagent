@@ -55,11 +55,11 @@ export function demoDealerSession(): DealerSession {
     email: DEMO_EMAIL,
     displayName: 'Derek Patel',
     initials: 'DP',
-    role: 'owner_gm',
+    role: 'owner',
     rooftops: DEMO_ROOFTOPS.map((rooftop) => ({
       id: rooftop.id,
       name: rooftop.name,
-      role: 'owner_gm' as const,
+      role: 'owner' as const,
     })),
     canSwitchAllRooftops: true,
     platformAdmin: false,

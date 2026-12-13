@@ -16,9 +16,17 @@ import {
   isDemoDeskAllowed,
   openDemoDealerSession,
 } from './demo-session';
+import {
+  CANONICAL_DEALER_ROLES,
+  highestDealerRole as highestCanonicalDealerRole,
+  mapCanonicalDealerRole,
+  roleIsOwnerOrGm,
+  roleMaySwitchAllMemberships,
+  type DealerRole,
+} from './roles';
 
-export const DEALER_ROLES = ['salesperson', 'bdc', 'sales_manager', 'owner_gm'] as const;
-export type DealerRole = (typeof DEALER_ROLES)[number];
+export const DEALER_ROLES = CANONICAL_DEALER_ROLES;
+export type { DealerRole };
 
 export type DealerRooftop = {
   id: string;
@@ -62,20 +70,11 @@ export function dealerPreviewEnabled(
 }
 
 export function mapDealerRole(raw: string | null | undefined): DealerRole {
-  const value = (raw ?? '').trim().toLowerCase().replace(/[\s/-]+/g, '_');
-  if (value === 'owner' || value === 'gm' || value === 'owner_gm' || value === 'general_manager') {
-    return 'owner_gm';
-  }
-  if (value === 'sales_manager' || value === 'manager') return 'sales_manager';
-  if (value === 'bdc') return 'bdc';
-  return 'salesperson';
+  return mapCanonicalDealerRole(raw);
 }
 
 export function highestDealerRole(roles: readonly DealerRole[]): DealerRole {
-  for (const role of ['owner_gm', 'sales_manager', 'bdc', 'salesperson'] as const) {
-    if (roles.includes(role)) return role;
-  }
-  return 'salesperson';
+  return highestCanonicalDealerRole(roles);
 }
 
 export function dealerDisplayName(email: string | null | undefined, fallback = 'Dealer'): string {
@@ -103,12 +102,12 @@ export function sessionRooftopIds(session: DealerSession, requested?: string | n
 
 /** Role on one rooftop. Never the caller's highest role across memberships. */
 export function ownerGmOnRooftop(session: DealerSession, rooftopId: string): boolean {
-  return session.rooftops.some((rooftop) => rooftop.id === rooftopId && rooftop.role === 'owner_gm');
+  return session.rooftops.some((rooftop) => rooftop.id === rooftopId && roleIsOwnerOrGm(rooftop.role));
 }
 
 /**
- * Billing scope. A named rooftop requires `owner_gm` on that rooftop.
- * With no selection, only rooftops where this user is `owner_gm` are included.
+ * Billing scope. A named rooftop requires owner or gm on that rooftop.
+ * With no selection, only rooftops where this user is owner or gm are included.
  */
 export function billingRooftopIds(session: DealerSession, requested?: string | null): string[] {
   if (requested && requested !== 'all') {
@@ -122,7 +121,7 @@ export function billingRooftopIds(session: DealerSession, requested?: string | n
     return [requested];
   }
   const ids = session.rooftops
-    .filter((rooftop) => rooftop.role === 'owner_gm')
+    .filter((rooftop) => roleIsOwnerOrGm(rooftop.role))
     .map((rooftop) => rooftop.id);
   if (ids.length === 0) {
     throw new DealerAuthError(
@@ -208,7 +207,7 @@ export function sessionFromUser(
     initials: dealerInitials(displayName, email),
     role,
     rooftops,
-    canSwitchAllRooftops: role === 'owner_gm' && rooftops.length > 1,
+    canSwitchAllRooftops: roleMaySwitchAllMemberships(role) && rooftops.length > 1,
     platformAdmin,
   };
 }
