@@ -4,9 +4,24 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { ShopperDealError } from './deals';
+import { GET as getSavedCars } from '../../app/api/consumer/saved-cars/route';
+import { DISCOVER_MINUTE_MS } from '@/lib/public-discover/constants';
+import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
+
+import { ShopperDealError, shopperPrivateError, shopperPrivateJson } from './deals';
+import {
+  SAVED_CAR_LIST_DAY_COPY,
+  SAVED_CAR_LIST_MINUTE_COPY,
+  SAVED_CAR_LIST_PER_DAY,
+  SAVED_CAR_LIST_PER_MINUTE,
+  SAVED_CAR_LIST_UNAVAILABLE_COPY,
+  readSavedCarList,
+  savedCarListLimitWindows,
+} from './saved-car-rate-limit';
 import {
   LISTING_DATA_MESSAGE,
+  SAVED_CAR_LIST_CAP,
+  SAVED_CAR_LOOKUP_CONCURRENCY,
   deleteSavedCar,
   listSavedCars,
   readSaveCarInput,
@@ -214,4 +229,374 @@ test('saved car routes and the migration stay on the shopper\'s own rows', () =>
   for (const word of ['price', 'photo', 'dealer', 'spec', 'msrp']) {
     assert.equal(create.includes(word), false, word);
   }
+});
+
+const MINUTE = Date.parse('2026-12-13T00:00:00.000Z');
+
+function savedRow(userId: string, index: number, listingId?: string): SavedCarRow {
+  return {
+    userId,
+    listingId: listingId ?? `mc-${String(index).padStart(4, '0')}`,
+    vin: null,
+    savedAt: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+    movedToDealId: null,
+  };
+}
+
+test('the saved-car list keeps the newest 50 and does not live-read the rest', async () => {
+  assert.equal(SAVED_CAR_LIST_CAP, 50);
+  const store = readFileSync(join(HERE, 'saved-car-store.ts'), 'utf8');
+  const listQuery = store.slice(store.indexOf('async list'), store.indexOf('async find'));
+  assert.match(listQuery, /\.order\('saved_at', \{ ascending: false \}\)/);
+  assert.match(listQuery, /\.limit\(SAVED_CAR_LIST_CAP\)/);
+  assert.equal(store.slice(store.indexOf('async find')).includes('.limit(SAVED_CAR_LIST_CAP)'), false);
+
+  const repo = memoryRepo();
+  for (let index = 0; index < SAVED_CAR_LIST_CAP + 5; index += 1) {
+    repo.rows.push(savedRow('shopper-1', index));
+  }
+  const lookedUp: string[] = [];
+  const listed = await listSavedCars('shopper-1', {
+    repo,
+    ownsDeal: async () => false,
+    lookup: async (listingId) => {
+      lookedUp.push(listingId);
+      return { ...liveDetail(), id: listingId };
+    },
+    now: new Date('2026-10-14T12:00:00.000Z'),
+  });
+
+  assert.equal(listed.length, SAVED_CAR_LIST_CAP + 5);
+  assert.equal(lookedUp.length, SAVED_CAR_LIST_CAP);
+  assert.equal(listed[0]?.listingId, 'mc-0054');
+  assert.equal(listed[0]?.listing?.id, 'mc-0054');
+  assert.equal(listed[SAVED_CAR_LIST_CAP - 1]?.listingId, 'mc-0005');
+  assert.equal(listed[SAVED_CAR_LIST_CAP]?.listingId, 'mc-0004');
+  assert.equal(listed[SAVED_CAR_LIST_CAP]?.listing, null);
+  assert.equal(listed[listed.length - 1]?.listing, null);
+  assert.equal(lookedUp.includes('mc-0004'), false);
+  assert.equal(lookedUp.includes('mc-0000'), false);
+  assert.equal(new Set(lookedUp).size, SAVED_CAR_LIST_CAP);
+});
+
+test('live listing lookups never exceed five at once', async () => {
+  assert.equal(SAVED_CAR_LOOKUP_CONCURRENCY, 5);
+  const repo = memoryRepo();
+  for (let index = 0; index < 12; index += 1) repo.rows.push(savedRow('shopper-1', index));
+
+  let inFlight = 0;
+  let peak = 0;
+  let started = 0;
+  const waiting: Array<() => void> = [];
+  let notify: (() => void) | null = null;
+  const signal = () => {
+    const current = notify;
+    notify = null;
+    current?.();
+  };
+  const waitForWaiter = () => {
+    if (waiting.length > 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      notify = resolve;
+    });
+  };
+
+  const listed = listSavedCars('shopper-1', {
+    repo,
+    ownsDeal: async () => false,
+    lookup: () => {
+      inFlight += 1;
+      started += 1;
+      peak = Math.max(peak, inFlight);
+      return new Promise((resolve) => {
+        waiting.push(() => {
+          inFlight -= 1;
+          resolve(liveDetail());
+        });
+        signal();
+      });
+    },
+    now: new Date('2026-10-14T12:00:00.000Z'),
+  });
+
+  await waitForWaiter();
+  assert.equal(started, SAVED_CAR_LOOKUP_CONCURRENCY);
+  assert.equal(inFlight, SAVED_CAR_LOOKUP_CONCURRENCY);
+  assert.equal(peak, SAVED_CAR_LOOKUP_CONCURRENCY);
+
+  waiting.shift()?.();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(started, SAVED_CAR_LOOKUP_CONCURRENCY + 1);
+  assert.equal(inFlight, SAVED_CAR_LOOKUP_CONCURRENCY);
+  assert.equal(peak, SAVED_CAR_LOOKUP_CONCURRENCY);
+
+  const finished = listed.then((cars) => {
+    signal();
+    return cars;
+  });
+  for (;;) {
+    const step = await Promise.race([
+      finished.then(() => 'done' as const),
+      waitForWaiter().then(() => 'more' as const),
+    ]);
+    if (step === 'done') break;
+    while (waiting.length > 0) waiting.shift()?.();
+  }
+
+  const cars = await finished;
+  assert.equal(cars.length, 12);
+  assert.equal(cars.every((car) => car.listing?.price === 52900), true);
+  assert.equal(started, 12);
+  assert.equal(peak, SAVED_CAR_LOOKUP_CONCURRENCY);
+  assert.equal(inFlight, 0);
+});
+
+test('a failed or empty live listing is null and the other saved cars still load', async () => {
+  const repo = memoryRepo();
+  for (const [index, listingId] of ['missing', 'broken', 'thin', 'ok-car'].entries()) {
+    repo.rows.push(savedRow('shopper-1', index, listingId));
+  }
+  const calls: string[] = [];
+  const listed = await listSavedCars('shopper-1', {
+    repo,
+    ownsDeal: async () => false,
+    lookup: async (listingId) => {
+      calls.push(listingId);
+      if (listingId === 'missing') return null;
+      if (listingId === 'broken') throw new Error('upstream down');
+      if (listingId === 'thin') return { id: 'thin' };
+      return liveDetail();
+    },
+    now: new Date('2026-10-14T12:00:00.000Z'),
+  });
+
+  const byId = new Map(listed.map((car) => [car.listingId, car]));
+  assert.equal(listed.length, 4);
+  assert.deepEqual(calls.sort(), ['broken', 'missing', 'ok-car', 'thin']);
+  assert.equal(byId.get('missing')?.listing, null);
+  assert.equal(byId.get('broken')?.listing, null);
+  assert.equal(byId.get('thin')?.listing, null);
+  assert.equal(byId.get('ok-car')?.listingId, 'ok-car');
+  assert.equal(byId.get('ok-car')?.listing?.price, 52900);
+  assert.equal(byId.get('missing')?.userId, 'shopper-1');
+});
+
+test('listing detail is read again on the next list and is not cached', async () => {
+  const repo = memoryRepo();
+  repo.rows.push(savedRow('shopper-1', 1));
+  let calls = 0;
+  const deps = {
+    repo,
+    ownsDeal: async () => false,
+    lookup: async () => {
+      calls += 1;
+      return liveDetail();
+    },
+    now: new Date('2026-10-14T12:00:00.000Z'),
+  };
+  await listSavedCars('shopper-1', deps);
+  await listSavedCars('shopper-1', deps);
+  assert.equal(calls, 2);
+
+  const source = readFileSync(join(HERE, 'saved-cars.ts'), 'utf8');
+  const route = readFileSync(join(HERE, '../../app/api/consumer/saved-cars/route.ts'), 'utf8');
+  assert.equal(source.includes('cache.set'), false);
+  assert.equal(source.includes('new Map'), false);
+  assert.match(route, /getVehicleDetailMcp\(listingId, vin \?\? undefined\)/);
+  assert.equal(route.includes('cache.set'), false);
+});
+
+test('a heart save still looks up one car and does not spend a key', async () => {
+  const repo = memoryRepo();
+  for (let index = 0; index < 60; index += 1) repo.rows.push(savedRow('shopper-1', index));
+  let calls = 0;
+  const saved = await saveSavedCar('shopper-1', {
+    listingId: 'mc-new-heart',
+    vin: '1GNSKCKD5RR123456',
+  }, {
+    repo,
+    ownsDeal: async () => false,
+    lookup: async (listingId) => {
+      calls += 1;
+      assert.equal(listingId, 'mc-new-heart');
+      return liveDetail();
+    },
+    now: new Date('2026-12-01T00:00:00.000Z'),
+  });
+  assert.equal(calls, 1);
+  assert.equal(saved.listing?.price, 52900);
+  assert.equal(repo.rows.length, 61);
+
+  const route = readFileSync(join(HERE, '../../app/api/consumer/saved-cars/route.ts'), 'utf8');
+  const post = route.slice(route.indexOf('export async function POST'));
+  assert.match(post, /saveSavedCar\(/);
+  assert.equal(post.includes('readSavedCarList'), false);
+  assert.equal(post.includes('enforceSavedCarListLimit'), false);
+  assert.equal(post.includes('takeDurableLimits'), false);
+  assert.equal(post.includes('unlockMarketAndSave'), false);
+  assert.equal(post.includes('spendMarketSaveKey'), false);
+  assert.equal(post.includes('consumeCredit'), false);
+});
+
+test('a tight saved-car refresh is 429 before any listing lookup', async () => {
+  assert.equal(SAVED_CAR_LIST_PER_MINUTE, 10);
+  assert.equal(SAVED_CAR_LIST_PER_DAY, 200);
+  const windows = savedCarListLimitWindows('shopper-1');
+  assert.equal(windows[0]?.limit, SAVED_CAR_LIST_PER_MINUTE);
+  assert.equal(windows[0]?.windowMs, DISCOVER_MINUTE_MS);
+  assert.equal(windows[1]?.limit, SAVED_CAR_LIST_PER_DAY);
+  assert.equal(windows[1]?.windowMs, 86_400_000);
+  for (const window of windows) {
+    assert.equal(window.bucket.length >= 8 && window.bucket.length <= 180, true);
+  }
+  assert.notEqual(windows[0]?.bucket, windows[1]?.bucket);
+  assert.notEqual(
+    savedCarListLimitWindows('shopper-1')[0]?.bucket,
+    savedCarListLimitWindows('shopper-2')[0]?.bucket,
+  );
+
+  const store = new MemoryRateLimitStore();
+  const repo = memoryRepo();
+  repo.rows.push(savedRow('shopper-1', 1));
+  repo.rows.push(savedRow('shopper-2', 2));
+  let lookups = 0;
+  let lists = 0;
+  const originalList = repo.list.bind(repo);
+  repo.list = async (userId) => {
+    lists += 1;
+    return originalList(userId);
+  };
+  const deps = {
+    repo,
+    ownsDeal: async () => false,
+    lookup: async () => {
+      lookups += 1;
+      return liveDetail();
+    },
+    now: new Date(MINUTE),
+  };
+  const limits = { store, nowMs: MINUTE, env: { NODE_ENV: 'test' } as NodeJS.ProcessEnv };
+
+  for (let index = 0; index < SAVED_CAR_LIST_PER_MINUTE; index += 1) {
+    const cars = await readSavedCarList('shopper-1', deps, limits);
+    assert.equal(cars.length, 1);
+  }
+  await assert.rejects(
+    () => readSavedCarList('shopper-1', deps, limits),
+    (error: unknown) => error instanceof ShopperDealError
+      && error.status === 429
+      && error.code === 'rate_limited'
+      && error.message === SAVED_CAR_LIST_MINUTE_COPY,
+  );
+  assert.equal(lookups, SAVED_CAR_LIST_PER_MINUTE);
+  assert.equal(lists, SAVED_CAR_LIST_PER_MINUTE);
+
+  const other = await readSavedCarList('shopper-2', deps, limits);
+  assert.equal(other.length, 1);
+  assert.equal(other[0]?.listing?.price, 52900);
+  assert.equal(lookups, SAVED_CAR_LIST_PER_MINUTE + 1);
+
+  const later = await readSavedCarList('shopper-1', deps, {
+    store,
+    nowMs: MINUTE + DISCOVER_MINUTE_MS,
+    env: limits.env,
+  });
+  assert.equal(later.length, 1);
+});
+
+test('the saved-car day cap returns 429 and does not read another listing', async () => {
+  const store = new MemoryRateLimitStore();
+  const repo = memoryRepo();
+  repo.rows.push(savedRow('shopper-1', 1));
+  let lookups = 0;
+  const deps = {
+    repo,
+    ownsDeal: async () => false,
+    lookup: async () => {
+      lookups += 1;
+      return null;
+    },
+    now: new Date(MINUTE),
+  };
+  const minutes = Math.ceil(SAVED_CAR_LIST_PER_DAY / SAVED_CAR_LIST_PER_MINUTE);
+  for (let minute = 0; minute < minutes; minute += 1) {
+    const slots = Math.min(
+      SAVED_CAR_LIST_PER_MINUTE,
+      SAVED_CAR_LIST_PER_DAY - minute * SAVED_CAR_LIST_PER_MINUTE,
+    );
+    for (let slot = 0; slot < slots; slot += 1) {
+      await readSavedCarList('shopper-1', deps, {
+        store,
+        nowMs: MINUTE + minute * DISCOVER_MINUTE_MS,
+      });
+    }
+  }
+  assert.equal(lookups, SAVED_CAR_LIST_PER_DAY);
+  await assert.rejects(
+    () => readSavedCarList('shopper-1', deps, {
+      store,
+      nowMs: MINUTE + minutes * DISCOVER_MINUTE_MS,
+    }),
+    (error: unknown) => error instanceof ShopperDealError
+      && error.status === 429
+      && error.code === 'rate_limited'
+      && error.message === SAVED_CAR_LIST_DAY_COPY,
+  );
+  assert.equal(lookups, SAVED_CAR_LIST_PER_DAY);
+});
+
+test('a down saved-car limiter does not call MarketCheck', async () => {
+  let lookups = 0;
+  await assert.rejects(
+    () => readSavedCarList('shopper-1', {
+      repo: memoryRepo(),
+      ownsDeal: async () => false,
+      lookup: async () => {
+        lookups += 1;
+        return liveDetail();
+      },
+      now: new Date(MINUTE),
+    }, {
+      nowMs: MINUTE,
+      store: {
+        async hit() {
+          throw new Error('db down');
+        },
+      },
+    }),
+    (error: unknown) => error instanceof ShopperDealError
+      && error.status === 503
+      && error.code === 'rate_limit_unavailable'
+      && error.message === SAVED_CAR_LIST_UNAVAILABLE_COPY,
+  );
+  assert.equal(lookups, 0);
+});
+
+test('GET /api/consumer/saved-cars is private and not stored', async () => {
+  const ok = shopperPrivateJson({ success: true, data: [] });
+  assert.equal(ok.headers.get('cache-control'), 'private, no-store');
+  const limited = shopperPrivateError(
+    new ShopperDealError(SAVED_CAR_LIST_MINUTE_COPY, 429, 'rate_limited'),
+  );
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('cache-control'), 'private, no-store');
+
+  const response = await getSavedCars(
+    new Request('https://shop.example/api/consumer/saved-cars') as never,
+  );
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get('cache-control'), 'private, no-store');
+
+  const route = readFileSync(join(HERE, '../../app/api/consumer/saved-cars/route.ts'), 'utf8');
+  const get = route.slice(route.indexOf('export async function GET'), route.indexOf('export async function POST'));
+  assert.match(get, /requireShopperAuth\(/);
+  assert.match(get, /readSavedCarList\(/);
+  assert.match(get, /shopperPrivateJson\(payload\)/);
+  assert.match(get, /shopperPrivateError\(error\)/);
+  assert.ok(get.indexOf('requireShopperAuth(') < get.indexOf('readSavedCarList('));
+
+  const reader = readFileSync(join(HERE, 'saved-car-rate-limit.ts'), 'utf8');
+  const read = reader.slice(reader.indexOf('export async function readSavedCarList'));
+  assert.ok(read.indexOf('enforceSavedCarListLimit') < read.indexOf('listSavedCars'));
+  assert.equal(read.includes('cache.set'), false);
 });

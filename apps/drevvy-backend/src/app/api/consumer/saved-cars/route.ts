@@ -3,10 +3,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withMarketCheckContext } from '@/lib/marketcheck/context';
 import { getVehicleDetailMcp } from '@/lib/marketcheck/mcp-adapter';
 import { payloadContainsSecret } from '@/lib/marketcheck/secrets';
-import { shopperDealErrorResponse } from '@/lib/shopper/deals';
+import { shopperDealErrorResponse, shopperPrivateError, shopperPrivateJson } from '@/lib/shopper/deals';
 import { readRequestJson } from '@/lib/shopper/deal-actions';
+import { readSavedCarList } from '@/lib/shopper/saved-car-rate-limit';
 import { shopperOwnsDeal, supabaseSavedCarRepository } from '@/lib/shopper/saved-car-store';
-import { listSavedCars, saveSavedCar, type ListingLookup } from '@/lib/shopper/saved-cars';
+import { saveSavedCar, type ListingLookup } from '@/lib/shopper/saved-cars';
 import { requireShopperAuth } from '@/lib/shopper/session';
 
 /**
@@ -15,7 +16,12 @@ import { requireShopperAuth } from '@/lib/shopper/session';
  *
  * Shopper session required. The row stores listing id, VIN, saved time, and
  * an optional deal id. Price, photos, dealer, and specs are fetched live and
- * returned on `listing`. They are not written to saved_cars.
+ * returned on `listing`. They are not written to saved_cars and listing
+ * detail is not cached.
+ *
+ * GET reads the newest 50. At most five listing reads run at once. A row
+ * past that cap comes back with listing: null and does not call MarketCheck.
+ * A per-shopper limit refuses a tight refresh loop before those reads.
  *
  * Create body: { "listingId": "mc-listing-1", "vin": "1GNSKCKD5RR123456", "movedToDealId": null }
  * A heart save does not spend a key. Market details plus save is
@@ -29,19 +35,19 @@ export async function GET(request: NextRequest) {
     const auth = await requireShopperAuth(request);
     const data = await withMarketCheckContext(
       { origin: request.nextUrl.origin, subject: auth.userId },
-      () => listSavedCars(auth.userId, deps()),
+      () => readSavedCarList(auth.userId, deps()),
     );
     const payload = { success: true, data };
     if (payloadContainsSecret(payload)) {
       console.error(JSON.stringify({ event: 'marketcheck_secret_blocked', surface: 'saved_cars' }));
-      return NextResponse.json(
+      return shopperPrivateJson(
         { success: false, error: { code: 'INTERNAL_ERROR', message: 'Could not load saved cars.' } },
-        { status: 500 },
+        500,
       );
     }
-    return NextResponse.json(payload);
+    return shopperPrivateJson(payload);
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return shopperPrivateError(error);
   }
 }
 
