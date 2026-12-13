@@ -9,7 +9,10 @@ import {
   createMemoryMarketLookupGuard,
   durableMarketLookupGuard,
   hashShopperIp,
+  MARKET_SHOPPER_MISS_MS,
   marketLookupFailsClosed,
+  PROCESS_SHOPPER_MISS_MAX,
+  processShopperMissCountForTests,
   resetMarketIpPepperWarningForTests,
   resetProcessShopperMissesForTests,
   shopperClientIp,
@@ -201,6 +204,58 @@ test('a limiter error stays closed and a short miss does not call it again', asy
   const again = await guard.claim({ userId: 'shopper', ipHash: 'h', listingId: 'listing-1', now: 2_000 });
   assert.equal(again.action, 'cached_miss');
   assert.equal(again.hold, false);
+  assert.deepEqual(calls, []);
+  resetProcessShopperMissesForTests();
+});
+
+test('process shopper misses expire and evict the oldest past the max size', async () => {
+  resetProcessShopperMissesForTests();
+  const calls: string[] = [];
+  const guard = durableMarketLookupGuard({
+    rpc: async (name: string) => {
+      calls.push(name);
+      return { data: [{ action: 'proceed', scope: null, hold: false }], error: null };
+    },
+  } as never, { failClosed: true });
+  const now = 1_700_000_000_000;
+  await guard.rememberShopperMiss?.('shopper', 'old-a', now);
+  await guard.rememberShopperMiss?.('shopper', 'old-b', now);
+  assert.equal(processShopperMissCountForTests(), 2);
+  await guard.rememberShopperMiss?.('shopper', 'fresh', now + MARKET_SHOPPER_MISS_MS);
+  assert.equal(processShopperMissCountForTests(), 1);
+  const expired = await guard.claim({
+    userId: 'shopper',
+    ipHash: 'h',
+    listingId: 'old-a',
+    now: now + MARKET_SHOPPER_MISS_MS,
+  });
+  assert.equal(expired.action, 'proceed');
+  assert.deepEqual(calls, ['claim_market_save_lookup']);
+
+  resetProcessShopperMissesForTests();
+  calls.length = 0;
+  for (let index = 0; index < PROCESS_SHOPPER_MISS_MAX; index += 1) {
+    await guard.rememberShopperMiss?.('shopper', `miss-${index}`, now);
+  }
+  assert.equal(processShopperMissCountForTests(), PROCESS_SHOPPER_MISS_MAX);
+  await guard.rememberShopperMiss?.('shopper', 'miss-extra', now);
+  assert.equal(processShopperMissCountForTests(), PROCESS_SHOPPER_MISS_MAX);
+  const evicted = await guard.claim({
+    userId: 'shopper',
+    ipHash: 'h',
+    listingId: 'miss-0',
+    now,
+  });
+  assert.equal(evicted.action, 'proceed');
+  assert.equal(calls.length, 1);
+  calls.length = 0;
+  const kept = await guard.claim({
+    userId: 'shopper',
+    ipHash: 'h',
+    listingId: 'miss-extra',
+    now,
+  });
+  assert.equal(kept.action, 'cached_miss');
   assert.deepEqual(calls, []);
   resetProcessShopperMissesForTests();
 });

@@ -4,18 +4,21 @@ import test from 'node:test';
 
 import type { FairPriceComp } from '@/lib/marketcheck/price';
 
-import { MarketCheckUpstreamError } from '@/lib/marketcheck/mcp-client';
+import { MarketCheckUpstreamError, McpRateLimitError } from '@/lib/marketcheck/mcp-client';
 import { FAIR_PRICE_GLOBAL_DAILY_CAP, resetFairPriceGuardsForTests, tryConsumeFairPriceCall } from '@/lib/marketcheck/price';
 
-import { marketIntelHasValue, toStoredMarketIntel } from './market-intel';
+import { loadShopperMarketIntel, marketIntelHasValue, toStoredMarketIntel } from './market-intel';
 import {
   FAIR_BAND,
   HIGH_BAND,
   MARKET_INTEL_CALL_BUDGET,
+  MARKET_INTEL_PARTIAL_MS,
   MIN_SHOW,
+  UNLOCK_PARTIALS_MAX,
   buildMarketIntelV1,
   loadMarketIntelV1,
   resetMarketIntelUnlockCacheForTests,
+  unlockPartialCacheSizeForTests,
   type IntelInputs,
   type Subject,
 } from './market-intel-v1';
@@ -424,6 +427,266 @@ test('a 402 is a retry, not an empty quote', async () => {
     assert.equal(result.upstreamRetry, true);
     assert.equal(result.definitiveEmpty, false);
     assert.equal(result.card, null);
+  } finally {
+    resetMarketIntelUnlockCacheForTests();
+    if (previous === undefined) delete process.env.FAIR_PRICE_SPEND_ENABLED;
+    else process.env.FAIR_PRICE_SPEND_ENABLED = previous;
+  }
+});
+
+test('a 429, a 402, and a timeout log the endpoint and stay retryable', async () => {
+  const previous = process.env.FAIR_PRICE_SPEND_ENABLED;
+  process.env.FAIR_PRICE_SPEND_ENABLED = 'true';
+  resetMarketIntelUnlockCacheForTests();
+  const errors: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    errors.push(args.map(String).join(' '));
+  };
+  const listing = {
+    id: 'retry-402',
+    vin: '1C4HJXDG5LW123456',
+    price: 26724,
+    miles: 83609,
+    inventory_type: 'used',
+    build: { year: 2020, make: 'Jeep', model: 'Wrangler' },
+    dealer: { zip: '28202' },
+  };
+  try {
+    const limited = await loadMarketIntelV1({
+      listingId: 'retry-429',
+      get: (async () => {
+        throw new McpRateLimitError();
+      }) as never,
+      loadPrice: async () => {
+        throw new Error('should not price');
+      },
+    });
+    assert.equal(limited.upstreamRetry, true);
+    assert.equal(limited.card, null);
+    const rate = JSON.parse(errors.find((line) => line.includes('market_intel_upstream_retry')) ?? '{}') as {
+      endpoint?: string;
+      status?: number;
+      reason?: string;
+    };
+    assert.equal(rate.endpoint, 'listing_detail');
+    assert.equal(rate.status, 429);
+    assert.equal(rate.reason, 'rate_limit');
+    assert.equal(errors.join('\n').includes('1C4HJXDG5LW123456'), false);
+
+    errors.length = 0;
+    const quota = await loadMarketIntelV1({
+      listingId: 'retry-402',
+      get: (async (path: string) => {
+        if (path.startsWith('listing/')) return listing;
+        throw new Error(`unexpected ${path}`);
+      }) as never,
+      loadPrice: async () => {
+        throw new MarketCheckUpstreamError('quota', 402);
+      },
+    });
+    assert.equal(quota.upstreamRetry, true);
+    assert.equal(quota.definitiveEmpty, false);
+    const priced = JSON.parse(errors.find((line) => line.includes('market_intel_upstream_retry')) ?? '{}') as {
+      endpoint?: string;
+      status?: number;
+      reason?: string;
+    };
+    assert.equal(priced.endpoint, 'fair_price');
+    assert.equal(priced.status, 402);
+    assert.equal(priced.reason, 'quota');
+
+    errors.length = 0;
+    const timedOut = await loadMarketIntelV1({
+      listingId: 'retry-timeout',
+      get: (async () => {
+        throw new MarketCheckUpstreamError('MarketCheck listing_detail timed out', null, 'timeout');
+      }) as never,
+    });
+    assert.equal(timedOut.upstreamRetry, true);
+    const timeout = JSON.parse(errors.find((line) => line.includes('market_intel_upstream_retry')) ?? '{}') as {
+      endpoint?: string;
+      status?: number | null;
+      reason?: string;
+    };
+    assert.equal(timeout.endpoint, 'listing_detail');
+    assert.equal(timeout.status, null);
+    assert.equal(timeout.reason, 'timeout');
+    assert.equal(errors.join('\n').includes('api_key'), false);
+  } finally {
+    console.error = original;
+    resetMarketIntelUnlockCacheForTests();
+    if (previous === undefined) delete process.env.FAIR_PRICE_SPEND_ENABLED;
+    else process.env.FAIR_PRICE_SPEND_ENABLED = previous;
+  }
+});
+
+test('optional enrichment 429, 402, and timeout keep the paid fair price', async () => {
+  const previous = process.env.FAIR_PRICE_SPEND_ENABLED;
+  process.env.FAIR_PRICE_SPEND_ENABLED = 'true';
+  resetMarketIntelUnlockCacheForTests();
+  const warnings: string[] = [];
+  const errors: string[] = [];
+  const originalWarn = console.warn;
+  const originalError = console.error;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  console.error = (...args: unknown[]) => {
+    errors.push(args.map(String).join(' '));
+  };
+  const calls: string[] = [];
+  try {
+    const result = await loadMarketIntelV1({
+      listingId: 'mc-jeep-1',
+      get: (async (path: string, _params: unknown, endpoint: string) => {
+        calls.push(endpoint);
+        if (endpoint === 'car_history') throw new McpRateLimitError();
+        if (endpoint === 'mds') throw new MarketCheckUpstreamError('quota', 402);
+        if (endpoint === 'search_recents') {
+          throw new MarketCheckUpstreamError('MarketCheck search_recents timed out', null, 'timeout');
+        }
+        if (path.startsWith('listing/')) {
+          return {
+            id: 'mc-jeep-1',
+            vin: '1C4HJXDG5LW123456',
+            price: 26724,
+            miles: 83609,
+            inventory_type: 'used',
+            build: { year: 2020, make: 'Jeep', model: 'Wrangler', trim: 'Limited' },
+            dealer: { zip: '28202', latitude: 35.22, longitude: -80.84 },
+          };
+        }
+        return { num_found: 0, listings: [] };
+      }) as never,
+      loadPrice: async () => ({
+        price: 25151,
+        fromCache: false,
+        msrp: 51875,
+        comparables: JEEP_PRICES.map((price, index) => comp(`c${index}`, price, 80000)),
+      }),
+    });
+    assert.equal(result.upstreamRetry, false);
+    assert.equal(result.card?.fairPrice, 25151);
+    assert.equal(result.card?.lines.some((line) => line.key === 'deal_score' && line.shown), true);
+    assert.equal(calls.includes('car_history'), true);
+    assert.equal(calls.includes('mds'), true);
+    assert.equal(calls.includes('search_recents'), true);
+    const degraded = warnings.filter((line) => line.includes('market_intel_enrichment_degraded'));
+    assert.equal(degraded.length, 3);
+    assert.equal(degraded.some((line) => line.includes('"endpoint":"car_history"') && line.includes('"status":429')), true);
+    assert.equal(degraded.some((line) => line.includes('"endpoint":"mds"') && line.includes('"status":402')), true);
+    assert.equal(degraded.some((line) => line.includes('"endpoint":"search_recents"') && line.includes('"reason":"timeout"')), true);
+    assert.equal(errors.some((line) => line.includes('market_intel_upstream_retry')), false);
+    const joined = warnings.join('\n');
+    assert.equal(joined.includes('1C4HJXDG5LW123456'), false);
+    assert.equal(joined.includes('25151'), false);
+  } finally {
+    console.warn = originalWarn;
+    console.error = originalError;
+    resetMarketIntelUnlockCacheForTests();
+    if (previous === undefined) delete process.env.FAIR_PRICE_SPEND_ENABLED;
+    else process.env.FAIR_PRICE_SPEND_ENABLED = previous;
+  }
+});
+
+test('a shopper miss without a card is logged, and an upstream retry is flagged', async () => {
+  const previous = process.env.FAIR_PRICE_SPEND_ENABLED;
+  process.env.FAIR_PRICE_SPEND_ENABLED = 'true';
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  const listingId = '1C4HJXDG5LW123456-listing';
+  try {
+    const empty = await loadShopperMarketIntel({
+      listingId,
+      vin: null,
+      profileZip: null,
+      loadV1: async () => ({ card: null, definitiveEmpty: true, upstreamRetry: false }),
+    });
+    assert.equal(empty.intel, null);
+    assert.equal(empty.shopperMiss, true);
+    assert.equal(empty.upstreamRetry, false);
+    const miss = warnings.join('\n');
+    assert.match(miss, /"event":"market_intel_miss"/);
+    assert.match(miss, /"reason":"no_card"/);
+    assert.equal(miss.includes(listingId), false);
+    assert.equal(miss.includes('1C4HJXDG5LW123456'), false);
+
+    warnings.length = 0;
+    const retry = await loadShopperMarketIntel({
+      listingId,
+      vin: null,
+      profileZip: null,
+      loadV1: async () => ({ card: null, definitiveEmpty: false, upstreamRetry: true }),
+    });
+    assert.equal(retry.upstreamRetry, true);
+    assert.equal(retry.cacheableMiss, false);
+    assert.equal(retry.shopperMiss, false);
+    assert.match(warnings.join('\n'), /"reason":"upstream_retry"/);
+  } finally {
+    console.warn = original;
+    if (previous === undefined) delete process.env.FAIR_PRICE_SPEND_ENABLED;
+    else process.env.FAIR_PRICE_SPEND_ENABLED = previous;
+  }
+});
+
+test('unlock partials expire and evict the oldest past the max size', async () => {
+  const previous = process.env.FAIR_PRICE_SPEND_ENABLED;
+  process.env.FAIR_PRICE_SPEND_ENABLED = 'true';
+  resetMarketIntelUnlockCacheForTests();
+  const calls: string[] = [];
+  const get = (async (path: string) => {
+    calls.push(path);
+    return null;
+  }) as never;
+  const now = 1_700_000_000_000;
+  try {
+    await loadMarketIntelV1({ listingId: 'ttl-a', nowMs: now, get, loadPrice: async () => null });
+    await loadMarketIntelV1({ listingId: 'ttl-b', nowMs: now, get, loadPrice: async () => null });
+    assert.equal(unlockPartialCacheSizeForTests(), 2);
+    calls.length = 0;
+    await loadMarketIntelV1({
+      listingId: 'ttl-c',
+      nowMs: now + MARKET_INTEL_PARTIAL_MS + 1,
+      get,
+      loadPrice: async () => null,
+    });
+    assert.equal(unlockPartialCacheSizeForTests(), 1);
+    await loadMarketIntelV1({
+      listingId: 'ttl-a',
+      nowMs: now + MARKET_INTEL_PARTIAL_MS + 1,
+      get,
+      loadPrice: async () => null,
+    });
+    assert.equal(calls.some((path) => path.includes('ttl-a')), true);
+
+    resetMarketIntelUnlockCacheForTests();
+    calls.length = 0;
+    for (let index = 0; index < UNLOCK_PARTIALS_MAX; index += 1) {
+      await loadMarketIntelV1({
+        listingId: `cap-${index}`,
+        nowMs: now,
+        get,
+        loadPrice: async () => null,
+      });
+    }
+    assert.equal(unlockPartialCacheSizeForTests(), UNLOCK_PARTIALS_MAX);
+    await loadMarketIntelV1({
+      listingId: 'cap-extra',
+      nowMs: now,
+      get,
+      loadPrice: async () => null,
+    });
+    assert.equal(unlockPartialCacheSizeForTests(), UNLOCK_PARTIALS_MAX);
+    const before = calls.length;
+    await loadMarketIntelV1({ listingId: 'cap-0', nowMs: now, get, loadPrice: async () => null });
+    assert.ok(calls.length > before);
+    const cachedCalls = calls.length;
+    await loadMarketIntelV1({ listingId: 'cap-extra', nowMs: now, get, loadPrice: async () => null });
+    assert.equal(calls.length, cachedCalls);
   } finally {
     resetMarketIntelUnlockCacheForTests();
     if (previous === undefined) delete process.env.FAIR_PRICE_SPEND_ENABLED;

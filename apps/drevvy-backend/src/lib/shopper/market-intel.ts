@@ -3,7 +3,12 @@ import { createHash } from 'node:crypto';
 import { callMcpTool, MarketCheckUpstreamError, McpQuotaError, McpRateLimitError } from '@/lib/marketcheck/mcp-client';
 import { FairPriceCappedError, fairPriceSpendEnabled, loadFairPriceIfAllowed } from '@/lib/marketcheck/price';
 import { containsSecret, redactSecrets } from '@/lib/marketcheck/secrets';
-import { loadMarketIntelV1, type MarketIntelV1 } from '@/lib/shopper/market-intel-v1';
+import {
+  loadMarketIntelV1,
+  logMarketIntelUpstreamRetry,
+  type MarketIntelV1,
+  type MarketIntelV1Result,
+} from '@/lib/shopper/market-intel-v1';
 import {
   getVehicleDetailMcp,
   searchActiveCarsMcp,
@@ -206,6 +211,11 @@ export type MarketIntelLookup = {
   cacheableMiss?: boolean;
   /** True when this shopper should not pay for the same empty quote again soon. */
   shopperMiss?: boolean;
+  /**
+   * True for a 402, a 429, or a timeout. The lookup guard remembers it for
+   * this shopper. It is not an empty quote.
+   */
+  upstreamRetry?: boolean;
 };
 
 export function asMarketIntelLookup(
@@ -220,6 +230,7 @@ export function asMarketIntelLookup(
       returnedListingId: typeof lookup.returnedListingId === 'string' ? lookup.returnedListingId : null,
       cacheableMiss: lookup.cacheableMiss,
       shopperMiss: lookup.shopperMiss === true,
+      upstreamRetry: lookup.upstreamRetry === true,
     };
   }
   if (value && typeof value === 'object' && (value as MarketIntel).source === 'marketcheck') {
@@ -537,6 +548,21 @@ function listingIdHash(listingId: string): string {
   return createHash('sha256').update(listingId).digest('hex').slice(0, 12);
 }
 
+function logShopperMarketMiss(input: {
+  listingId: string;
+  reason: 'upstream_retry' | 'no_card' | 'listing_mismatch' | 'spend_capped';
+  definitiveEmpty: boolean;
+  upstreamRetry: boolean;
+}): void {
+  console.warn(JSON.stringify({
+    event: 'market_intel_miss',
+    reason: input.reason,
+    definitiveEmpty: input.definitiveEmpty,
+    upstreamRetry: input.upstreamRetry,
+    listingIdHash: listingIdHash(input.listingId),
+  }));
+}
+
 function compSourceFromRule(rule: string | null): 'live' | 'price' | null {
   if (rule?.startsWith('live search')) return 'live';
   if (rule?.startsWith('price comps')) return 'price';
@@ -663,27 +689,54 @@ export async function loadShopperMarketIntel(input: {
   vin: string | null;
   profileZip: string | null;
   userId?: string | null;
+  /** Tests only. Shopper calls use loadMarketIntelV1. */
+  loadV1?: (input: {
+    listingId: string;
+    userId?: string | null;
+    profileZip?: string | null;
+  }) => Promise<MarketIntelV1Result>;
 }): Promise<MarketIntelLookup> {
   if (!fairPriceSpendEnabled()) {
     return { intel: null, listingFound: false, returnedListingId: null, cacheableMiss: false, shopperMiss: false };
   }
   try {
-    const loaded = await loadMarketIntelV1({
+    const loadV1 = input.loadV1 ?? loadMarketIntelV1;
+    const loaded = await loadV1({
       listingId: input.listingId,
       userId: input.userId,
       profileZip: input.profileZip,
     });
     if (loaded.upstreamRetry) {
-      return { intel: null, listingFound: false, returnedListingId: null, cacheableMiss: false, shopperMiss: false };
+      logShopperMarketMiss({
+        listingId: input.listingId,
+        reason: 'upstream_retry',
+        definitiveEmpty: false,
+        upstreamRetry: true,
+      });
+      return {
+        intel: null,
+        listingFound: false,
+        returnedListingId: null,
+        cacheableMiss: false,
+        shopperMiss: false,
+        upstreamRetry: true,
+      };
     }
     const card = loaded.card;
     if (!card || card.listingId !== input.listingId) {
+      logShopperMarketMiss({
+        listingId: input.listingId,
+        reason: card ? 'listing_mismatch' : 'no_card',
+        definitiveEmpty: loaded.definitiveEmpty,
+        upstreamRetry: false,
+      });
       return {
         intel: null,
         listingFound: card != null,
         returnedListingId: card?.listingId ?? null,
         cacheableMiss: loaded.definitiveEmpty,
         shopperMiss: loaded.definitiveEmpty,
+        upstreamRetry: false,
       };
     }
     const intel = toStoredMarketIntel(card);
@@ -705,7 +758,22 @@ export async function loadShopperMarketIntel(input: {
     };
   } catch (error) {
     if (error instanceof FairPriceCappedError || quoteRetry(error)) {
-      return { intel: null, listingFound: false, returnedListingId: null, cacheableMiss: false, shopperMiss: false };
+      const retry = quoteRetry(error);
+      if (retry) logMarketIntelUpstreamRetry(error);
+      logShopperMarketMiss({
+        listingId: input.listingId,
+        reason: retry ? 'upstream_retry' : 'spend_capped',
+        definitiveEmpty: false,
+        upstreamRetry: retry,
+      });
+      return {
+        intel: null,
+        listingFound: false,
+        returnedListingId: null,
+        cacheableMiss: false,
+        shopperMiss: false,
+        upstreamRetry: retry,
+      };
     }
     throw error;
   }

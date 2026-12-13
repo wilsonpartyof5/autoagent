@@ -153,6 +153,7 @@ export async function saveSavedCar(userId: string, body: unknown, deps: SavedCar
     movedToDealId: input.movedToDealId === undefined ? existing?.movedToDealId ?? null : input.movedToDealId,
   };
   const saved = await deps.repo.save(row);
+  if (existing) return { ...saved, listing: null };
   return withLiveListing(saved, deps.lookup);
 }
 

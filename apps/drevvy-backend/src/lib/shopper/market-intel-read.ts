@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 
+import { privateNoStore } from '@/lib/http/private-no-store';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { shopperDealErrorResponse, ShopperDealError, isShopperListingId } from '@/lib/shopper/deals';
 import { presentMarketIntel } from '@/lib/shopper/market-intel';
@@ -50,8 +51,8 @@ export async function handleMarketIntelGet(
     } catch (error) {
       if (!isMissingMarketSchema(error)) throw error;
     }
-    return NextResponse.json(marketIntelReadBody(listingId, row));
+    return privateNoStore(NextResponse.json(marketIntelReadBody(listingId, row)));
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return privateNoStore(shopperDealErrorResponse(error));
   }
 }

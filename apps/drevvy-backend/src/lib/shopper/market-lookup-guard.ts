@@ -24,6 +24,11 @@ export const MARKET_UPSTREAM_ATTEMPT_MS = 2 * 60 * 1000;
 export const MARKET_MISS_TTL_MS = 24 * 60 * 60 * 1000;
 /** A definitive empty quote stays with this shopper only, and only for a short while. */
 export const MARKET_SHOPPER_MISS_MS = 10 * 60 * 1000;
+/**
+ * Process-local shopper misses. Expired rows drop first, then the oldest,
+ * so a warm serverless instance cannot grow this map without a bound.
+ */
+export const PROCESS_SHOPPER_MISS_MAX = 2000;
 
 export type MarketLookupClaim = {
   action: 'proceed' | 'cached_miss' | 'rate_limited' | 'refund_cap' | 'unavailable';
@@ -151,8 +156,35 @@ export function resetProcessShopperMissesForTests(): void {
   processShopperMisses.clear();
 }
 
+export function processShopperMissCountForTests(): number {
+  return processShopperMisses.size;
+}
+
+function shopperMissKey(userId: string, listingId: string): string {
+  return `${userId}\n${listingId}`;
+}
+
+function sweepProcessShopperMisses(now: number): void {
+  for (const [key, at] of processShopperMisses) {
+    if (now - at >= MARKET_SHOPPER_MISS_MS) processShopperMisses.delete(key);
+  }
+}
+
+function rememberProcessShopperMiss(userId: string, listingId: string, now: number): void {
+  const key = shopperMissKey(userId, listingId);
+  sweepProcessShopperMisses(now);
+  processShopperMisses.delete(key);
+  processShopperMisses.set(key, now);
+  while (processShopperMisses.size > PROCESS_SHOPPER_MISS_MAX) {
+    const oldest = processShopperMisses.keys().next().value;
+    if (oldest === undefined) break;
+    processShopperMisses.delete(oldest);
+  }
+}
+
 function processShopperMissActive(userId: string, listingId: string, now: number): boolean {
-  const at = processShopperMisses.get(`${userId}\n${listingId}`);
+  sweepProcessShopperMisses(now);
+  const at = processShopperMisses.get(shopperMissKey(userId, listingId));
   return at != null && now - at < MARKET_SHOPPER_MISS_MS;
 }
 
@@ -254,7 +286,7 @@ export function durableMarketLookupGuard(
     },
     rememberMiss: (listingId) => rememberDurableMarketMiss(supabase, listingId),
     rememberShopperMiss: async (userId, listingId, now) => {
-      processShopperMisses.set(`${userId}\n${listingId}`, now);
+      rememberProcessShopperMiss(userId, listingId, now);
     },
     rememberUpstreamAttempt: (userId, listingId) => rememberDurableUpstreamAttempt(supabase, userId, listingId),
     releaseRefundSlot: (userId, listingId) => releaseDurableRefundSlot(supabase, userId, listingId),

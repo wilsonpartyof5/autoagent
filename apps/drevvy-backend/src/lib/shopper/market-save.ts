@@ -213,7 +213,9 @@ export async function unlockMarketAndSave(
   const intel = lookup.intel;
 
   if (!marketIntelHasValue(intel)) {
-    if (!lookupThrew && lookup.shopperMiss) {
+    if (lookup.upstreamRetry) {
+      await guard.rememberUpstreamAttempt(userId, input.listingId, now);
+    } else if (!lookupThrew && lookup.shopperMiss) {
       await guard.rememberShopperMiss?.(userId, input.listingId, now);
     } else if (!lookupThrew && sharedMissAllowed(input, lookup)) {
       await guard.rememberMiss(input.listingId, now);
