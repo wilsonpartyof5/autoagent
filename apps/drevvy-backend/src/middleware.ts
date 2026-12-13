@@ -11,11 +11,25 @@ function generateSessionId(): string {
   return `sess_${crypto.randomUUID()}`
 }
 
+function isIPv6Literal(value: string): boolean {
+  if (!value || value.includes('%') || value.includes('[') || value.includes(']')) return false
+  try {
+    const hostname = new URL(`http://[${value}]/`).hostname
+    return hostname.startsWith('[') && hostname.endsWith(']')
+  } catch {
+    return false
+  }
+}
+
 export function requestHostname(host: string): string {
   let trimmed = host.trim().toLowerCase()
   if (trimmed.startsWith('[')) {
     const end = trimmed.indexOf(']')
-    if (end > 1) trimmed = trimmed.slice(1, end)
+    const inner = end > 1 ? trimmed.slice(1, end) : ''
+    const rest = end > 1 ? trimmed.slice(end + 1) : null
+    if (rest !== null && (rest === '' || /^:\d+$/.test(rest)) && isIPv6Literal(inner)) {
+      trimmed = inner
+    }
   } else {
     trimmed = trimmed.replace(/:\d+$/, '')
   }

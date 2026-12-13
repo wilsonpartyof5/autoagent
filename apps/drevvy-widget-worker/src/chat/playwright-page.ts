@@ -1,7 +1,7 @@
-import type { Frame, Page, Route } from 'playwright';
+import type { Frame, Page, Route, WebSocketRoute } from 'playwright';
 
 import { detectLeadForms, LEAD_OPENER_PATTERNS } from '../forms/detect';
-import { assertNetworkTarget, assertPublicResolution, outboundUrlAllowed } from '../net/ssrf';
+import { assertNetworkTarget, assertPublicResolution, guardFetchPause, outboundUrlAllowed } from '../net/ssrf';
 import { isPrivateFieldHint, type OutreachFill } from '../forms/outreach';
 import type { FrameSnapshot } from '../widgets/evidence';
 import { asksForShopperContact, hasCaptchaChallenge, isContactField, isForbiddenContactSelector } from '../widgets/guards';
@@ -40,6 +40,7 @@ export async function launchChatBrowser(settleMs = 3_000): Promise<{ chatPage: C
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({
     userAgent: 'Mozilla/5.0 (compatible; DrevvyWidgetChat/0.1; +https://drevvy.com)',
+    serviceWorkers: 'block',
   });
   const page = await context.newPage();
   page.setDefaultTimeout(15_000);
@@ -78,22 +79,61 @@ export class PlaywrightChatPage implements ChatPage {
   }
 
   private installRequestGuard(): Promise<void> {
-    if (!this.guardReady) {
-      this.guardReady = this.page.route('**/*', (route) => this.guardRequest(route));
-    }
+    if (!this.guardReady) this.guardReady = this.installNetworkGuards();
     return this.guardReady;
   }
 
+  /**
+   * Playwright 1.49 continues HTTP redirect hops without calling page.route.
+   * Fetch the paused request with redirects disabled, then apply the same
+   * allow decision to the response before the browser can follow Location.
+   */
+  private async installNetworkGuards(): Promise<void> {
+    await this.page.routeWebSocket(/.*/, (ws) => {
+      void this.guardWebSocket(ws);
+    });
+    await this.page.route('**/*', (route) => this.guardRequest(route));
+  }
+
   private async guardRequest(route: Route): Promise<void> {
+    const current = route.request().url();
     try {
-      if (!(await outboundUrlAllowed(route.request().url()))) {
+      if ((await guardFetchPause({ request: { url: current } })) === 'fail') {
         await route.abort('blockedbyclient');
         return;
       }
-      await route.continue();
+      // The handshake has to stay in the browser. routeWebSocket applies the same host check.
+      if (route.request().resourceType() === 'websocket') {
+        await route.continue();
+        return;
+      }
+      const response = await route.fetch({ maxRedirects: 0 });
+      const responseHeaders = Object.entries(response.headers()).map(([name, value]) => ({ name, value }));
+      const decision = await guardFetchPause({
+        request: { url: current },
+        responseStatusCode: response.status(),
+        responseHeaders,
+      });
+      if (decision === 'fail') {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      await route.fulfill({ response });
     } catch {
       await route.abort('blockedbyclient').catch(() => undefined);
     }
+  }
+
+  private async guardWebSocket(ws: WebSocketRoute): Promise<void> {
+    try {
+      if (await outboundUrlAllowed(ws.url())) {
+        ws.connectToServer();
+        return;
+      }
+    } catch {
+      // A lookup failure is treated as a blocked socket.
+    }
+    await ws.close({ code: 1008, reason: 'blocked' }).catch(() => undefined);
   }
 
   httpStatus(): number | null {
