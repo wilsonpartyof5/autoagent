@@ -22,6 +22,45 @@ import {
 
 const publicLookup: HostLookup = async () => ['8.8.8.8'];
 
+describe('expanded non-global ranges', () => {
+  it('blocks multicast, site-local, Teredo, local NAT64, IETF, and benchmark ranges', () => {
+    const blocked: Array<[string, string]> = [
+      ['ff00::/8', 'ff00::1'],
+      ['ff00::/8', 'ff02::1'],
+      ['ff00::/8', 'ffff::1'],
+      ['fec0::/10', 'fec0::1'],
+      ['fec0::/10', 'feff::1'],
+      ['2001::/32', '2001::1'],
+      ['2001::/32', '2001:0:4136:e378:8000:63bf:3fff:fdd2'],
+      ['64:ff9b:1::/48', '64:ff9b:1::1'],
+      ['64:ff9b:1::/48', '64:ff9b:1:ffff::1'],
+      ['192.0.0.0/24', '192.0.0.0'],
+      ['192.0.0.0/24', '192.0.0.8'],
+      ['192.0.0.0/24', '192.0.0.255'],
+      ['198.18.0.0/15', '198.18.0.1'],
+      ['198.18.0.0/15', '198.19.255.254'],
+    ];
+    for (const [prefix, address] of blocked) {
+      assert.equal(isBlockedAddress(address), true, `${prefix} ${address}`);
+    }
+    const allowed: Array<[string, string]> = [
+      ['ff00::/8', 'fe00::1'],
+      ['fec0::/10', 'fbff::1'],
+      ['2001::/32', '2001:1::1'],
+      ['2001::/32', '2001:4860:4860::8888'],
+      ['64:ff9b:1::/48', '64:ff9b:2::1'],
+      ['64:ff9b::/96', '64:ff9b:2::8.8.8.8'],
+      ['192.0.0.0/24', '192.0.1.1'],
+      ['192.0.0.0/24', '192.0.2.1'],
+      ['198.18.0.0/15', '198.17.255.255'],
+      ['198.18.0.0/15', '198.20.0.1'],
+    ];
+    for (const [prefix, address] of allowed) {
+      assert.equal(isBlockedAddress(address), false, `${prefix} neighbor ${address}`);
+    }
+  });
+});
+
 describe('blocked addresses', () => {
   it('blocks loopback, private, link-local, CGNAT, ULA, and IPv4-mapped addresses', () => {
     const blocked = [
@@ -53,15 +92,44 @@ describe('blocked addresses', () => {
       '2002::1',
       '2002:c0a8:1::',
       '192.0.0.192',
+      '192.0.0.1',
+      '192.0.0.255',
+      '198.18.0.1',
+      '198.19.255.254',
       '224.0.0.1',
       '239.255.255.255',
       '240.0.0.1',
       '255.255.255.255',
+      'ff00::1',
+      'ff02::1',
+      'ffff::1',
+      'fec0::1',
+      'feff::1',
+      '2001::1',
+      '2001:0:1::1',
+      '64:ff9b:1::1',
+      '64:ff9b:1:ffff::1',
     ];
     for (const address of blocked) {
       assert.equal(isBlockedAddress(address), true, address);
     }
-    const allowed = ['8.8.8.8', '1.1.1.1', '172.15.0.1', '172.32.0.1', '100.63.255.255', '100.128.0.1', 'fec0::1', '2001:4860:4860::8888'];
+    const allowed = [
+      '8.8.8.8',
+      '1.1.1.1',
+      '172.15.0.1',
+      '172.32.0.1',
+      '100.63.255.255',
+      '100.128.0.1',
+      'fe00::1',
+      'fbff::1',
+      '2001:1::1',
+      '2001:4860:4860::8888',
+      '64:ff9b:2::1',
+      '192.0.1.1',
+      '192.0.2.1',
+      '198.17.255.255',
+      '198.20.0.1',
+    ];
     for (const address of allowed) {
       assert.equal(isBlockedAddress(address), false, address);
     }
@@ -87,6 +155,14 @@ describe('blocked addresses', () => {
       'http://[64:ff9b::8.8.8.8]/',
       'http://[2002::1]/',
       'http://192.0.0.192/',
+      'http://192.0.0.1/',
+      'http://192.0.0.8/',
+      'http://198.18.0.1/',
+      'http://198.19.255.254/',
+      'http://[ff02::1]/',
+      'http://[fec0::1]/',
+      'http://[2001::1]/',
+      'http://[64:ff9b:1::1]/',
       'http://224.0.0.1/',
       'http://240.0.0.1/',
       'http://255.255.255.255/',
@@ -102,6 +178,9 @@ describe('blocked addresses', () => {
         assert.throws(() => assertDealerPageUrl(target), Error, target);
       }
     }
+    assert.doesNotThrow(() => assertPageFetchUrl('http://[2001:4860:4860::8888]/'));
+    assert.doesNotThrow(() => assertPageFetchUrl('http://192.0.2.1/'));
+    assert.doesNotThrow(() => assertPageFetchUrl('http://198.20.0.1/'));
     const dealer = assertDealerPageUrl('http://www.example-motors.test/inventory/civic');
     assert.equal(dealer.protocol, 'http:');
     assert.equal(assertPageFetchUrl('https://8.8.8.8/vdp').hostname, '8.8.8.8');
@@ -354,6 +433,76 @@ describe('pinned dispatcher', () => {
     assert.deepEqual(single, { address: '1.1.1.1', family: 4 });
   });
 
+  it('rejects a request path that is not a single origin-relative target', () => {
+    const dispatcher = createPinnedDispatcher(['8.8.8.8']);
+    const rejected: string[] = [];
+    const check = (path: string) => {
+      const handled = dispatcher.dispatch(
+        { path, origin: 'http://dealer.example', method: 'GET' },
+        {
+          onConnect() {
+            throw new Error('should not connect');
+          },
+          onHeaders() {
+            return false;
+          },
+          onData() {
+            return false;
+          },
+          onComplete() {
+            return undefined;
+          },
+          onError(error) {
+            rejected.push(error.message);
+          },
+        },
+      );
+      assert.equal(handled, true);
+    };
+    check('169.254.169.254/latest');
+    check('/has\r\nHost: 169.254.169.254');
+    check('/has\nX: y');
+    assert.equal(rejected.length, 3);
+  });
+
+  it('does not dial a loopback address hidden in a scheme-relative path', async () => {
+    let hits = 0;
+    const server = createServer((_req, res) => {
+      hits += 1;
+      res.writeHead(200, { connection: 'close' });
+      res.end('loopback');
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const listening = server.address();
+    assert.ok(listening && typeof listening === 'object');
+    const port = listening.port;
+    const lookup: HostLookup = async () => ['203.0.113.10'];
+    try {
+      const slash = fetchPublicText(`http://dealer.invalid//127.0.0.1:${port}/`, {
+        timeoutMs: 500,
+        lookup,
+      });
+      const backslash = fetchPublicText(`http://dealer.invalid/\\127.0.0.1:${port}/`, {
+        timeoutMs: 500,
+        lookup,
+      });
+      const results = await Promise.allSettled([slash, backslash]);
+      assert.equal(hits, 0);
+      for (const result of results) {
+        assert.equal(result.status, 'rejected');
+        if (result.status === 'rejected') {
+          assert.ok(!(result.reason instanceof SsrfError));
+        }
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
+  });
+
   it('connects Node fetch to the pinned address and keeps the original host', async () => {
     const server = createServer((req, res) => {
       if (req.url === '/start') {
@@ -546,9 +695,14 @@ describe('browser and research entry points', () => {
     assert.match(playwright, /connectToServer\(\)/);
     assert.match(playwright, /page\.route\('\*\*\/\*'/);
     assert.match(playwright, /maxRedirects: 0/);
-    assert.match(playwright, /guardFetchPause/);
+    assert.match(playwright, /assertPublicUrl/);
+    assert.match(playwright, /guardPlaywrightRoute/);
+    assert.match(playwright, /BROWSER_FETCH_TIMEOUT_MS/);
+    assert.match(playwright, /MAX_RESPONSE_BYTES/);
     assert.match(playwright, /route\.abort\('blockedbyclient'\)/);
-    assert.match(playwright, /route\.fulfill\(\{ response \}\)/);
+    assert.match(playwright, /route\.fulfill\(/);
+    assert.equal(playwright.includes('route.fulfill({ response })'), false);
+    assert.equal(playwright.includes('guardFetchPause'), false);
     assert.match(playwright, /resourceType\(\) === 'websocket'/);
     assert.match(playwright, /route\.continue\(\)/);
     const websocket = playwright.slice(playwright.indexOf('guardWebSocket'), playwright.indexOf('httpStatus'));

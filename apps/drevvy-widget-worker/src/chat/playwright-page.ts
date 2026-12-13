@@ -1,7 +1,16 @@
 import type { Frame, Page, Route, WebSocketRoute } from 'playwright';
 
 import { detectLeadForms, LEAD_OPENER_PATTERNS } from '../forms/detect';
-import { assertNetworkTarget, assertPublicResolution, guardFetchPause, outboundUrlAllowed } from '../net/ssrf';
+import {
+  MAX_REDIRECTS,
+  MAX_RESPONSE_BYTES,
+  assertNetworkTarget,
+  assertPublicResolution,
+  assertPublicUrl,
+  defaultLookup,
+  outboundUrlAllowed,
+  type HostLookup,
+} from '../net/ssrf';
 import { isPrivateFieldHint, type OutreachFill } from '../forms/outreach';
 import type { FrameSnapshot } from '../widgets/evidence';
 import { asksForShopperContact, hasCaptchaChallenge, isContactField, isForbiddenContactSelector } from '../widgets/guards';
@@ -33,6 +42,195 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+const BROWSER_FETCH_TIMEOUT_MS = 15_000;
+const PASSTHROUGH_PROTOCOLS = new Set(['data:', 'blob:', 'about:']);
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+export type GuardedBrowserRoute = {
+  request(): {
+    url(): string;
+    resourceType(): string;
+    headers(): Record<string, string>;
+  };
+  fetch(options: {
+    url?: string;
+    maxRedirects?: number;
+    timeout?: number;
+    headers?: Record<string, string>;
+  }): Promise<{
+    status(): number;
+    headers(): Record<string, string>;
+    body(): Promise<Buffer>;
+  }>;
+  abort(errorCode?: string): Promise<void>;
+  continue(): Promise<void>;
+  fulfill(options: {
+    status?: number;
+    headers?: Record<string, string>;
+    body?: string | Buffer;
+  }): Promise<void>;
+};
+
+/**
+ * Follow browser redirects here. Playwright 1.49 does not call page.route for
+ * a hop Chromium starts from a fulfilled 3xx, so only the final response is fulfilled.
+ */
+export async function guardPlaywrightRoute(
+  route: GuardedBrowserRoute,
+  lookup: HostLookup = defaultLookup,
+): Promise<void> {
+  try {
+    const request = route.request();
+    const initial = request.url();
+    let initialUrl: URL;
+    try {
+      initialUrl = new URL(initial);
+    } catch {
+      await route.abort('blockedbyclient');
+      return;
+    }
+    if (PASSTHROUGH_PROTOCOLS.has(initialUrl.protocol)) {
+      await route.continue();
+      return;
+    }
+    if (request.resourceType() === 'websocket') {
+      if (!(await outboundUrlAllowed(initial, lookup))) {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      await route.continue();
+      return;
+    }
+
+    let current = initial;
+    for (let followed = 0; followed <= MAX_REDIRECTS; followed += 1) {
+      const target = await assertPublicUrl(current, lookup);
+      if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      const response = await route.fetch({
+        url: current,
+        maxRedirects: 0,
+        timeout: BROWSER_FETCH_TIMEOUT_MS,
+        ...headersForHop(request.headers(), initialUrl, target),
+      });
+      if (!isRedirectStatus(response.status())) {
+        await fulfillFinal(route, response);
+        return;
+      }
+      if (followed === MAX_REDIRECTS) {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      const location = headerLookup(response.headers(), 'location');
+      if (!location || /[\r\n]/.test(location)) {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      try {
+        current = new URL(location, current).toString();
+      } catch {
+        await route.abort('blockedbyclient');
+        return;
+      }
+    }
+  } catch {
+    await route.abort('blockedbyclient').catch(() => undefined);
+  }
+}
+
+function headersForHop(
+  original: Record<string, string>,
+  from: URL,
+  to: URL,
+): { headers: Record<string, string> } | Record<string, never> {
+  if (from.host === to.host) return {};
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(original)) {
+    const key = name.toLowerCase();
+    if (key === 'host' || key === 'cookie' || key === 'authorization' || key === 'proxy-authorization') continue;
+    headers[name] = value;
+  }
+  return { headers };
+}
+
+async function fulfillFinal(
+  route: GuardedBrowserRoute,
+  response: {
+    status(): number;
+    headers(): Record<string, string>;
+    body(): Promise<Buffer>;
+  },
+): Promise<void> {
+  if (isRedirectStatus(response.status())) {
+    await route.abort('blockedbyclient');
+    return;
+  }
+  const body = await response.body();
+  const headers = response.headers();
+  if (responseTooLarge(headers, body)) {
+    await route.abort('blockedbyclient');
+    return;
+  }
+  await route.fulfill({
+    status: response.status(),
+    headers: browserResponseHeaders(headers, body.byteLength),
+    body,
+  });
+}
+
+function responseTooLarge(headers: Record<string, string>, body: Buffer): boolean {
+  const advertised = headerLookup(headers, 'content-length');
+  if (advertised !== undefined && (!/^\d+$/.test(advertised.trim()) || Number(advertised) > MAX_RESPONSE_BYTES)) {
+    return true;
+  }
+  return body.byteLength > MAX_RESPONSE_BYTES;
+}
+
+function browserResponseHeaders(headers: Record<string, string>, bodyLength: number): Record<string, string> {
+  const listed = new Set(
+    (headerLookup(headers, 'connection') ?? '')
+      .split(',')
+      .map((part) => part.trim().toLowerCase())
+      .filter((part) => part.length > 0 && part !== 'close'),
+  );
+  const safe: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    const key = name.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(key) || listed.has(key) || key === 'content-encoding' || key === 'content-length') {
+      continue;
+    }
+    safe[name] = value;
+  }
+  safe['content-length'] = String(bodyLength);
+  return safe;
+}
+
+function headerLookup(headers: Record<string, string>, name: string): string | undefined {
+  if (Object.prototype.hasOwnProperty.call(headers, name)) {
+    const value = headers[name]?.trim();
+    return value ? value : undefined;
+  }
+  const found = Object.entries(headers).find(([key]) => key.toLowerCase() === name);
+  const value = found?.[1]?.trim();
+  return value ? value : undefined;
+}
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
 export async function launchChatBrowser(settleMs = 3_000): Promise<{ chatPage: ChatPage; close: () => Promise<void> }> {
@@ -84,9 +282,9 @@ export class PlaywrightChatPage implements ChatPage {
   }
 
   /**
-   * Playwright 1.49 continues HTTP redirect hops without calling page.route.
-   * Fetch the paused request with redirects disabled, then apply the same
-   * allow decision to the response before the browser can follow Location.
+   * Playwright 1.49 does not call page.route for a redirect it follows itself.
+   * guardPlaywrightRoute fetches every hop with redirects disabled and fulfills
+   * only the final non-redirect response.
    */
   private async installNetworkGuards(): Promise<void> {
     await this.page.routeWebSocket(/.*/, (ws) => {
@@ -96,32 +294,7 @@ export class PlaywrightChatPage implements ChatPage {
   }
 
   private async guardRequest(route: Route): Promise<void> {
-    const current = route.request().url();
-    try {
-      if ((await guardFetchPause({ request: { url: current } })) === 'fail') {
-        await route.abort('blockedbyclient');
-        return;
-      }
-      // The handshake has to stay in the browser. routeWebSocket applies the same host check.
-      if (route.request().resourceType() === 'websocket') {
-        await route.continue();
-        return;
-      }
-      const response = await route.fetch({ maxRedirects: 0 });
-      const responseHeaders = Object.entries(response.headers()).map(([name, value]) => ({ name, value }));
-      const decision = await guardFetchPause({
-        request: { url: current },
-        responseStatusCode: response.status(),
-        responseHeaders,
-      });
-      if (decision === 'fail') {
-        await route.abort('blockedbyclient');
-        return;
-      }
-      await route.fulfill({ response });
-    } catch {
-      await route.abort('blockedbyclient').catch(() => undefined);
-    }
+    await guardPlaywrightRoute(route);
   }
 
   private async guardWebSocket(ws: WebSocketRoute): Promise<void> {

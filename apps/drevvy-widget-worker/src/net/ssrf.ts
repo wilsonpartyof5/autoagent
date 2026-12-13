@@ -1,7 +1,7 @@
 import { lookup } from 'node:dns/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import type { LookupFunction } from 'node:net';
+import { isIP, type LookupFunction } from 'node:net';
 
 /**
  * Outbound URL guard for dealer-site fetches.
@@ -124,6 +124,16 @@ export async function assertPublicResolution(
   await resolvePublicAddresses(hostname, lookupFn);
 }
 
+/** URL and resolved addresses must both be public before a connection is opened. */
+export async function assertPublicUrl(
+  raw: string,
+  lookupFn: HostLookup = defaultLookup,
+): Promise<URL> {
+  const url = assertNetworkTarget(raw);
+  await assertPublicResolution(url.hostname, lookupFn);
+  return url;
+}
+
 /** DNS callback that always returns the already vetted addresses. */
 export function createPinnedLookup(addresses: readonly string[]): LookupFunction {
   const records = addresses.map((address) => ({
@@ -174,40 +184,64 @@ export type PinnedDispatcher = {
 
 /**
  * Dispatcher for Node's built-in fetch (undici).
- * `connect.lookup` is pinned, so the socket uses the vetted addresses and the original host stays on Host and SNI.
+ * The socket uses the vetted addresses. The request-target is the raw path:
+ * joining that path onto the origin with `new URL` treats `//host` as a new host,
+ * and Node then dials an IP literal without calling lookup.
  */
 export function createPinnedDispatcher(addresses: readonly string[]): PinnedDispatcher {
   const pinnedLookup = createPinnedLookup(addresses);
+  const vetted = new Set(addresses.map((address) => normalizeHostname(address)));
   return {
     lookup: pinnedLookup,
     close: () => Promise.resolve(),
     destroy: () => Promise.resolve(),
     dispatch(options, handler) {
-      let target: URL;
-      try {
-        target = new URL(options.path, options.origin);
-      } catch (error) {
-        handler.onError(error instanceof Error ? error : new Error('URL is not allowed.'));
-        return true;
-      }
-      const servername = target.hostname.startsWith('[') && target.hostname.endsWith(']')
-        ? target.hostname.slice(1, -1)
-        : target.hostname;
       let settled = false;
       const fail = (error: Error) => {
         if (settled) return;
         settled = true;
         handler.onError(error);
       };
+      let originUrl: URL;
+      let requestPath: string;
+      try {
+        requestPath = vettedRequestPath(options.path);
+        originUrl = new URL(options.origin);
+      } catch (error) {
+        handler.onError(error instanceof Error ? error : new Error('URL is not allowed.'));
+        return true;
+      }
+      const hostname = normalizeHostname(originUrl.hostname);
+      if (
+        originUrl.username
+        || originUrl.password
+        || (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:')
+        || !hostname
+        || addresses.length === 0
+        || (isIP(hostname) !== 0 && !vetted.has(hostname))
+      ) {
+        fail(new SsrfError('Host is not public.'));
+        return true;
+      }
+      const headers = headersForPinnedRequest(options.headers);
+      headers.host = originUrl.host;
       const requestOptions = {
+        protocol: originUrl.protocol,
+        hostname,
+        port: originUrl.port ? Number(originUrl.port) : undefined,
         method: options.method,
-        headers: headersForPinnedRequest(options.headers),
+        path: requestPath,
+        headers,
         lookup: pinnedLookup,
         agent: false as const,
+        setHost: false,
       };
-      const req = target.protocol === 'https:'
-        ? httpsRequest(target, { ...requestOptions, servername })
-        : httpRequest(target, requestOptions);
+      const req = originUrl.protocol === 'https:'
+        ? httpsRequest({
+          ...requestOptions,
+          ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
+        })
+        : httpRequest(requestOptions);
       handler.onConnect((reason) => {
         const error = reason instanceof Error
           ? reason
@@ -330,9 +364,9 @@ export async function fetchPublicText(
 export type FetchPauseDecision = 'continue-request' | 'continue-response' | 'fail';
 
 /**
- * Allow or fail one browser request, including the redirect response.
- * Playwright 1.49 does not deliver redirect hops to page.route after continue(),
- * so the caller checks this decision before the browser follows Location.
+ * Allow or fail one request URL, or one redirect Location.
+ * Playwright 1.49 does not deliver later hops to page.route, so a 3xx must not
+ * be handed back to Chromium. Callers follow the chain themselves.
  */
 export async function guardFetchPause(
   event: {
@@ -458,6 +492,13 @@ function headerValue(
   return value ? value : null;
 }
 
+function vettedRequestPath(path: unknown): string {
+  if (typeof path !== 'string' || !path.startsWith('/') || path.includes('\r') || path.includes('\n')) {
+    throw new SsrfError('URL is not allowed.');
+  }
+  return path;
+}
+
 function headersForPinnedRequest(headers: unknown): Record<string, string> {
   const out: Record<string, string> = { connection: 'close' };
   if (Array.isArray(headers)) {
@@ -520,7 +561,10 @@ function classifyIPv4(value: string): IPv4Class {
   if (a === 172 && b >= 16 && b <= 31) return 'blocked';
   if (a === 192 && b === 168) return 'blocked';
   if (a === 100 && b >= 64 && b <= 127) return 'blocked';
-  if (a === 192 && b === 0 && octets[2] === 0 && octets[3] === 192) return 'blocked';
+  // 192.0.0.0/24 IETF protocol assignments.
+  if (a === 192 && b === 0 && octets[2] === 0) return 'blocked';
+  // 198.18.0.0/15 benchmarking.
+  if (a === 198 && (b === 18 || b === 19)) return 'blocked';
   if (a >= 224 && a <= 239) return 'blocked';
   if (a >= 240) return 'blocked';
   return 'public';
@@ -548,6 +592,14 @@ function isBlockedIPv6(groups: number[]): boolean {
   ) return true;
   // 6to4 2002::/16.
   if (groups[0] === 0x2002) return true;
+  // ff00::/8 multicast.
+  if ((groups[0] & 0xff00) === 0xff00) return true;
+  // fec0::/10 deprecated site-local.
+  if ((groups[0] & 0xffc0) === 0xfec0) return true;
+  // 2001::/32 Teredo.
+  if (groups[0] === 0x2001 && groups[1] === 0) return true;
+  // 64:ff9b:1::/48 local-use NAT64 (RFC 8215).
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups[2] === 1) return true;
   return false;
 }
 
