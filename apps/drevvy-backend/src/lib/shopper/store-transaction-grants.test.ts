@@ -107,11 +107,31 @@ async function prepare(db: PGlite): Promise<void> {
   `);
 }
 
+function sqlStatements(sql: string): string[] {
+  return sql
+    .split(';')
+    .map((statement) => statement
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('--'))
+      .join('\n')
+      .trim())
+    .filter((statement) => statement.length > 0);
+}
+
 async function applyMigrations(db: PGlite): Promise<void> {
   const files = readdirSync(MIGRATIONS).filter((name) => name.endsWith('.sql')).sort();
   for (const file of files) {
+    const sql = readFileSync(join(MIGRATIONS, file), 'utf8');
     try {
-      await db.exec(readFileSync(join(MIGRATIONS, file), 'utf8'));
+      // CREATE INDEX CONCURRENTLY cannot share a transaction. Supabase runs
+      // those companion files one statement at a time.
+      if (/create index concurrently/i.test(sql)) {
+        for (const statement of sqlStatements(sql)) {
+          await db.exec(statement);
+        }
+      } else {
+        await db.exec(sql);
+      }
     } catch (error) {
       throw new Error(`${file}: ${messageOf(error)}`);
     }

@@ -70,7 +70,7 @@ test('rooftop membership is one join and role checks stay live', async () => {
 
   const rooftops = await loadDealerMemberships('user-1', admin);
   assert.deepEqual(rooftops, [
-    { id: 'roof-1', name: 'Lakeside Honda', role: 'owner_gm' },
+    { id: 'roof-1', name: 'Lakeside Honda', role: 'owner' },
     { id: 'roof-2', name: 'Midtown', role: 'salesperson' },
   ]);
   assert.deepEqual(calls, [

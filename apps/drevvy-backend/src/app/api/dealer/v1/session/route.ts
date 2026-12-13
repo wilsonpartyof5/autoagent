@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 
+import { rejectDealerInspectBypass } from '@/lib/dealer/inspect-isolation';
 import {
   DealerAuthError,
   dealerAuthErrorResponse,
@@ -11,6 +12,8 @@ import {
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
+  const blocked = rejectDealerInspectBypass(request);
+  if (blocked) return blocked;
   try {
     const session = await requireDeskSession(request);
     return NextResponse.json(publicDealerSession(session));

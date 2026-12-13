@@ -16,6 +16,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { createAdminClient } from '@/lib/supabase/admin';
 
+import { rejectDealerInspectBypass } from './inspect-isolation';
 import { deriveConversationStage } from './live-store';
 import { isOpenStage, STAGE_LABEL } from './format';
 import { shopperFirstNameOnly } from './rooftop-match';
@@ -281,6 +282,8 @@ export async function handleListGlobalThreads(
   request: Request,
   deps: GlobalMessagingDeps,
 ): Promise<NextResponse> {
+  const blocked = rejectDealerInspectBypass(request);
+  if (blocked) return blocked;
   try {
     await deps.authorize(request);
   } catch (error) {
@@ -304,6 +307,8 @@ export async function handleReadGlobalThread(
   dealId: string,
   deps: GlobalMessagingDeps,
 ): Promise<NextResponse> {
+  const blocked = rejectDealerInspectBypass(request);
+  if (blocked) return blocked;
   try {
     await deps.authorize(request);
   } catch (error) {

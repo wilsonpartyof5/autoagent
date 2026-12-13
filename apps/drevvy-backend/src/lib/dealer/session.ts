@@ -15,9 +15,16 @@ import {
   demoSessionSecret,
   openDemoDealerSession,
 } from './demo-session';
+import {
+  CANONICAL_DEALER_ROLES,
+  highestDealerRole as highestCanonicalDealerRole,
+  mapCanonicalDealerRole,
+  roleMaySwitchAllMemberships,
+  type DealerRole,
+} from './roles';
 
-export const DEALER_ROLES = ['salesperson', 'bdc', 'sales_manager', 'owner_gm'] as const;
-export type DealerRole = (typeof DEALER_ROLES)[number];
+export const DEALER_ROLES = CANONICAL_DEALER_ROLES;
+export type { DealerRole };
 
 export type DealerRooftop = {
   id: string;
@@ -61,20 +68,11 @@ export function dealerPreviewEnabled(
 }
 
 export function mapDealerRole(raw: string | null | undefined): DealerRole {
-  const value = (raw ?? '').trim().toLowerCase().replace(/[\s/-]+/g, '_');
-  if (value === 'owner' || value === 'gm' || value === 'owner_gm' || value === 'general_manager') {
-    return 'owner_gm';
-  }
-  if (value === 'sales_manager' || value === 'manager') return 'sales_manager';
-  if (value === 'bdc') return 'bdc';
-  return 'salesperson';
+  return mapCanonicalDealerRole(raw);
 }
 
 export function highestDealerRole(roles: readonly DealerRole[]): DealerRole {
-  for (const role of ['owner_gm', 'sales_manager', 'bdc', 'salesperson'] as const) {
-    if (roles.includes(role)) return role;
-  }
-  return 'salesperson';
+  return highestCanonicalDealerRole(roles);
 }
 
 export function dealerDisplayName(email: string | null | undefined, fallback = 'Dealer'): string {
@@ -174,7 +172,7 @@ export function sessionFromUser(
     initials: dealerInitials(displayName, email),
     role,
     rooftops,
-    canSwitchAllRooftops: role === 'owner_gm' && rooftops.length > 1,
+    canSwitchAllRooftops: roleMaySwitchAllMemberships(role) && rooftops.length > 1,
     platformAdmin,
   };
 }

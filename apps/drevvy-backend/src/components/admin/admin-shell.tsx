@@ -7,6 +7,7 @@ import type { ReactNode } from 'react';
 import { ThemeToggle } from '@/components/glass/glass-theme';
 
 const rail = [
+  { href: '/admin/dashboard', label: 'Alpha Admin', icon: 'A' },
   { href: '/admin/ops', label: 'Ops', icon: '◔' },
   { href: '/admin/deals', label: 'Deals', icon: '▦' },
   { href: '/admin', label: 'Users', icon: '👤' },
@@ -16,6 +17,7 @@ const rail = [
 ];
 
 const pills = [
+  { href: '/admin/dashboard', label: 'Alpha Admin' },
   { href: '/admin/ops', label: 'Ops' },
   { href: '/admin/deals', label: 'Deals' },
   { href: '/admin', label: 'Users' },
@@ -33,10 +35,19 @@ function isActive(pathname: string, href: string): boolean {
   if (href === '/admin/outreach') {
     return pathname.startsWith('/admin/outreach');
   }
+  if (href === '/admin/dashboard') {
+    return pathname === '/admin/dashboard' || pathname.startsWith('/admin/inspect');
+  }
   return pathname === href || pathname.startsWith(`${href}/`);
 }
 
 function pageMeta(pathname: string): { crumb: string; title: string } {
+  if (pathname.startsWith('/admin/dashboard')) {
+    return { crumb: 'Alpha Admin · platform KPIs', title: 'Alpha Admin' };
+  }
+  if (pathname.startsWith('/admin/inspect')) {
+    return { crumb: 'Alpha Admin · read-only inspection', title: 'Alpha Admin' };
+  }
   if (pathname.startsWith('/admin/deals')) {
     return { crumb: 'Kanban · all rooftops', title: 'Deals / Outreach' };
   }
@@ -111,7 +122,7 @@ export function AdminShell({
       <div className="main">
         <header className="top g">
           <div className="wm">
-            Drevvy <span>Admin</span>
+            Drevvy <span>Alpha Admin</span>
           </div>
           <div className="pills">
             {pills.map(item => (

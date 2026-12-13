@@ -29,25 +29,28 @@ test('dealer preview is off in production even with ADMIN_PREVIEW', () => {
   assert.equal(dealerPreviewEnabled({ NODE_ENV: 'development' }), false);
 });
 
-test('membership roles map onto the desk Owner/GM switcher', () => {
-  assert.equal(mapDealerRole('owner'), 'owner_gm');
-  assert.equal(mapDealerRole('GM'), 'owner_gm');
-  assert.equal(mapDealerRole('owner/gm'), 'owner_gm');
-  assert.equal(mapDealerRole('sales_manager'), 'sales_manager');
-  assert.equal(mapDealerRole('bdc'), 'bdc');
+test('membership roles map onto the six canonical rooftop roles', () => {
+  assert.equal(mapDealerRole('owner'), 'owner');
+  assert.equal(mapDealerRole('GM'), 'gm');
+  assert.equal(mapDealerRole('owner/gm'), 'gm');
+  assert.equal(mapDealerRole('owner_gm'), 'gm');
+  assert.equal(mapDealerRole('sales_manager'), 'gsm');
+  assert.equal(mapDealerRole('bdc'), 'internet_rep');
+  assert.equal(mapDealerRole('bdc_manager'), 'internet_lead');
   assert.equal(mapDealerRole('salesperson'), 'salesperson');
-  assert.equal(highestDealerRole(['salesperson', 'owner_gm', 'bdc']), 'owner_gm');
+  assert.equal(highestDealerRole(['salesperson', 'gm', 'internet_rep']), 'gm');
+  assert.equal(highestDealerRole(['salesperson', 'owner']), 'owner');
 });
 
 test('session rooftop filter stays inside memberships', () => {
   const session = sessionFromUser(
     { id: 'user-1', email: 'maya@lakesidehonda.com' },
     [
-      { id: 'roof-a', name: 'Lakeside Honda', role: 'owner_gm' },
-      { id: 'roof-b', name: 'Midtown Toyota', role: 'owner_gm' },
+      { id: 'roof-a', name: 'Lakeside Honda', role: 'owner' },
+      { id: 'roof-b', name: 'Midtown Toyota', role: 'gm' },
     ],
   );
-  assert.equal(session.role, 'owner_gm');
+  assert.equal(session.role, 'owner');
   assert.equal(session.source, 'live');
   assert.equal(session.canSwitchAllRooftops, true);
   assert.equal(session.displayName, 'Maya');
@@ -116,7 +119,7 @@ test('a platform admin with no rooftop opens global messaging, not the per-deale
 
   const both = sessionFromUser(
     { id: 'fixture-admin', email: '' },
-    [{ id: 'roof-1', name: 'North Motors', role: 'owner_gm' }],
+    [{ id: 'roof-1', name: 'North Motors', role: 'owner' }],
     true,
   );
   assert.equal(both.platformAdmin, true);
