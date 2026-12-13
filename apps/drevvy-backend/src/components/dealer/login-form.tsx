@@ -88,8 +88,8 @@ export function LoginForm() {
       }
       const session = await fetch('/api/dealer/v1/session', { credentials: 'include' });
       if (session.status === 403) {
-        await supabase.auth.signOut();
-        setError('This work email is not on a Drevvy rooftop.');
+        router.push('/dealer/start');
+        router.refresh();
         return;
       }
       if (!session.ok) {
@@ -183,7 +183,13 @@ export function LoginForm() {
           {sent ? 'Continue' : 'Email me a sign-in link'}
         </button>
         <p className="mut" style={{ marginTop: 12, textAlign: 'center' }}>
-          New dealer?{' '}
+          New rooftop?{' '}
+          <Link href="/dealer/start" style={{ color: 'var(--acc)' }}>
+            Set up your dealer desk
+          </Link>
+        </p>
+        <p className="mut" style={{ marginTop: 8, textAlign: 'center' }}>
+          Have an invite?{' '}
           <Link href="/dealer/invite/demo" style={{ color: 'var(--acc)' }}>
             Accept invite
           </Link>

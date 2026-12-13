@@ -5,6 +5,9 @@
 
 import { createPublicKey, verify } from 'crypto';
 
+import { loadDealershipOutreach } from '../dealer/dealership-outreach';
+import { suppressedLiveOutreach, type DealershipOutreachLoader } from '../dealer/qa-outreach-guard';
+
 const TIMESTAMP_TOLERANCE_MS = 5 * 60 * 1000; // 5 minutes
 
 export type TelnyxSignatureResult =
@@ -868,9 +871,21 @@ export async function createTexmlAiCall(
     assistantId: string;
     webhookUrl?: string;
     link: CallLink;
+    isQa?: boolean | null;
+    onboardSource?: string | null;
+    dealerId?: string | null;
   },
-  options: { apiKey: string; fetchImpl?: typeof fetch } ,
-): Promise<{ callSid: string | null; clientState: string } | { error: string }> {
+  options: { apiKey: string; fetchImpl?: typeof fetch; loadDealership?: DealershipOutreachLoader },
+): Promise<{ callSid: string | null; clientState: string } | { error: string; suppressed?: true }> {
+  const suppressed = await suppressedLiveOutreach('call', {
+    recipient: input.to,
+    linkDealerId: input.link.dealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership: options.loadDealership ?? loadDealershipOutreach,
+  });
+  if (suppressed) return suppressed;
   const webhookUrl = input.webhookUrl || telnyxStatusCallbackUrl();
   if (!webhookUrl) return { error: 'Status callback URL is not configured' };
   const body = buildTexmlAiCallBody({ ...input, webhookUrl });
@@ -900,9 +915,21 @@ export async function createOutboundCall(
     to: string;
     webhookUrl?: string;
     link: CallLink;
+    isQa?: boolean | null;
+    onboardSource?: string | null;
+    dealerId?: string | null;
   },
-  options: { apiKey: string; fetchImpl?: typeof fetch },
-): Promise<{ callControlId: string | null; clientState: string } | { error: string }> {
+  options: { apiKey: string; fetchImpl?: typeof fetch; loadDealership?: DealershipOutreachLoader },
+): Promise<{ callControlId: string | null; clientState: string } | { error: string; suppressed?: true }> {
+  const suppressed = await suppressedLiveOutreach('call', {
+    recipient: input.to,
+    linkDealerId: input.link.dealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership: options.loadDealership ?? loadDealershipOutreach,
+  });
+  if (suppressed) return suppressed;
   const webhookUrl = input.webhookUrl || telnyxStatusCallbackUrl();
   if (!webhookUrl) return { error: 'Status callback URL is not configured' };
   const body = buildOutboundCallBody({ ...input, webhookUrl });
@@ -932,9 +959,21 @@ export async function createOutboundEmail(
     html?: string | null;
     webhookUrl?: string;
     link?: CallLink;
+    isQa?: boolean | null;
+    onboardSource?: string | null;
+    dealerId?: string | null;
   },
-  options: { apiKey: string; fetchImpl?: typeof fetch },
-): Promise<{ messageId: string | null } | { error: string }> {
+  options: { apiKey: string; fetchImpl?: typeof fetch; loadDealership?: DealershipOutreachLoader },
+): Promise<{ messageId: string | null } | { error: string; suppressed?: true }> {
+  const suppressed = await suppressedLiveOutreach('email', {
+    recipient: input.to,
+    linkDealerId: input.link?.dealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership: options.loadDealership ?? loadDealershipOutreach,
+  });
+  if (suppressed) return suppressed;
   const webhookUrl = input.webhookUrl || telnyxStatusCallbackUrl();
   if (!webhookUrl) return { error: 'Status callback URL is not configured' };
   const body = buildOutboundEmailBody({ ...input, webhookUrl });
@@ -952,9 +991,27 @@ export async function createOutboundEmail(
 }
 
 export async function createOutboundSms(
-  input: { from: string; to: string; text: string; webhookUrl?: string },
-  options: { apiKey: string; fetchImpl?: typeof fetch },
-): Promise<{ messageId: string | null } | { error: string }> {
+  input: {
+    from: string;
+    to: string;
+    text: string;
+    webhookUrl?: string;
+    link?: CallLink | null;
+    isQa?: boolean | null;
+    onboardSource?: string | null;
+    dealerId?: string | null;
+  },
+  options: { apiKey: string; fetchImpl?: typeof fetch; loadDealership?: DealershipOutreachLoader },
+): Promise<{ messageId: string | null } | { error: string; suppressed?: true }> {
+  const suppressed = await suppressedLiveOutreach('sms', {
+    recipient: input.to,
+    linkDealerId: input.link?.dealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership: options.loadDealership ?? loadDealershipOutreach,
+  });
+  if (suppressed) return suppressed;
   const webhookUrl = input.webhookUrl || telnyxStatusCallbackUrl();
   if (!webhookUrl) return { error: 'Status callback URL is not configured' };
   const body = buildOutboundSmsBody({ ...input, webhookUrl });

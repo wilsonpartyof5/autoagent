@@ -13,6 +13,7 @@ import type { BrainVendorEvent } from './repository';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DAY = 24 * 60 * 60 * 1000;
+const liveRooftop = async () => ({ isQa: false, onboardSource: 'sales' });
 
 test('the purchase flag is the low pool or a held live send', () => {
   assert.equal(purchaseFlagVisible({ low: true }, false), true);
@@ -55,6 +56,7 @@ test('the first live email and text keep one alias and one number', async () => 
     fetchImpl,
     link,
     assignment,
+    loadDealership: liveRooftop,
   });
   assert.equal('messageId' in email, true);
   const alias = String(sent[0]?.reply_to);
@@ -72,6 +74,7 @@ test('the first live email and text keep one alias and one number', async () => 
     fetchImpl,
     link: { ...link, touchpointId: 'D0-T1' },
     assignment,
+    loadDealership: liveRooftop,
   });
   assert.equal('messageId' in sms, true);
   assert.equal(sent[1]?.from, '+18035550101');
@@ -205,6 +208,7 @@ test('the same shopper can use a cooled number again, and an empty live pool nev
     fetchImpl: capture(posts),
     link: { dealId: 'deal-1', dealerId: 'dealer-a', touchpointId: 'D0-E1' },
     assignment: { supabase: empty.client },
+    loadDealership: liveRooftop,
   });
   assert.equal('held' in held && held.held, true);
   assert.equal('purchaseFlag' in held && held.purchaseFlag, true);
@@ -231,6 +235,7 @@ test('a voice call uses the state caller ID after the identity is assigned', asy
     apiKey: 'secret',
     fetchImpl: capture(sent),
     link: { dealId: 'deal-1', dealerId: 'dealer-a', touchpointId: 'D0-C1' },
+    loadDealership: liveRooftop,
     assignment: { supabase: db.client },
     script: 'Please text or email us.',
   });
@@ -258,6 +263,7 @@ test('test mode sends the env number and does not assign an identity', async () 
     apiKey: 'secret',
     fetchImpl: capture(sent),
     link: { dealId: 'deal-1', dealerId: 'dealer-a', touchpointId: 'D0-T1' },
+    loadDealership: liveRooftop,
     assignment: { supabase, shopperId: 'shopper-1' },
   });
   assert.equal('messageId' in sms, true);
@@ -281,6 +287,7 @@ function sendSms(
     apiKey: 'secret',
     fetchImpl: capture(sent),
     link: { dealId, dealerId, touchpointId: 'D0-T1' },
+    loadDealership: liveRooftop,
     assignment: { supabase: db.client, shopperId },
   });
 }

@@ -7,6 +7,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { outboundSmsHoldReason } from '../dealer/contact-phone';
+import { loadDealershipOutreach } from '../dealer/dealership-outreach';
+import { suppressedLiveOutreach, type DealershipOutreachLoader } from '../dealer/qa-outreach-guard';
 import { insertBrainVendorEvent, type BrainVendorEvent } from './repository';
 import { selectSender, voiceNumberLeaks, type ConversationIdentity } from './identity';
 import type { IdentityRouter } from './identity-store';
@@ -386,8 +388,22 @@ export async function placeTexmlAiCall(
     testMode?: boolean;
     assignment?: LiveAssignment | null;
     script?: string | null;
+    isQa?: boolean | null;
+    onboardSource?: string | null;
+    dealerId?: string | null;
+    loadDealership?: DealershipOutreachLoader;
   },
-): Promise<{ callSid: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean }> {
+): Promise<{ callSid: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean; suppressed?: true }> {
+  const loadDealership = input.loadDealership ?? loadDealershipOutreach;
+  const suppressed = await suppressedLiveOutreach('call', {
+    recipient: input.to,
+    linkDealerId: input.link.dealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership,
+  });
+  if (suppressed) return suppressed;
   const resolved = await resolveLiveIdentity({
     channel: 'voice',
     testMode: input.testMode === true,
@@ -408,7 +424,7 @@ export async function placeTexmlAiCall(
     return { error: 'The voice agent must not give its caller ID out.' };
   }
   const link = withConversation(input.link, sender.conversationId);
-  const created = await createTexmlAiCall({ ...input, from: sender.from, link }, { apiKey: input.apiKey, fetchImpl: input.fetchImpl });
+  const created = await createTexmlAiCall({ ...input, from: sender.from, link }, { apiKey: input.apiKey, fetchImpl: input.fetchImpl, loadDealership });
   if ('error' in created) return created;
   await rememberCall(store, {
     callControlId: created.callSid,
@@ -433,8 +449,22 @@ export async function placeOutboundCall(
     identity?: ConversationIdentity | null;
     testMode?: boolean;
     assignment?: LiveAssignment | null;
+    isQa?: boolean | null;
+    onboardSource?: string | null;
+    dealerId?: string | null;
+    loadDealership?: DealershipOutreachLoader;
   },
-): Promise<{ callControlId: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean }> {
+): Promise<{ callControlId: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean; suppressed?: true }> {
+  const loadDealership = input.loadDealership ?? loadDealershipOutreach;
+  const suppressed = await suppressedLiveOutreach('call', {
+    recipient: input.to,
+    linkDealerId: input.link.dealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership,
+  });
+  if (suppressed) return suppressed;
   const resolved = await resolveLiveIdentity({
     channel: 'voice',
     testMode: input.testMode === true,
@@ -452,7 +482,7 @@ export async function placeOutboundCall(
   });
   if ('error' in sender) return sender;
   const link = withConversation(input.link, sender.conversationId);
-  const created = await createOutboundCall({ ...input, from: sender.from, link }, { apiKey: input.apiKey, fetchImpl: input.fetchImpl });
+  const created = await createOutboundCall({ ...input, from: sender.from, link }, { apiKey: input.apiKey, fetchImpl: input.fetchImpl, loadDealership });
   if ('error' in created) return created;
   await rememberCall(store, {
     callControlId: created.callControlId,
@@ -480,8 +510,22 @@ export async function sendOutboundSms(
     tenDlcApproved?: boolean;
     assignment?: LiveAssignment | null;
     router?: IdentityRouter;
+    isQa?: boolean | null;
+    onboardSource?: string | null;
+    dealerId?: string | null;
+    loadDealership?: DealershipOutreachLoader;
   },
-): Promise<{ messageId: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean }> {
+): Promise<{ messageId: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean; suppressed?: true }> {
+  const loadDealership = input.loadDealership ?? loadDealershipOutreach;
+  const suppressed = await suppressedLiveOutreach('sms', {
+    recipient: input.to,
+    linkDealerId: input.link?.dealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership,
+  });
+  if (suppressed) return suppressed;
   const heldSms = outboundSmsHoldReason({
     testMode: input.testMode === true,
     tenDlcApproved: input.tenDlcApproved,
@@ -504,7 +548,7 @@ export async function sendOutboundSms(
   });
   if ('error' in sender) return sender;
   const link = input.link ? withConversation(input.link, sender.conversationId) : undefined;
-  const created = await createOutboundSms({ ...input, from: sender.from }, { apiKey: input.apiKey, fetchImpl: input.fetchImpl });
+  const created = await createOutboundSms({ ...input, from: sender.from }, { apiKey: input.apiKey, fetchImpl: input.fetchImpl, loadDealership });
   if ('error' in created) return created;
   await storeMessage(store, {
     vendorEventId: created.messageId ?? `sms-${link?.dealId ?? 'na'}-${Date.now()}`,
@@ -545,8 +589,22 @@ export async function sendOutboundEmail(
     assignment?: LiveAssignment | null;
     displayName?: string | null;
     router?: IdentityRouter;
+    isQa?: boolean | null;
+    onboardSource?: string | null;
+    dealerId?: string | null;
+    loadDealership?: DealershipOutreachLoader;
   },
-): Promise<{ messageId: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean }> {
+): Promise<{ messageId: string | null } | { error: string; held?: boolean; purchaseFlag?: boolean; suppressed?: true }> {
+  const loadDealership = input.loadDealership ?? loadDealershipOutreach;
+  const suppressed = await suppressedLiveOutreach('email', {
+    recipient: input.to,
+    linkDealerId: input.link?.dealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership,
+  });
+  if (suppressed) return suppressed;
   const resolved = await resolveLiveIdentity({
     channel: 'email',
     testMode: input.testMode === true,
@@ -573,7 +631,10 @@ export async function sendOutboundEmail(
     html: input.html,
     webhookUrl: input.webhookUrl,
     link,
-  }, { apiKey: input.apiKey, fetchImpl: input.fetchImpl });
+    isQa: input.isQa,
+    onboardSource: input.onboardSource,
+    dealerId: input.dealerId,
+  }, { apiKey: input.apiKey, fetchImpl: input.fetchImpl, loadDealership });
   if ('error' in created) return created;
   const vendorEventId = created.messageId ?? `email-${link?.dealId ?? 'na'}-${Date.now()}`;
   const stored = await storeOutboundEmail(store, {

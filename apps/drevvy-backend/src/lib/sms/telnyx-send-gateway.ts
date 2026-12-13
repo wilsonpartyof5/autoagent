@@ -5,6 +5,8 @@
  */
 
 import { outboundSmsHoldReason } from '@/lib/dealer/contact-phone';
+import { loadDealershipOutreach } from '@/lib/dealer/dealership-outreach';
+import { suppressedLiveOutreach, type DealershipOutreachLoader } from '@/lib/dealer/qa-outreach-guard';
 import { createAdminClient } from '@/lib/supabase/admin';
 
 import { normalizeSmsPhone, smsThreadKey } from './opt-out';
@@ -29,6 +31,11 @@ export type SendSmsInput = {
   body: string;
   threadKey?: string | null;
   dealId?: string | null;
+  isQa?: boolean | null;
+  onboardSource?: string | null;
+  dealerId?: string | null;
+  /** Dealership id taken from the resolved link. Wins over dealerId. */
+  resolvedDealerId?: string | null;
 };
 
 export type SendSmsBlocked =
@@ -38,7 +45,8 @@ export type SendSmsBlocked =
   | 'not_configured'
   | 'suppression_unavailable'
   | 'vendor_error'
-  | 'ten_dlc_pending';
+  | 'ten_dlc_pending'
+  | 'qa_outreach';
 
 export type SendSmsResult =
   | { ok: true; id: string | null; body: string; optOutLineAppended: boolean; phone: string }
@@ -53,9 +61,20 @@ export type SendSmsDeps = {
   apiKey?: string | null;
   /** Live texts stay off until TELNYX_10DLC_APPROVED=true. */
   tenDlcApproved?: boolean;
+  loadDealership?: DealershipOutreachLoader;
 };
 
 export async function sendSms(input: SendSmsInput, deps: SendSmsDeps = {}): Promise<SendSmsResult> {
+  const resolvedDealerId = input.resolvedDealerId?.trim() || null;
+  const qa = await suppressedLiveOutreach('sms', {
+    recipient: input.to,
+    linkDealerId: resolvedDealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership: deps.loadDealership ?? ((resolvedDealerId || input.dealerId) ? loadDealershipOutreach : undefined),
+  });
+  if (qa) return { ok: false, blocked: 'qa_outreach' };
   const phone = normalizeSmsPhone(input.to);
   if (!phone) return { ok: false, blocked: 'invalid_phone' };
   if (!input.body || input.body.trim() === '') return { ok: false, blocked: 'empty_body' };
