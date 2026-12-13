@@ -8,14 +8,20 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { isDuplicateDealerReply } from './reply-guard';
 import {
+  boundedLiveReplyKey,
   commitLiveSold,
   DealerDeskQueryError,
   LIVE_REPLY_KEY_MAX,
+  LIVE_REPLY_KEY_MAX_LENGTH,
   LIVE_REPLY_KEY_TTL_MS,
-  MESSAGE_BATCH_OPTIONS,
+  MESSAGE_DETAIL_OPTIONS,
   MESSAGE_LEAD_BATCH,
+  MESSAGE_LIST_OPTIONS,
+  MESSAGE_LIST_ROW_CAP,
   MESSAGE_ROWS_PER_LEAD,
   POSTGREST_PAGE_SIZE,
+  SELECT_CONCURRENCY,
+  SELECT_IN_BATCH,
   liveReplyKeysFor,
   rememberLiveReplyKey,
   resetLiveReplyKeysForTests,
@@ -53,13 +59,16 @@ function truncationLogs(warnings: string[], table: string): Record<string, unkno
 
 test('selectInBatches pages newest messages per lead and warns only on a full cap', async () => {
   assert.equal(MESSAGE_LEAD_BATCH, 1);
-  assert.equal(MESSAGE_BATCH_OPTIONS.batchSize, 1);
-  assert.equal(MESSAGE_BATCH_OPTIONS.pageSize, POSTGREST_PAGE_SIZE);
-  assert.equal(MESSAGE_BATCH_OPTIONS.maxRowsPerBatch, MESSAGE_ROWS_PER_LEAD);
-  assert.deepEqual(MESSAGE_BATCH_OPTIONS.orderBy, [
+  assert.equal(MESSAGE_DETAIL_OPTIONS.batchSize, 1);
+  assert.equal(MESSAGE_DETAIL_OPTIONS.pageSize, POSTGREST_PAGE_SIZE);
+  assert.equal(MESSAGE_DETAIL_OPTIONS.maxRowsPerBatch, MESSAGE_ROWS_PER_LEAD);
+  assert.deepEqual(MESSAGE_DETAIL_OPTIONS.orderBy, [
     { column: 'sent_at', ascending: false },
     { column: 'id', ascending: false },
   ]);
+  assert.equal(MESSAGE_LIST_OPTIONS.batchSize, SELECT_IN_BATCH);
+  assert.equal(MESSAGE_LIST_OPTIONS.maxRowsPerBatch, MESSAGE_LIST_ROW_CAP);
+  assert.equal(SELECT_CONCURRENCY, 8);
 
   const store = readFileSync(join(HERE, 'live-store.ts'), 'utf8');
   const messagesCall = store.slice(
@@ -67,9 +76,14 @@ test('selectInBatches pages newest messages per lead and warns only on a full ca
     store.indexOf("selectInBatches<WarningRow>"),
   );
   assert.match(messagesCall, /shopper_dealer_messages/);
-  assert.match(messagesCall, /MESSAGE_BATCH_OPTIONS/);
+  assert.match(messagesCall, /messageDepth === 'detail' \? MESSAGE_DETAIL_OPTIONS : MESSAGE_LIST_OPTIONS/);
+  assert.equal(messagesCall.includes('MESSAGE_BATCH_OPTIONS'), false);
   const global = readFileSync(join(HERE, 'global-messaging.ts'), 'utf8');
-  assert.match(global, /selectInBatches<MessageRow>\([\s\S]*MESSAGE_BATCH_OPTIONS/);
+  assert.match(global, /selectInBatches<MessageRow>\([\s\S]*MESSAGE_LIST_OPTIONS/);
+  assert.equal(global.includes('MESSAGE_DETAIL_OPTIONS'), false);
+  assert.equal(global.includes('MESSAGE_BATCH_OPTIONS'), false);
+  const leadRoute = readFileSync(join(HERE, '../../app/api/dealer/v1/leads/[leadId]/route.ts'), 'utf8');
+  assert.match(leadRoute, /presentLiveConversation\(session, leadId, new Date\(\), 'detail'\)/);
 
   type Row = { id: string; deal_id: string; body: string };
   const leadA = Array.from({ length: 2_500 }, (_, index) => ({
@@ -118,7 +132,7 @@ test('selectInBatches pages newest messages per lead and warns only on a full ca
       'id, deal_id, body',
       'deal_id',
       ['lead-a', 'lead-b', 'lead-a'],
-      MESSAGE_BATCH_OPTIONS,
+      MESSAGE_DETAIL_OPTIONS,
     );
     const keptA = rows.filter((row) => row.deal_id === 'lead-a');
     const keptB = rows.filter((row) => row.deal_id === 'lead-b');
@@ -200,6 +214,103 @@ test('an unordered batch that fills the PostgREST cap logs a truncation warning'
   }
 });
 
+test('selectInBatches keeps at most 8 queries in flight', async () => {
+  let started = 0;
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const client = {
+    from() {
+      return {
+        select() {
+          return {
+            in() {
+              started += 1;
+              return gate.then(() => ({ data: [], error: null }));
+            },
+          };
+        },
+      };
+    },
+  };
+  const ids = Array.from({ length: SELECT_CONCURRENCY + 1 }, (_, index) => `id-${index}`);
+  const pending = selectInBatches(
+    client as unknown as SupabaseClient,
+    'shopper_deals',
+    'id',
+    'id',
+    ids,
+    { batchSize: 1 },
+  );
+  assert.equal(started, SELECT_CONCURRENCY);
+  release();
+  const rows = await pending;
+  assert.equal(started, ids.length);
+  assert.equal(rows.length, 0);
+});
+
+test('list message chunks stay on one newest-first page and log a full cap', async () => {
+  const rows = Array.from({ length: MESSAGE_LIST_ROW_CAP }, (_, index) => ({
+    id: `m-${index}`,
+    deal_id: 'lead-a',
+    body: 'preview-body shopper@example.com',
+  }));
+  const calls: { batch: string[]; range: [number, number] }[] = [];
+  const client = {
+    from() {
+      return {
+        select() {
+          return {
+            in(_column: string, batch: string[]) {
+              const builder = {
+                order() {
+                  return builder;
+                },
+                range(from: number, to: number) {
+                  calls.push({ batch: [...batch], range: [from, to] });
+                  return Promise.resolve({
+                    data: batch[0] === 'lead-0' ? rows.slice(from, to + 1) : [{ id: 'one', deal_id: batch[0], body: 'last' }],
+                    error: null,
+                  });
+                },
+              };
+              return builder;
+            },
+          };
+        },
+      };
+    },
+  };
+  const ids = Array.from({ length: SELECT_IN_BATCH + 1 }, (_, index) => `lead-${index}`);
+  const spy = spyWarn();
+  try {
+    const loaded = await selectInBatches(
+      client as unknown as SupabaseClient,
+      'shopper_dealer_messages',
+      'id, deal_id, body',
+      'deal_id',
+      ids,
+      MESSAGE_LIST_OPTIONS,
+    );
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0]?.batch.length, SELECT_IN_BATCH);
+    assert.equal(calls[1]?.batch.length, 1);
+    assert.deepEqual(calls[0]?.range, [0, POSTGREST_PAGE_SIZE - 1]);
+    assert.equal(loaded.length, MESSAGE_LIST_ROW_CAP + 1);
+    const logs = truncationLogs(spy.warnings, 'shopper_dealer_messages');
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0]?.batchSize, SELECT_IN_BATCH);
+    assert.equal(logs[0]?.rowsReturned, MESSAGE_LIST_ROW_CAP);
+    const encoded = JSON.stringify(logs[0]);
+    assert.equal(encoded.includes('@'), false);
+    assert.equal(encoded.includes('preview-body'), false);
+    assert.equal(encoded.includes('lead-0'), false);
+  } finally {
+    spy.restore();
+  }
+});
+
 test('liveReplyKeys expire on read and write and evict the oldest past the cap', () => {
   resetLiveReplyKeysForTests();
   try {
@@ -251,86 +362,60 @@ test('liveReplyKeys expire on read and write and evict the oldest past the cap',
     assert.equal(capped.has('k-1'), false);
     assert.equal(capped.has('k-extra'), true);
     assert.equal(capped.has(`k-${LIVE_REPLY_KEY_MAX - 1}`), true);
+
+    const maxKey = 'k'.repeat(LIVE_REPLY_KEY_MAX_LENGTH);
+    const oversized = 'k'.repeat(LIVE_REPLY_KEY_MAX_LENGTH + 1);
+    assert.equal(boundedLiveReplyKey(maxKey), maxKey);
+    assert.equal(boundedLiveReplyKey(`  ${maxKey}  `), maxKey);
+    assert.equal(boundedLiveReplyKey(oversized), null);
+    assert.equal(boundedLiveReplyKey('   '), null);
+    rememberLiveReplyKey('conv-len', maxKey, NOW);
+    rememberLiveReplyKey('conv-len', oversized, NOW);
+    const bounded = liveReplyKeysFor('conv-len', NOW);
+    assert.equal(bounded.has(maxKey), true);
+    assert.equal(bounded.has(oversized), false);
+    assert.equal([...bounded].every((key) => key.length <= LIVE_REPLY_KEY_MAX_LENGTH), true);
   } finally {
     resetLiveReplyKeysForTests();
   }
 });
 
-type FeeRow = {
-  deal_id: string;
-  rooftop_id: string | null;
-  amount_cents: number;
-  reason: string;
-  status: string;
-  created_at: string;
-};
-
 function soldClient(state: {
   soldAt: string | null;
-  fees: Set<string>;
-  inserts: FeeRow[];
+  tables: string[];
   updateError?: { message: string; code?: string } | null;
-  insertError?: { message: string; code?: string } | null;
-  matchMethod?: string | null;
 }) {
   return {
     from(table: string) {
-      if (table === 'shopper_dealer_conversations') {
-        return {
-          update(patch: { dealer_marked_sold_at?: string }) {
-            return {
-              eq(column: string, value: string) {
-                assert.equal(column, 'deal_id');
-                assert.equal(value, DEAL);
-                return {
-                  is(filter: string, expected: null) {
-                    assert.equal(filter, 'dealer_marked_sold_at');
-                    assert.equal(expected, null);
-                    return {
-                      select: async (columns: string) => {
-                        assert.equal(columns, 'deal_id');
-                        if (state.updateError) return { data: null, error: state.updateError };
-                        if (state.soldAt) return { data: [], error: null };
-                        state.soldAt = patch.dealer_marked_sold_at ?? null;
-                        return { data: [{ deal_id: DEAL }], error: null };
-                      },
-                    };
-                  },
-                };
-              },
-            };
-          },
-          select(columns: string) {
-            assert.equal(columns, 'match_method');
-            return {
-              eq(column: string, value: string) {
-                assert.equal(column, 'deal_id');
-                assert.equal(value, DEAL);
-                return {
-                  maybeSingle: async () => ({
-                    data: { match_method: state.matchMethod ?? 'vdp' },
-                    error: null,
-                  }),
-                };
-              },
-            };
-          },
-        };
+      state.tables.push(table);
+      if (table !== 'shopper_dealer_conversations') {
+        throw new Error(`mark-sold must not write ${table}`);
       }
-      if (table === 'dealer_close_fees') {
-        return {
-          insert: async (row: FeeRow) => {
-            state.inserts.push(row);
-            if (state.insertError) return { error: state.insertError };
-            if (state.fees.has(row.deal_id)) {
-              return { error: { code: '23505', message: 'duplicate key value violates unique constraint' } };
-            }
-            state.fees.add(row.deal_id);
-            return { error: null };
-          },
-        };
-      }
-      throw new Error(`unexpected table ${table}`);
+      return {
+        update(patch: { dealer_marked_sold_at?: string }) {
+          return {
+            eq(column: string, value: string) {
+              assert.equal(column, 'deal_id');
+              assert.equal(value, DEAL);
+              return {
+                is(filter: string, expected: null) {
+                  assert.equal(filter, 'dealer_marked_sold_at');
+                  assert.equal(expected, null);
+                  return {
+                    select: async (columns: string) => {
+                      assert.equal(columns, 'deal_id');
+                      if (state.updateError) return { data: null, error: state.updateError };
+                      if (state.soldAt) return { data: [], error: null };
+                      state.soldAt = patch.dealer_marked_sold_at ?? null;
+                      return { data: [{ deal_id: DEAL }], error: null };
+                    },
+                  };
+                },
+              };
+            },
+          };
+        },
+      };
     },
   };
 }
@@ -341,15 +426,20 @@ function openDeal(stage: ConversationStage = 'in_conversation') {
 
 test('markLiveSold claims sold once and treats 23505 as an idempotent success', async () => {
   const store = readFileSync(join(HERE, 'live-store.ts'), 'utf8');
-  const sold = store.slice(store.indexOf('export async function markLiveSold'), store.indexOf('export function parseInboxFilter'));
+  const sold = store.slice(store.indexOf('export async function commitLiveSold'), store.indexOf('export function parseInboxFilter'));
   assert.match(sold, /commitLiveSold\(/);
+  assert.match(sold, /ownerGmOnRooftop\(session, conversation\.rooftopId\)/);
+  assert.match(sold, /!isOpenStage\(conversation\.stage\) && conversation\.stage !== 'car_sold'/);
+  assert.equal(sold.includes('ensureSoldCloseFee'), false);
+  assert.equal(sold.includes('dealer_close_fees'), false);
+  assert.equal(sold.includes("conversation.stage !== 'sold'"), false);
   assert.match(store, /\.is\('dealer_marked_sold_at', null\)/);
   assert.match(store, /error\.code === '23505'/);
 
   const originalError = console.error;
   console.error = () => undefined;
   try {
-    const firstState = { soldAt: null as string | null, fees: new Set<string>(), inserts: [] as FeeRow[] };
+    const firstState = { soldAt: null as string | null, tables: [] as string[] };
     const firstClient = soldClient(firstState);
     const at = new Date('2026-10-28T18:00:00.000Z');
     const later = new Date('2026-10-28T18:05:00.000Z');
@@ -362,33 +452,22 @@ test('markLiveSold claims sold once and treats 23505 as an idempotent success', 
     assert.deepEqual(claimed, { ok: true, data: undefined });
     assert.deepEqual(retried, { ok: true, data: undefined });
     assert.equal(firstState.soldAt, at.toISOString());
-    assert.equal(firstState.fees.size, 1);
-    assert.equal(firstState.inserts.length, 2);
-    assert.equal(firstState.inserts[0]?.amount_cents, 30_000);
-    assert.equal(firstState.inserts[0]?.reason, 'shopper_confirmed_purchase');
-    assert.equal(firstState.inserts[0]?.status, 'due');
-    assert.equal(firstState.inserts[0]?.rooftop_id, ROOF);
-    assert.equal('email' in (firstState.inserts[0] ?? {}), false);
+    assert.deepEqual(firstState.tables, ['shopper_dealer_conversations', 'shopper_dealer_conversations']);
 
-    const duplicate = {
-      soldAt: null as string | null,
-      fees: new Set<string>([DEAL]),
-      inserts: [] as FeeRow[],
-    };
-    const duplicateResult = await commitLiveSold(
-      soldClient(duplicate) as unknown as SupabaseClient,
-      openDeal(),
-      at,
+    const already = { soldAt: at.toISOString(), tables: [] as string[] };
+    const alreadyResult = await commitLiveSold(
+      soldClient(already) as unknown as SupabaseClient,
+      openDeal('car_sold'),
+      later,
     );
-    assert.equal(duplicateResult.ok, true);
-    assert.equal(duplicate.fees.size, 1);
-    assert.equal(duplicate.inserts.length, 1);
+    assert.equal(alreadyResult.ok, true);
+    assert.equal(already.soldAt, at.toISOString());
+    assert.deepEqual(already.tables, ['shopper_dealer_conversations']);
 
     const uniqueUpdate = {
       soldAt: null as string | null,
-      fees: new Set<string>(),
-      inserts: [] as FeeRow[],
-      updateError: { code: '23505', message: 'duplicate key value violates unique constraint "dealer_close_fees_pkey"' },
+      tables: [] as string[],
+      updateError: { code: '23505', message: 'duplicate key value violates unique constraint' },
     };
     const uniqueResult = await commitLiveSold(
       soldClient(uniqueUpdate) as unknown as SupabaseClient,
@@ -397,39 +476,39 @@ test('markLiveSold claims sold once and treats 23505 as an idempotent success', 
     );
     assert.equal(uniqueResult.ok, true);
     assert.equal(uniqueUpdate.soldAt, null);
-    assert.equal(uniqueUpdate.fees.size, 1);
+    assert.deepEqual(uniqueUpdate.tables, ['shopper_dealer_conversations']);
 
-    const qa = {
-      soldAt: null as string | null,
-      fees: new Set<string>(),
-      inserts: [] as FeeRow[],
-      matchMethod: 'qa_allowlist',
-    };
-    const qaResult = await commitLiveSold(soldClient(qa) as unknown as SupabaseClient, openDeal(), at);
-    assert.equal(qaResult.ok, true);
-    assert.equal(qa.soldAt, at.toISOString());
-    assert.equal(qa.inserts.length, 0);
+    for (const stage of ['closed', 'no_reply'] as const) {
+      const calls: string[] = [];
+      const rejected = await commitLiveSold({
+        from(table: string) {
+          calls.push(table);
+          throw new Error(`${stage} path touched ${table}`);
+        },
+      } as unknown as SupabaseClient, openDeal(stage), at);
+      assert.deepEqual(rejected, { ok: false, error: 'conversation_closed' });
+      assert.deepEqual(calls, []);
+    }
 
-    const closedCalls: string[] = [];
-    const closed = await commitLiveSold({
+    const future = await commitLiveSold({
       from(table: string) {
-        closedCalls.push(table);
-        throw new Error(`closed path touched ${table}`);
+        throw new Error(`future stage touched ${table}`);
       },
-    } as unknown as SupabaseClient, openDeal('closed'), at);
-    assert.deepEqual(closed, { ok: false, error: 'conversation_closed' });
-    assert.deepEqual(closedCalls, []);
-    const noReply = await commitLiveSold({
-      from() {
-        throw new Error('no-reply path should not write');
-      },
-    } as unknown as SupabaseClient, openDeal('no_reply'), at);
-    assert.deepEqual(noReply, { ok: false, error: 'conversation_closed' });
+    } as unknown as SupabaseClient, openDeal('future_hold' as ConversationStage), at);
+    assert.deepEqual(future, { ok: false, error: 'conversation_closed' });
+
+    const openNumbers = { soldAt: null as string | null, tables: [] as string[] };
+    const numbers = await commitLiveSold(
+      soldClient(openNumbers) as unknown as SupabaseClient,
+      openDeal('numbers_shared'),
+      at,
+    );
+    assert.equal(numbers.ok, true);
+    assert.equal(openNumbers.soldAt, at.toISOString());
 
     const brokenUpdate = {
       soldAt: null as string | null,
-      fees: new Set<string>(),
-      inserts: [] as FeeRow[],
+      tables: [] as string[],
       updateError: { code: '08006', message: 'connection refused' },
     };
     await assert.rejects(
@@ -437,22 +516,7 @@ test('markLiveSold claims sold once and treats 23505 as an idempotent success', 
       (error: unknown) => error instanceof DealerDeskQueryError
         && error.message === 'Could not mark the conversation sold.',
     );
-    assert.equal(brokenUpdate.inserts.length, 0);
-    assert.equal(brokenUpdate.fees.size, 0);
-
-    const brokenFee = {
-      soldAt: null as string | null,
-      fees: new Set<string>(),
-      inserts: [] as FeeRow[],
-      insertError: { code: '42501', message: 'permission denied for dealer_close_fees' },
-    };
-    await assert.rejects(
-      () => commitLiveSold(soldClient(brokenFee) as unknown as SupabaseClient, openDeal(), at),
-      (error: unknown) => error instanceof DealerDeskQueryError
-        && error.message === 'Could not record the close fee.',
-    );
-    assert.equal(brokenFee.soldAt, at.toISOString());
-    assert.equal(brokenFee.fees.size, 0);
+    assert.deepEqual(brokenUpdate.tables, ['shopper_dealer_conversations']);
   } finally {
     console.error = originalError;
   }

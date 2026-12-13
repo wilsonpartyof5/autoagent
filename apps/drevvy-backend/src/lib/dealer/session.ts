@@ -101,6 +101,39 @@ export function sessionRooftopIds(session: DealerSession, requested?: string | n
   return ids.includes(requested) ? [requested] : [];
 }
 
+/** Role on one rooftop. Never the caller's highest role across memberships. */
+export function ownerGmOnRooftop(session: DealerSession, rooftopId: string): boolean {
+  return session.rooftops.some((rooftop) => rooftop.id === rooftopId && rooftop.role === 'owner_gm');
+}
+
+/**
+ * Billing scope. A named rooftop requires `owner_gm` on that rooftop.
+ * With no selection, only rooftops where this user is `owner_gm` are included.
+ */
+export function billingRooftopIds(session: DealerSession, requested?: string | null): string[] {
+  if (requested && requested !== 'all') {
+    if (!ownerGmOnRooftop(session, requested)) {
+      throw new DealerAuthError(
+        'Owner/GM access is required for this rooftop.',
+        403,
+        'forbidden',
+      );
+    }
+    return [requested];
+  }
+  const ids = session.rooftops
+    .filter((rooftop) => rooftop.role === 'owner_gm')
+    .map((rooftop) => rooftop.id);
+  if (ids.length === 0) {
+    throw new DealerAuthError(
+      'Owner/GM access is required for this rooftop.',
+      403,
+      'forbidden',
+    );
+  }
+  return ids;
+}
+
 function parseBearerToken(authorization: string | null): string | null {
   if (!authorization) return null;
   const match = authorization.match(/^Bearer\s+(\S+)$/i);

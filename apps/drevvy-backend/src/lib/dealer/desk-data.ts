@@ -66,7 +66,7 @@ export async function loadDeskConversation(
       return { source: 'live', items: [], conversation: null };
     }
     const [conversation, items] = await Promise.all([
-      presentLiveConversation(session, leadId),
+      presentLiveConversation(session, leadId, new Date(), 'detail'),
       listLiveInbox(session, 'all', null),
     ]);
     return { source: 'live', items: items ?? [], conversation };

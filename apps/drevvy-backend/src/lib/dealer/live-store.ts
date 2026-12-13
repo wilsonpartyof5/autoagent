@@ -5,7 +5,6 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-import { closeFeeForPurchase, matchMethodForDeal, recordDealerCloseFee } from '@/lib/shopper/close-fee';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { shopperFirstNameOnly } from './rooftop-match';
 import { presentFromConversation, toInboxItem } from './present';
@@ -25,7 +24,7 @@ import {
   validCents,
 } from './format';
 import type { DealerSession } from './session';
-import { sessionRooftopIds } from './session';
+import { ownerGmOnRooftop, sessionRooftopIds } from './session';
 import type {
   AnalyticsRange,
   AnalyticsSummary,
@@ -55,18 +54,30 @@ export const SELECT_IN_BATCH = 100;
 /** PostgREST's default max-rows. A page of this size is the truncation signal. */
 export const POSTGREST_PAGE_SIZE = 1_000;
 
+/** In-flight PostgREST queries inside one `selectInBatches` call. */
+export const SELECT_CONCURRENCY = 8;
+
 /**
- * One lead per message read. A shared 1,000-row cap across many leads can drop
- * another lead's newest messages. Paging stays inside this lead.
+ * List views share a chunk of leads and one newest-first page.
+ * A full page logs `dealer_desk_batch_truncated` with counts only.
+ */
+export const MESSAGE_LIST_ROW_CAP = POSTGREST_PAGE_SIZE;
+
+/**
+ * Single-lead detail only. One lead per read, newest first, paged up to this cap.
+ * List views and global messaging must not use this.
  */
 export const MESSAGE_LEAD_BATCH = 1;
 
-/** Newest messages kept for one lead. Older rows past this cap are dropped. */
+/** Newest messages kept for one lead on the detail read. */
 export const MESSAGE_ROWS_PER_LEAD = 2_000;
 
 /** In-memory reply idempotency. Swept on read and write; hard-capped oldest-first. */
 export const LIVE_REPLY_KEY_TTL_MS = 24 * 60 * 60 * 1000;
 export const LIVE_REPLY_KEY_MAX = 5_000;
+
+/** Stored reply keys stay short so one caller cannot bloat the map. */
+export const LIVE_REPLY_KEY_MAX_LENGTH = 128;
 
 /** Additive cap on the rooftop conversation list. Newest rows are kept. */
 export const DESK_CONVERSATION_LIMIT = 500;
@@ -437,18 +448,31 @@ export type SelectInBatchesOptions = {
   maxRowsPerBatch?: number;
 };
 
+const MESSAGE_NEWEST_FIRST: readonly SelectInBatchesOrder[] = [
+  { column: 'sent_at', ascending: false },
+  { column: 'id', ascending: false },
+];
+
 /**
- * Message reads: one lead at a time, newest `sent_at` then `id`, paged with
- * `.range` up to MESSAGE_ROWS_PER_LEAD. A full cap logs a truncation warning.
+ * List and global-messaging reads. Chunked `.in()` plus one newest-first page.
+ * Not one query per lead.
  */
-export const MESSAGE_BATCH_OPTIONS: SelectInBatchesOptions = {
+export const MESSAGE_LIST_OPTIONS: SelectInBatchesOptions = {
+  batchSize: SELECT_IN_BATCH,
+  pageSize: POSTGREST_PAGE_SIZE,
+  maxRowsPerBatch: MESSAGE_LIST_ROW_CAP,
+  orderBy: MESSAGE_NEWEST_FIRST,
+};
+
+/**
+ * Single-lead detail (`GET /api/dealer/v1/leads/:leadId` and the desk
+ * conversation page). Multi-page `.range` stays on that one lead.
+ */
+export const MESSAGE_DETAIL_OPTIONS: SelectInBatchesOptions = {
   batchSize: MESSAGE_LEAD_BATCH,
   pageSize: POSTGREST_PAGE_SIZE,
   maxRowsPerBatch: MESSAGE_ROWS_PER_LEAD,
-  orderBy: [
-    { column: 'sent_at', ascending: false },
-    { column: 'id', ascending: false },
-  ],
+  orderBy: MESSAGE_NEWEST_FIRST,
 };
 
 type BatchError = { message?: string; code?: string };
@@ -528,7 +552,29 @@ async function readIdBatch<T>(
 }
 
 /**
- * `.in` lookups for one column, in parallel batches of at most SELECT_IN_BATCH.
+ * Run batch reads with at most SELECT_CONCURRENCY queries in flight.
+ * The first wave starts synchronously so a short list still overlaps.
+ */
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await fn(items[index] as T);
+    }
+  }));
+  return results;
+}
+
+/**
+ * `.in` lookups for one column, at most SELECT_CONCURRENCY queries at once.
  * A Supabase error throws. An empty list is a real miss, not a hidden failure.
  * `allowMissingRelation` is only for a table that may not exist yet.
  * Ordered reads page with `.range` so a PostgREST max-rows cap cannot silently
@@ -547,7 +593,7 @@ export async function selectInBatches<T>(
   if (batches.length === 0) return [];
   let missingRelation = false;
   const pageSize = options.pageSize ?? POSTGREST_PAGE_SIZE;
-  const parts = await Promise.all(batches.map(async (batch) => {
+  const parts = await mapWithConcurrency(batches, SELECT_CONCURRENCY, async (batch) => {
     const loaded = await readIdBatch<T>(supabase, table, columns, column, batch, options);
     if (loaded.missing) {
       missingRelation = true;
@@ -562,7 +608,7 @@ export async function selectInBatches<T>(
       });
     }
     return loaded.rows;
-  }));
+  });
   if (missingRelation) {
     console.warn(JSON.stringify({ event: 'dealer_desk_relation_pending', table }));
     return [];
@@ -582,6 +628,7 @@ function isMissingDeskRelation(error: { message?: string; code?: string }): bool
 export async function loadLiveDeskBundle(
   rooftopIds: string[],
   dealId?: string,
+  messageDepth: 'list' | 'detail' = 'list',
 ): Promise<LiveDeskBundle | null> {
   const supabase = adminOrNull();
   if (!supabase || rooftopIds.length === 0) return null;
@@ -613,7 +660,7 @@ export async function loadLiveDeskBundle(
       'id, deal_id, author, kind, body, sent_at',
       'deal_id',
       dealIds,
-      MESSAGE_BATCH_OPTIONS,
+      messageDepth === 'detail' ? MESSAGE_DETAIL_OPTIONS : MESSAGE_LIST_OPTIONS,
     ),
     selectInBatches<WarningRow>(supabase, 'dealer_otd_warnings', 'deal_id, warning_number, body, removal_notice, created_at', 'deal_id', dealIds),
     selectInBatches<LifecycleRow>(
@@ -668,9 +715,10 @@ export async function presentLiveConversation(
   session: DealerSession,
   dealId: string,
   now = new Date(),
+  messages: 'list' | 'detail' = 'list',
 ): Promise<ConversationDetail | null> {
   if (!isDealId(dealId)) return null;
-  const bundle = await loadLiveDeskBundle(sessionRooftopIds(session), dealId);
+  const bundle = await loadLiveDeskBundle(sessionRooftopIds(session), dealId, messages);
   if (!bundle || bundle.conversations.length === 0) return null;
   const conversation = conversationsFromBundle(bundle)[0];
   return conversation ? presentFromConversation(conversation, now) : null;
@@ -689,10 +737,12 @@ export async function liveAnalytics(
 
 export async function liveBilling(
   session: DealerSession,
+  rooftopIds?: readonly string[],
 ): Promise<BillingSnapshot | null> {
   const supabase = adminOrNull();
   if (!supabase) return null;
-  const ids = sessionRooftopIds(session);
+  const ids = (rooftopIds ?? session.rooftops.map((rooftop) => rooftop.id))
+    .filter((id) => ownerGmOnRooftop(session, id));
   const fees = await selectInBatches<CloseFeeRow>(
     supabase,
     'dealer_close_fees',
@@ -883,8 +933,15 @@ export function liveReplyKeysFor(conversationId: string, nowMs: number): Readonl
   return keys;
 }
 
+/** Trimmed key of at most LIVE_REPLY_KEY_MAX_LENGTH, or null when it must not be stored. */
+export function boundedLiveReplyKey(key: string | null | undefined): string | null {
+  const trimmed = key?.trim() ?? '';
+  if (!trimmed || trimmed.length > LIVE_REPLY_KEY_MAX_LENGTH) return null;
+  return trimmed;
+}
+
 export function rememberLiveReplyKey(conversationId: string, key: string, nowMs: number): void {
-  const trimmed = key.trim();
+  const trimmed = boundedLiveReplyKey(key);
   if (!trimmed) return;
   sweepLiveReplyKeys(nowMs);
   const id = liveReplyKeyId(conversationId, trimmed);
@@ -907,11 +964,12 @@ export async function postLiveMessage(
   const text = body.trim();
   if (!text) return fail('empty_message');
   if (text.length > MESSAGE_LIMIT) return fail('message_too_long');
+  const replyKey = boundedLiveReplyKey(idempotencyKey);
   return mutateLive(session, dealId, now, async (supabase, conversation) => {
     if (isDuplicateDealerReply(
       conversation.messages,
       text,
-      idempotencyKey,
+      replyKey,
       liveReplyKeysFor(conversation.id, now.getTime()),
     )) {
       return { ok: true, data: undefined };
@@ -927,8 +985,7 @@ export async function postLiveMessage(
     if (!conversation.firstReplyAt) patch.first_reply_at = sentAt;
     if (Object.keys(patch).length > 0) await patchConversation(supabase, conversation.id, patch);
     await afterDealerReply(supabase, conversation, text, now);
-    const key = idempotencyKey?.trim();
-    if (key) rememberLiveReplyKey(conversation.id, key, now.getTime());
+    if (replyKey) rememberLiveReplyKey(conversation.id, replyKey, now.getTime());
     return { ok: true, data: undefined };
   });
 }
@@ -1010,42 +1067,17 @@ async function claimDealerMarkedSold(
   return (updated.data ?? []).length > 0 ? 'claimed' : 'already_sold';
 }
 
-/**
- * One close-fee row per deal. A duplicate insert (23505) is success, not a
- * second fee and not a 500. QA allowlist deals stay unbilled, matching the
- * shopper confirm path. Desk mark-sold and shopper confirm share this row.
- */
-async function ensureSoldCloseFee(
-  supabase: SupabaseClient,
-  conversation: Pick<Conversation, 'id' | 'rooftopId'>,
-  now: Date,
-): Promise<'ok' | 'failed'> {
-  const method = await matchMethodForDeal(supabase, conversation.id);
-  if (method === 'qa_allowlist') return 'ok';
-  const fee = await recordDealerCloseFee(supabase, closeFeeForPurchase({
-    dealId: conversation.id,
-    rooftopId: conversation.rooftopId,
-    at: now.toISOString(),
-  }));
-  if (fee.recorded || fee.alreadyRecorded) return 'ok';
-  return 'failed';
-}
-
 export async function commitLiveSold(
   supabase: SupabaseClient,
   conversation: Pick<Conversation, 'id' | 'stage' | 'rooftopId'>,
   now: Date,
 ): Promise<DealerResult<void>> {
-  if (conversation.stage === 'closed' || conversation.stage === 'no_reply') {
+  if (!isOpenStage(conversation.stage) && conversation.stage !== 'car_sold') {
     return fail('conversation_closed');
   }
   const claim = await claimDealerMarkedSold(supabase, conversation.id, now.toISOString());
   if (claim === 'failed') {
     throw new DealerDeskQueryError('Could not mark the conversation sold.');
-  }
-  const fee = await ensureSoldCloseFee(supabase, conversation, now);
-  if (fee === 'failed') {
-    throw new DealerDeskQueryError('Could not record the close fee.');
   }
   return { ok: true, data: undefined };
 }
@@ -1055,9 +1087,10 @@ export async function markLiveSold(
   dealId: string,
   now = new Date(),
 ): Promise<DealerResult<ConversationDetail>> {
-  return mutateLive(session, dealId, now, (supabase, conversation) => (
-    commitLiveSold(supabase, conversation, now)
-  ));
+  return mutateLive(session, dealId, now, async (supabase, conversation) => {
+    if (!ownerGmOnRooftop(session, conversation.rooftopId)) return fail('forbidden');
+    return commitLiveSold(supabase, conversation, now);
+  });
 }
 
 export function parseInboxFilter(url: string): InboxFilter | null {

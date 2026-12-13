@@ -30,6 +30,7 @@ const ERROR_COPY: Record<DealerDemoError, string> = {
   message_too_long: 'That message is too long.',
   invalid_price: 'Enter a price in dollars, at least $1.',
   conversation_closed: 'Closed conversations stay closed.',
+  forbidden: 'Only an Owner/GM on this rooftop can do that.',
 };
 
 export function ConversationPane({

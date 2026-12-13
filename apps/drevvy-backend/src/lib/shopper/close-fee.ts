@@ -1,6 +1,5 @@
 /**
- * In-network close fee. $300 once per sale. Shopper confirm and desk mark-sold
- * share the row. deal_id is unique, so a second insert is 23505 and a no-op.
+ * In-network close fee. The dealer pays $300 when the shopper confirms a purchase.
  * Stripe is not connected; rows stay `due`.
  */
 

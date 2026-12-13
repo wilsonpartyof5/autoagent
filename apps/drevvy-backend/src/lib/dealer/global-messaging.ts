@@ -19,7 +19,7 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import {
   DealerDeskQueryError,
   deriveConversationStage,
-  MESSAGE_BATCH_OPTIONS,
+  MESSAGE_LIST_OPTIONS,
   selectInBatches,
 } from './live-store';
 import { isOpenStage, STAGE_LABEL } from './format';
@@ -351,7 +351,7 @@ async function selectMessageRows(
       GLOBAL_MESSAGE_COLUMNS,
       'deal_id',
       dealIds,
-      MESSAGE_BATCH_OPTIONS,
+      MESSAGE_LIST_OPTIONS,
     );
   } catch (error) {
     if (error instanceof DealerDeskQueryError) return null;

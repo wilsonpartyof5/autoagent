@@ -48,10 +48,10 @@ export const SHARE_NUMBERS_DISCLAIMER =
 
 export const CLOSE_FEE_CENTS = 30_000;
 
-export const CLOSE_FEE_COPY = '$300 once per confirmed sale';
+export const CLOSE_FEE_COPY = '$300 when the shopper confirms a purchase';
 
 export const MARK_SOLD_CONFIRM =
-  'Mark this car sold on the desk? That records the $300 close fee as due if it is not already recorded. Nothing is charged now. Stripe is not connected.';
+  'Mark this car sold on the desk? That does not charge the dealer. The $300 fee is due only when the shopper confirms the purchase. Nothing is charged now. Stripe is not connected.';
 
 const MAX_CENTS = 200_000_000;
 

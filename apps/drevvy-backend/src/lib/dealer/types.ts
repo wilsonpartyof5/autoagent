@@ -159,7 +159,8 @@ export type DealerDemoError =
   | 'empty_message'
   | 'message_too_long'
   | 'invalid_price'
-  | 'conversation_closed';
+  | 'conversation_closed'
+  | 'forbidden';
 
 export const DEMO_ROOFTOP = {
   name: 'Demo Rooftop',

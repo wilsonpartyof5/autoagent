@@ -9,7 +9,7 @@ This is not the dealer portal removed in October 2026. The public page at `/deal
 - Packs are **generic keys**. Spend kind is assigned at use: market intel, or a dealer conversation when the listing matches an onboarded rooftop.
 - Off-network OTD request CTA is **free** (no key). Persist for analytics/acquisition only. Not chat. Not Telnyx.
 - The 7-day conversation-key no-reply refund clock starts at **confirmed delivery**, not send or outreach.
-- **$300 close fee:** recorded once per sale, when the shopper confirms a purchase or the desk marks the car sold, whichever is first. A retry does not add a second row. Stripe is not connected; live rows stay `due`.
+- **$300 close fee:** the dealer pays when the **shopper confirms a purchase**. Not when a dealer marks sold. Stripe is not connected; live rows stay `due`.
 - In-network dealers see the shopper **first name only**.
 
 ## Drevvy Desk
@@ -75,8 +75,8 @@ The inbox timer is a display value. It is not an SLA policy.
 | `GET`  | `/api/dealer/v1/leads/:leadId`                              | `{ source, conversation }` including `messages`             |
 | `POST` | `/api/dealer/v1/leads/:leadId/messages`                     | `{ body }`                                                  |
 | `POST` | `/api/dealer/v1/leads/:leadId/numbers`                      | `{ statedPriceCents, writtenOtdCents?, note? }`             |
-| `POST` | `/api/dealer/v1/leads/:leadId/sold`                         | Marks an open conversation **Car sold**. Records one `dealer_close_fees` row when that deal does not already have one. A retry is idempotent (`23505`). Stripe is not connected. |
-| `GET`  | `/api/dealer/v1/billing`                                    | Close-fee rows for the member rooftops. No card is charged. |
+| `POST` | `/api/dealer/v1/leads/:leadId/sold`                         | Marks an open conversation **Car sold** on the desk. Requires `owner_gm` on that lead's rooftop. Does not write `dealer_close_fees`. Live `dealer_close_fees` rows are written only when the **shopper confirms a purchase**. |
+| `GET`  | `/api/dealer/v1/billing?rooftopId=`                         | Close-fee rows for the selected rooftop, or every rooftop where this user is `owner_gm`. Not the caller's highest role. No card is charged. |
 | `GET`  | `/api/dealer/v1/analytics?range=7d\|30d\|90d`               | reply rate, median minutes, started, closed, numbers shared |
 
 The route name `leads` matches the information architecture. The screen label is **Conversation**.
@@ -166,7 +166,7 @@ The market-intel spend is not refunded.
 
 ## Close fee
 
-When the shopper confirms a purchase (`POST .../outcome` with `bought: true`), or the desk marks the car sold, record `$300` (`30000` cents) on `dealer_close_fees` with reason `shopper_confirmed_purchase` and status `due`. `deal_id` is the primary key, so the second writer gets `23505` and does not add another fee. Stripe is not connected. The desk `/sold` mock may still append a placeholder charge in memory; the live fee is the `dealer_close_fees` row.
+When the shopper confirms a purchase (`POST .../outcome` with `bought: true`), record `$300` (`30000` cents) on `dealer_close_fees` with reason `shopper_confirmed_purchase` and status `due`. A dealer `end`/`sold` event does not write this row. Stripe is not connected. The desk `/sold` mock may still append a placeholder charge in memory; that is not the live fee.
 
 ## Run
 
@@ -199,7 +199,7 @@ pnpm --filter @drevvy/backend typecheck
 | Stage, reply timer, analytics             | Derived from that chat table plus OTD / sold flags, scoped to member rooftops.                                          |
 | Doc fee default                           | Settings only. Not a quote. Preview-gated.                                                                              |
 
-A salesperson reply moves **New request** to **In conversation** and clears “needs reply.” **Share numbers** moves an open conversation to **Numbers shared** and stores the stated price. **Closed** and **No reply** stay closed. **Car sold** is idempotent: a second mark does not change the first timestamp or add a second close fee.
+A salesperson reply moves **New request** to **In conversation** and clears “needs reply.” **Share numbers** moves an open conversation to **Numbers shared** and stores the stated price. **Closed**, **Car sold**, and **No reply** stay closed. Desk mark-sold does not write `dealer_close_fees`.
 
 ## Open questions
 

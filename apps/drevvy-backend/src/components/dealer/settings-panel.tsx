@@ -106,7 +106,7 @@ export function SettingsPanel({
           {CLOSE_FEE_COPY}
         </p>
         <p className="mut">
-          Recorded once when the sale is confirmed. Day-to-day use is free.
+          Charged when the shopper confirms a purchase. Day-to-day use is free.
           Stripe is not connected. Shopper keys never appear here.
         </p>
         <div className="otd" style={{ marginTop: 12 }}>
