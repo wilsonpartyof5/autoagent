@@ -13,6 +13,7 @@ import { createClient } from '@/lib/supabase/server';
 import {
   DEMO_DEALER_COOKIE,
   demoSessionSecret,
+  isDemoDeskAllowed,
   openDemoDealerSession,
 } from './demo-session';
 
@@ -360,6 +361,7 @@ export async function loadDealerSession(
 }
 
 async function loadDemoDealerSession(): Promise<DealerSession | null> {
+  if (!isDemoDeskAllowed()) return null;
   const secret = demoSessionSecret();
   if (!secret) return null;
   const jar = await cookies();
@@ -369,6 +371,7 @@ async function loadDemoDealerSession(): Promise<DealerSession | null> {
 export async function loadDealerPageSession(options?: DealerAuthOptions): Promise<DealerSession | null> {
   const live = await loadDealerSession(undefined, options);
   if (live) return live;
+  if (!isDemoDeskAllowed()) return null;
   return loadDemoDealerSession();
 }
 

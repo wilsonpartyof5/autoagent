@@ -13,27 +13,39 @@ export const MARKETING_AUTH_HOSTS = ['www.drevvy.com', 'drevvy.com'] as const;
 
 const AUTH_CODE = /^[A-Za-z0-9_-]{8,512}$/;
 
-export function dealerAuthRedirectTo(origin: string): string | null {
+export function dealerAuthRedirectTo(
+  origin: string,
+  env: { NODE_ENV?: string; VERCEL_ENV?: string } = process.env,
+): string | null {
   let url: URL;
   try {
     url = new URL(origin);
   } catch {
     return null;
   }
-  if (!allowedDeskOrigin(url)) return null;
+  if (!allowedDeskOrigin(url, env)) return null;
   url.pathname = DEALER_AUTH_CALLBACK_PATH;
   url.search = '';
   url.hash = '';
   return url.toString();
 }
 
-function allowedDeskOrigin(url: URL): boolean {
+function localDeskOriginAllowed(env: { NODE_ENV?: string; VERCEL_ENV?: string }): boolean {
+  if (env.VERCEL_ENV === 'production') return false;
+  if (env.NODE_ENV === 'production' && env.VERCEL_ENV !== 'preview') return false;
+  return true;
+}
+
+function allowedDeskOrigin(
+  url: URL,
+  env: { NODE_ENV?: string; VERCEL_ENV?: string },
+): boolean {
+  if (url.username || url.password) return false;
   const host = url.hostname.toLowerCase();
   if (host === 'admin.drevvy.com') return url.protocol === 'https:';
-  if (host === 'localhost' || host === '127.0.0.1') {
-    return url.protocol === 'http:' || url.protocol === 'https:';
+  if ((host === 'localhost' || host === '127.0.0.1') && localDeskOriginAllowed(env)) {
+    return url.protocol === 'http:';
   }
-  if (host.endsWith('.vercel.app')) return url.protocol === 'https:';
   return false;
 }
 

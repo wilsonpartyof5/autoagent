@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { DEMO_ROOFTOPS } from './demo-org';
+
 import {
   demoSessionSecret,
+  isDemoDeskAllowed,
   openDemoDealerSession,
   readDemoAcceptance,
   sealDemoDealerSession,
@@ -12,11 +17,58 @@ import {
 
 const SECRET = 'test-demo-session-secret';
 const NOW = Date.parse('2026-10-28T16:00:00.000Z');
+const HERE = dirname(fileURLToPath(import.meta.url));
+
+test('demo desk is off in production and does not reuse another secret', () => {
+  assert.equal(isDemoDeskAllowed({ NODE_ENV: 'development' }), true);
+  assert.equal(isDemoDeskAllowed({ NODE_ENV: 'test' }), true);
+  assert.equal(isDemoDeskAllowed({ NODE_ENV: 'production', VERCEL_ENV: 'preview' }), true);
+  assert.equal(isDemoDeskAllowed({ VERCEL_ENV: 'production' }), false);
+  assert.equal(isDemoDeskAllowed({ NODE_ENV: 'production' }), false);
+  assert.equal(isDemoDeskAllowed({ NODE_ENV: 'production', VERCEL_ENV: 'production' }), false);
+  assert.equal(isDemoDeskAllowed({ NODE_ENV: 'development', VERCEL_ENV: 'production' }), false);
+
+  assert.equal(demoSessionSecret({}), null);
+  assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: 'short' }), null);
+  assert.equal(demoSessionSecret({ CRON_SECRET: SECRET }), null);
+  assert.equal(demoSessionSecret({ SUPABASE_JWT_SECRET: SECRET }), null);
+  assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET, CRON_SECRET: 'other-secret-value' }), SECRET);
+  assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET, VERCEL_ENV: 'production' }), null);
+  assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET, NODE_ENV: 'production' }), null);
+  assert.equal(
+    demoSessionSecret({ DEMO_DESK_SECRET: SECRET, NODE_ENV: 'production', VERCEL_ENV: 'preview' }),
+    SECRET,
+  );
+
+  const source = readFileSync(join(HERE, 'demo-session.ts'), 'utf8');
+  assert.equal(source.includes('SUPABASE_JWT_SECRET'), false);
+  assert.equal(source.includes('CRON_SECRET'), false);
+  assert.match(source, /DEMO_DESK_SECRET/);
+
+  const session = readFileSync(join(HERE, 'session.ts'), 'utf8');
+  const pageSession = session.slice(
+    session.indexOf('export async function loadDealerPageSession'),
+    session.indexOf('export async function requireDealerPageSession'),
+  );
+  assert.match(pageSession, /isDemoDeskAllowed\(\)/);
+  assert.match(pageSession, /if \(!isDemoDeskAllowed\(\)\) return null/);
+
+  const actions = readFileSync(join(HERE, '../../app/dealer/demo-actions.ts'), 'utf8');
+  const accept = actions.slice(
+    actions.indexOf('export async function acceptDemoOnboarding'),
+    actions.indexOf('export async function signOutDealer'),
+  );
+  assert.match(accept, /isDemoDeskAllowed\(\)/);
+  const gate = accept.indexOf('isDemoDeskAllowed');
+  const issued = accept.indexOf('DEMO_DEALER_COOKIE');
+  assert.ok(gate >= 0 && issued > gate);
+});
 
 test('demo session cookie round-trips and rejects tampering', () => {
   assert.equal(demoSessionSecret({}), null);
   assert.equal(demoSessionSecret({ CRON_SECRET: 'short' }), null);
-  assert.equal(demoSessionSecret({ SUPABASE_JWT_SECRET: SECRET }), SECRET);
+  assert.equal(demoSessionSecret({ SUPABASE_JWT_SECRET: SECRET }), null);
+  assert.equal(demoSessionSecret({ DEMO_DESK_SECRET: SECRET }), SECRET);
 
   const token = sealDemoDealerSession(SECRET, NOW);
   const session = openDemoDealerSession(token, SECRET, NOW + 1000);
