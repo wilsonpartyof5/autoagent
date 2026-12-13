@@ -37,19 +37,24 @@ end $$;
 alter table public.dealerships
   add column if not exists onboard_source text;
 
-do $$
-begin
-  if not exists (
-    select 1
-    from pg_constraint
-    where conname = 'dealerships_onboard_source_check'
-      and conrelid = 'public.dealerships'::regclass
-  ) then
-    alter table public.dealerships
-      add constraint dealerships_onboard_source_check
-      check (onboard_source is null or onboard_source in ('self_serve', 'admin', 'qa'));
-  end if;
-end $$;
+alter table public.dealerships
+  add column if not exists is_qa boolean not null default false;
+
+-- Prod already has dealerships_onboard_source_check for
+-- ('otd_request','sales','inbound','referral'), including live inbound and
+-- NULL rows. Drop and re-add the union so self_serve, admin, and qa fit
+-- without rejecting those existing values. NULL stays allowed.
+alter table public.dealerships
+  drop constraint if exists dealerships_onboard_source_check;
+
+alter table public.dealerships
+  add constraint dealerships_onboard_source_check
+  check (
+    onboard_source is null
+    or onboard_source in (
+      'otd_request', 'sales', 'inbound', 'referral', 'self_serve', 'admin', 'qa'
+    )
+  );
 
 create table if not exists public.dealer_invites (
   id uuid primary key default gen_random_uuid(),
@@ -220,9 +225,14 @@ update public.user_dealerships
 set role = case lower(regexp_replace(btrim(role), '[[:space:]/-]+', '_', 'g'))
   when 'owner_gm' then 'gm'
   when 'general_manager' then 'gm'
+  when 'general_sales_manager' then 'gsm'
   when 'sales_manager' then 'gsm'
-  when 'bdc' then 'internet_rep'
+  when 'manager' then 'gsm'
   when 'bdc_manager' then 'internet_lead'
+  when 'internet_manager' then 'internet_lead'
+  when 'bdc' then 'internet_rep'
+  when 'internet' then 'internet_rep'
+  when 'sales' then 'salesperson'
   when 'owner' then 'owner'
   when 'gm' then 'gm'
   when 'gsm' then 'gsm'
@@ -235,9 +245,14 @@ where role is not null
   and role is distinct from case lower(regexp_replace(btrim(role), '[[:space:]/-]+', '_', 'g'))
     when 'owner_gm' then 'gm'
     when 'general_manager' then 'gm'
+    when 'general_sales_manager' then 'gsm'
     when 'sales_manager' then 'gsm'
-    when 'bdc' then 'internet_rep'
+    when 'manager' then 'gsm'
     when 'bdc_manager' then 'internet_lead'
+    when 'internet_manager' then 'internet_lead'
+    when 'bdc' then 'internet_rep'
+    when 'internet' then 'internet_rep'
+    when 'sales' then 'salesperson'
     when 'owner' then 'owner'
     when 'gm' then 'gm'
     when 'gsm' then 'gsm'
@@ -402,17 +417,8 @@ create trigger admin_inspect_audit_no_truncate
   for each statement
   execute function private.reject_append_only_mutation();
 
-drop trigger if exists security_events_no_update_delete on public.security_events;
-create trigger security_events_no_update_delete
-  before update or delete on public.security_events
-  for each row
-  execute function private.reject_append_only_mutation();
-
-drop trigger if exists security_events_no_truncate on public.security_events;
-create trigger security_events_no_truncate
-  before truncate on public.security_events
-  for each statement
-  execute function private.reject_append_only_mutation();
+-- Phase 1A already installed security_events_immutable and
+-- security_events_no_truncate. Do not drop or replace those triggers.
 
 alter table public.dealer_groups enable row level security;
 alter table public.dealer_groups force row level security;
@@ -551,6 +557,19 @@ begin
   end if;
   if to_regclass('public.inventory_vehicles') is not null then
     execute 'drop policy if exists "Platform admins can view legacy inventory" on public.inventory_vehicles';
+  end if;
+  if to_regclass('public.profiles') is not null then
+    execute 'drop policy if exists "Platform admins can view profiles" on public.profiles';
+  end if;
+  if to_regclass('public.user_preferences') is not null then
+    execute 'drop policy if exists "Platform admins can view user preferences" on public.user_preferences';
+    execute 'drop policy if exists "Platform admins can view preferences" on public.user_preferences';
+  end if;
+  if to_regclass('public.app_sessions') is not null then
+    execute 'drop policy if exists "Platform admins can view app sessions" on public.app_sessions';
+  end if;
+  if to_regclass('public.app_events') is not null then
+    execute 'drop policy if exists "Platform admins can view app events" on public.app_events';
   end if;
   if to_regclass('public.dealership_billing_accounts') is not null then
     execute $p$
@@ -728,191 +747,155 @@ declare
   v_otd jsonb;
   v_vendor jsonb;
   v_billing bigint;
+  v_new bigint;
+  v_window bigint;
+  v_missing jsonb := '[]'::jsonb;
 begin
   v_days := least(92, greatest(1, coalesce(p_days, 30)));
   v_since := pg_catalog.now() - make_interval(days => v_days);
   v_scan_start := pg_catalog.now() - make_interval(days => greatest(v_days, 30));
 
-  create temporary table if not exists alpha_admin_activity (
+  create temporary table if not exists pg_temp.alpha_admin_activity (
     user_id uuid not null,
     active_at timestamptz not null
   ) on commit drop;
-  create temporary table if not exists alpha_admin_prior (
-    user_id uuid primary key
-  ) on commit drop;
-  truncate alpha_admin_activity;
-  truncate alpha_admin_prior;
+  truncate pg_temp.alpha_admin_activity;
 
   begin
-    insert into alpha_admin_activity (user_id, active_at)
+    insert into pg_temp.alpha_admin_activity (user_id, active_at)
     select d.consumer_user_id, d.created_at
     from public.shopper_deals d
     where d.created_at >= v_scan_start
       and d.consumer_user_id is not null;
-    insert into alpha_admin_activity (user_id, active_at)
+    insert into pg_temp.alpha_admin_activity (user_id, active_at)
     select d.consumer_user_id, d.updated_at
     from public.shopper_deals d
     where d.updated_at >= v_scan_start
       and d.consumer_user_id is not null;
-    insert into alpha_admin_prior (user_id)
-    select distinct d.consumer_user_id
-    from public.shopper_deals d
-    where d.created_at < v_since
-      and d.consumer_user_id is not null
-    on conflict (user_id) do nothing;
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.shopper_deals');
   end;
 
   begin
-    insert into alpha_admin_activity (user_id, active_at)
+    insert into pg_temp.alpha_admin_activity (user_id, active_at)
     select e.user_id, e.created_at
     from public.shopper_credit_events e
     where e.created_at >= v_scan_start
       and e.user_id is not null;
-    insert into alpha_admin_prior (user_id)
-    select distinct e.user_id
-    from public.shopper_credit_events e
-    where e.created_at < v_since
-      and e.user_id is not null
-    on conflict (user_id) do nothing;
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.shopper_credit_events');
   end;
 
   begin
-    insert into alpha_admin_activity (user_id, active_at)
-    select h.user_id, h.created_at
-    from public.shopper_market_lookup_hits h
-    where h.created_at >= v_scan_start;
-    insert into alpha_admin_prior (user_id)
-    select distinct h.user_id
-    from public.shopper_market_lookup_hits h
-    where h.created_at < v_since
-    on conflict (user_id) do nothing;
+    if to_regclass('public.shopper_market_lookup_hits') is null then
+      v_missing := v_missing || jsonb_build_array('public.shopper_market_lookup_hits');
+    else
+      insert into pg_temp.alpha_admin_activity (user_id, active_at)
+      select h.user_id, h.created_at
+      from public.shopper_market_lookup_hits h
+      where h.created_at >= v_scan_start;
+    end if;
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.shopper_market_lookup_hits');
   end;
 
   begin
-    insert into alpha_admin_activity (user_id, active_at)
+    insert into pg_temp.alpha_admin_activity (user_id, active_at)
     select c.consumer_user_id, m.sent_at
     from public.shopper_dealer_messages m
     join public.shopper_dealer_conversations c on c.deal_id = m.deal_id
     where m.author = 'shopper'
       and m.sent_at >= v_scan_start
       and c.consumer_user_id is not null;
-    insert into alpha_admin_prior (user_id)
-    select distinct c.consumer_user_id
-    from public.shopper_dealer_messages m
-    join public.shopper_dealer_conversations c on c.deal_id = m.deal_id
-    where m.author = 'shopper'
-      and m.sent_at < v_since
-      and c.consumer_user_id is not null
-    on conflict (user_id) do nothing;
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.shopper_dealer_messages');
   end;
 
   begin
-    if to_regclass('public.drevvy_search_queries') is not null then
+    if to_regclass('public.drevvy_search_queries') is null then
+      v_missing := v_missing || jsonb_build_array('public.drevvy_search_queries');
+    else
       execute $search_activity$
-        insert into alpha_admin_activity (user_id, active_at)
-        select q.user_id, q.created_at
+        insert into pg_temp.alpha_admin_activity (user_id, active_at)
+        select q.consumer_user_id, q.created_at
         from public.drevvy_search_queries q
         where q.created_at >= $1
-          and q.user_id is not null
+          and q.consumer_user_id is not null
       $search_activity$ using v_scan_start;
-      execute $search_prior$
-        insert into alpha_admin_prior (user_id)
-        select distinct q.user_id
-        from public.drevvy_search_queries q
-        where q.created_at < $1
-          and q.user_id is not null
-        on conflict (user_id) do nothing
-      $search_prior$ using v_since;
     end if;
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.drevvy_search_queries');
   end;
 
   begin
-    if to_regclass('public.drevvy_fair_use_daily') is not null then
+    if to_regclass('public.drevvy_fair_use_daily') is null then
+      v_missing := v_missing || jsonb_build_array('public.drevvy_fair_use_daily');
+    else
       execute $fair_activity$
-        insert into alpha_admin_activity (user_id, active_at)
-        select f.user_id, f.day::timestamptz
+        insert into pg_temp.alpha_admin_activity (user_id, active_at)
+        select f.consumer_user_id, f.day::timestamptz
         from public.drevvy_fair_use_daily f
         where f.day >= $1::date
-          and f.user_id is not null
+          and f.consumer_user_id is not null
       $fair_activity$ using v_scan_start;
     end if;
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.drevvy_fair_use_daily');
   end;
 
   begin
-    delete from alpha_admin_activity a
+    delete from pg_temp.alpha_admin_activity a
     using public.consumer_profiles p
     where p.user_id = a.user_id
       and p.status = 'disabled';
-    delete from alpha_admin_prior prior
-    using public.consumer_profiles p
-    where p.user_id = prior.user_id
-      and p.status = 'disabled';
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.consumer_profiles');
+  end;
+
+  select count(distinct user_id)
+  into v_window
+  from pg_temp.alpha_admin_activity
+  where active_at >= v_since;
+
+  v_new := 0;
+  begin
+    select count(*)
+    into v_new
+    from public.consumer_profiles p
+    where p.created_at >= v_since
+      and coalesce(p.status, 'active') <> 'disabled';
+  exception
+    when undefined_table or undefined_column then
+      v_missing := v_missing || jsonb_build_array('public.consumer_profiles');
+      v_new := 0;
   end;
 
   select jsonb_build_object(
     'dau', (
       select count(distinct user_id)
-      from alpha_admin_activity
+      from pg_temp.alpha_admin_activity
       where active_at >= pg_catalog.now() - interval '1 day'
     ),
     'wau', (
       select count(distinct user_id)
-      from alpha_admin_activity
+      from pg_temp.alpha_admin_activity
       where active_at >= pg_catalog.now() - interval '7 days'
     ),
     'mau', (
       select count(distinct user_id)
-      from alpha_admin_activity
+      from pg_temp.alpha_admin_activity
       where active_at >= pg_catalog.now() - interval '30 days'
     ),
-    'window_active', (
-      select count(distinct user_id)
-      from alpha_admin_activity
-      where active_at >= v_since
-    ),
-    'new_shoppers', (
-      select count(*)
-      from (
-        select distinct a.user_id
-        from alpha_admin_activity a
-        where a.active_at >= v_since
-          and not exists (
-            select 1 from alpha_admin_prior p where p.user_id = a.user_id
-          )
-      ) fresh
-    ),
-    'returning_shoppers', (
-      select count(*)
-      from (
-        select distinct a.user_id
-        from alpha_admin_activity a
-        where a.active_at >= v_since
-          and exists (
-            select 1 from alpha_admin_prior p where p.user_id = a.user_id
-          )
-      ) returning_shoppers
-    )
+    'window_active', v_window,
+    'new_shoppers', v_new,
+    'returning_shoppers', greatest(0, v_window - v_new)
   )
   into v_active;
 
@@ -924,7 +907,9 @@ begin
     'top_make_model', '[]'::jsonb
   );
   begin
-    if to_regclass('public.drevvy_search_queries') is not null then
+    if to_regclass('public.drevvy_search_queries') is null then
+      v_missing := v_missing || jsonb_build_array('public.drevvy_search_queries');
+    else
       execute $search_panel$
         with rows as (
           select
@@ -968,17 +953,19 @@ begin
     end if;
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.drevvy_search_queries');
   end;
 
   v_fair_use := jsonb_build_object('available', false, 'total_asks', 0, 'cap_hits', 0);
   begin
-    if to_regclass('public.drevvy_fair_use_daily') is not null then
+    if to_regclass('public.drevvy_fair_use_daily') is null then
+      v_missing := v_missing || jsonb_build_array('public.drevvy_fair_use_daily');
+    else
       execute $fair_panel$
         select jsonb_build_object(
           'available', true,
           'total_asks', coalesce(sum(asks), 0),
-          'cap_hits', coalesce(sum(case when cap_hit then 1 else 0 end), 0)
+          'cap_hits', coalesce(sum(case when cap_hit_logged then 1 else 0 end), 0)
         )
         from public.drevvy_fair_use_daily
         where day >= $1::date
@@ -988,28 +975,36 @@ begin
     end if;
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.drevvy_fair_use_daily');
   end;
 
+  -- Current buckets only. The table is pruned daily, so this is not a window sum.
   v_discover := jsonb_build_object(
+    'scope', 'point_in_time',
+    'note', 'public_discover_rate_limits is pruned daily and is not a 30-day cumulative total',
     'disc_search', 0,
     'disc_detail', 0,
     'ask_user', 0,
     'ask_ip', 0
   );
   begin
-    select jsonb_build_object(
-      'disc_search', coalesce(sum(hit_count) filter (where bucket like 'disc:search%'), 0),
-      'disc_detail', coalesce(sum(hit_count) filter (where bucket like 'disc:detail%'), 0),
-      'ask_user', coalesce(sum(hit_count) filter (where bucket like 'ask:u%'), 0),
-      'ask_ip', coalesce(sum(hit_count) filter (where bucket like 'ask:ip%'), 0)
-    )
-    into v_discover
-    from public.public_discover_rate_limits
-    where updated_at >= v_since;
+    if to_regclass('public.public_discover_rate_limits') is null then
+      v_missing := v_missing || jsonb_build_array('public.public_discover_rate_limits');
+    else
+      select jsonb_build_object(
+        'scope', 'point_in_time',
+        'note', 'public_discover_rate_limits is pruned daily and is not a 30-day cumulative total',
+        'disc_search', coalesce(sum(hit_count) filter (where bucket like 'disc:search%'), 0),
+        'disc_detail', coalesce(sum(hit_count) filter (where bucket like 'disc:detail%'), 0),
+        'ask_user', coalesce(sum(hit_count) filter (where bucket like 'ask:u%'), 0),
+        'ask_ip', coalesce(sum(hit_count) filter (where bucket like 'ask:ip%'), 0)
+      )
+      into v_discover
+      from public.public_discover_rate_limits;
+    end if;
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.public_discover_rate_limits');
   end;
 
   v_revenue := jsonb_build_object(
@@ -1017,6 +1012,9 @@ begin
     'credit_events', '[]'::jsonb,
     'store_available', false,
     'store_transactions', 0,
+    'gross_cents', 0,
+    'refunds_cents', 0,
+    'net_cents', 0,
     'store_revenue_cents', 0,
     'revenuecat_available', false,
     'revenuecat_events', 0
@@ -1029,7 +1027,7 @@ begin
     v_revenue := v_revenue || jsonb_build_object('unlocks', coalesce(v_billing, 0));
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.shopper_market_unlocks');
   end;
 
   begin
@@ -1050,22 +1048,38 @@ begin
       where created_at >= v_since
       group by event_type, coalesce(key_kind, 'unspecified')
     ) grouped;
-    v_revenue := v_revenue || jsonb_build_object('credit_events', coalesce(v_scratch, '[]'::jsonb));
+    v_revenue := v_revenue || jsonb_build_object(
+      'credit_events', coalesce(v_scratch, '[]'::jsonb),
+      'credit_event_count', coalesce((
+        select sum((item->>'count')::bigint)
+        from jsonb_array_elements(coalesce(v_scratch, '[]'::jsonb)) item
+      ), 0)
+    );
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.shopper_credit_events');
   end;
 
   begin
-    if to_regclass('public.store_transactions') is not null then
+    if to_regclass('public.store_transactions') is null then
+      v_missing := v_missing || jsonb_build_array('public.store_transactions');
+    else
       execute $store_panel$
         select jsonb_build_object(
           'store_available', true,
-          'store_transactions', count(*),
-          'store_revenue_cents', coalesce(sum(pack_price_cents), 0)
+          'store_transactions', count(*) filter (where granted_at >= $1),
+          'gross_cents', coalesce(sum(pack_price_cents) filter (where granted_at >= $1), 0),
+          'refunds_cents', coalesce(sum(pack_price_cents) filter (where reversed_at >= $1), 0),
+          'net_cents',
+            coalesce(sum(pack_price_cents) filter (where granted_at >= $1), 0)
+            - coalesce(sum(pack_price_cents) filter (where reversed_at >= $1), 0),
+          'store_revenue_cents',
+            coalesce(sum(pack_price_cents) filter (where granted_at >= $1), 0)
+            - coalesce(sum(pack_price_cents) filter (where reversed_at >= $1), 0)
         )
         from public.store_transactions
-        where created_at >= $1
+        where granted_at >= $1
+           or reversed_at >= $1
       $store_panel$
       into v_scratch
       using v_since;
@@ -1073,36 +1087,18 @@ begin
     end if;
   exception
     when undefined_table or undefined_column then
-      null;
-  end;
-
-  v_discover := jsonb_build_object(
-    'disc_search', 0,
-    'disc_detail', 0,
-    'ask_user', 0,
-    'ask_ip', 0
-  );
-  begin
-    select jsonb_build_object(
-      'disc_search', coalesce(sum(hit_count) filter (where bucket like 'disc:search%'), 0),
-      'disc_detail', coalesce(sum(hit_count) filter (where bucket like 'disc:detail%'), 0),
-      'ask_user', coalesce(sum(hit_count) filter (where bucket like 'ask:u%'), 0),
-      'ask_ip', coalesce(sum(hit_count) filter (where bucket like 'ask:ip%'), 0)
-    )
-    into v_discover
-    from public.public_discover_rate_limits
-    where updated_at >= v_since;
-  exception
-    when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.store_transactions');
   end;
 
   begin
-    if to_regclass('public.drevvy_revenuecat_events') is not null then
+    if to_regclass('public.drevvy_revenuecat_events') is null then
+      v_missing := v_missing || jsonb_build_array('public.drevvy_revenuecat_events');
+    else
       execute $rc_panel$
         select count(*)
         from public.drevvy_revenuecat_events
-        where created_at >= $1
+        where received_at >= $1
+          and upper(coalesce(environment, '')) <> 'SANDBOX'
       $rc_panel$
       into v_billing
       using v_since;
@@ -1113,7 +1109,7 @@ begin
     end if;
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.drevvy_revenuecat_events');
   end;
 
   v_onboarding := jsonb_build_object(
@@ -1132,7 +1128,7 @@ begin
       select
         d.id,
         coalesce(d.onboard_source, 'unknown') as source,
-        (d.onboard_source = 'qa') as is_qa,
+        (coalesce(d.onboard_source = 'qa', false) or coalesce(d.is_qa, false)) as is_qa,
         exists (
           select 1
           from public.user_dealerships ud
@@ -1163,7 +1159,7 @@ begin
           select ud.role, count(*) as n
           from public.user_dealerships ud
           join public.dealerships d on d.id = ud.dealership_id
-          where d.onboard_source is distinct from 'qa'
+          where not (coalesce(d.onboard_source = 'qa', false) or coalesce(d.is_qa, false))
           group by ud.role
         ) role_counts
       ), '[]'::jsonb),
@@ -1185,7 +1181,7 @@ begin
     from roofs;
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.dealerships');
   end;
 
   begin
@@ -1193,11 +1189,11 @@ begin
     into v_billing
     from public.dealership_billing_accounts b
     join public.dealerships d on d.id = b.dealership_id
-    where d.onboard_source is distinct from 'qa';
+    where not (coalesce(d.onboard_source = 'qa', false) or coalesce(d.is_qa, false));
     v_onboarding := v_onboarding || jsonb_build_object('billing_accounts', coalesce(v_billing, 0));
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.dealership_billing_accounts');
   end;
 
   v_sla := jsonb_build_object(
@@ -1226,7 +1222,7 @@ begin
       from public.shopper_dealer_conversations c
       join public.dealerships d on d.id = c.rooftop_id
       where c.created_at >= v_since
-        and d.onboard_source is distinct from 'qa'
+        and not (coalesce(d.onboard_source = 'qa', false) or coalesce(d.is_qa, false))
     )
     select jsonb_build_object(
       'replied', count(*) filter (where first_reply_at is not null),
@@ -1284,7 +1280,7 @@ begin
     from live_threads;
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.shopper_dealer_conversations');
   end;
 
   v_otd := jsonb_build_object(
@@ -1303,7 +1299,7 @@ begin
     v_otd := v_otd || jsonb_build_object('off_network_requests', coalesce(v_billing, 0));
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.off_network_otd_requests');
   end;
 
   begin
@@ -1316,27 +1312,36 @@ begin
     from public.shopper_dealer_conversations c
     join public.dealerships d on d.id = c.rooftop_id
     where c.created_at >= v_since
-      and d.onboard_source is distinct from 'qa';
+      and not (coalesce(d.onboard_source = 'qa', false) or coalesce(d.is_qa, false));
     v_otd := v_otd || coalesce(v_scratch, '{}'::jsonb);
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.shopper_dealer_conversations');
   end;
 
   begin
     select jsonb_build_object(
-      'close_fees', count(*),
-      'close_fee_cents', coalesce(sum(f.amount_cents), 0)
+      'close_fees', count(*) filter (where f.status <> 'void'),
+      'close_fee_cents', coalesce(sum(f.amount_cents) filter (where f.status <> 'void'), 0),
+      'close_fee_status', jsonb_build_object(
+        'due', count(*) filter (where f.status = 'due'),
+        'invoiced', count(*) filter (where f.status = 'invoiced'),
+        'paid', count(*) filter (where f.status = 'paid')
+      )
     )
     into v_scratch
     from public.dealer_close_fees f
     left join public.dealerships d on d.id = f.rooftop_id
     where f.created_at >= v_since
-      and (d.id is null or d.onboard_source is distinct from 'qa');
+      and f.status <> 'void'
+      and (
+        d.id is null
+        or not (coalesce(d.onboard_source = 'qa', false) or coalesce(d.is_qa, false))
+      );
     v_otd := v_otd || coalesce(v_scratch, '{}'::jsonb);
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.dealer_close_fees');
   end;
 
   v_vendor := jsonb_build_object(
@@ -1364,12 +1369,15 @@ begin
       'photo_ip', coalesce(sum(hit_count) filter (where bucket like 'photo:ip%'), 0)
     )
     into v_scratch
-    from public.public_discover_rate_limits
-    where updated_at >= v_since;
-    v_vendor := v_vendor || jsonb_build_object('rate_limits', coalesce(v_scratch, v_vendor->'rate_limits'));
+    from public.public_discover_rate_limits;
+    v_scratch := coalesce(v_scratch, '{}'::jsonb) || jsonb_build_object(
+      'scope', 'point_in_time',
+      'note', 'public_discover_rate_limits is pruned daily and is not a 30-day cumulative total'
+    );
+    v_vendor := v_vendor || jsonb_build_object('rate_limits', v_scratch);
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.public_discover_rate_limits');
   end;
 
   begin
@@ -1387,7 +1395,7 @@ begin
     v_vendor := v_vendor || coalesce(v_scratch, '{}'::jsonb);
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.app_events');
   end;
 
   begin
@@ -1402,7 +1410,7 @@ begin
     v_vendor := v_vendor || coalesce(v_scratch, '{}'::jsonb);
   exception
     when undefined_table or undefined_column then
-      null;
+      v_missing := v_missing || jsonb_build_array('public.brain_runs');
   end;
 
   begin
@@ -1422,6 +1430,7 @@ begin
   exception
     when undefined_table or undefined_column then
       v_vendor := v_vendor || jsonb_build_object('platform_bills_available', false);
+      v_missing := v_missing || jsonb_build_array('public.platform_bills');
   end;
 
   begin
@@ -1440,11 +1449,17 @@ begin
   exception
     when undefined_table or undefined_column then
       v_vendor := v_vendor || jsonb_build_object('vendor_incidents_available', false);
+      v_missing := v_missing || jsonb_build_array('public.vendor_incidents');
   end;
+
+  select coalesce(jsonb_agg(distinct item), '[]'::jsonb)
+  into v_missing
+  from jsonb_array_elements(v_missing) item;
 
   return jsonb_build_object(
     'window_days', v_days,
     'generated_at', pg_catalog.now(),
+    'missing', coalesce(v_missing, '[]'::jsonb),
     'active_shoppers', v_active,
     'searches_and_discovery', jsonb_build_object(
       'searches', v_searches,

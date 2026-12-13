@@ -341,6 +341,8 @@ test('platform admin, billing, and mark-sold bypass the verified-token cache', a
   const signOut = readFileSync(join(HERE, '../../app/dealer/demo-actions.ts'), 'utf8');
   assert.match(signOut, /evictVerifiedToken\(accessToken\)/);
   const globalMessaging = readFileSync(join(HERE, 'global-messaging.ts'), 'utf8');
-  assert.match(globalMessaging, /requirePlatformAdminApi\(undefined,\s*\{\s*fresh:\s*true\s*\}\)/);
-  assert.match(globalMessaging, /requirePlatformAdminApi\(request,\s*\{\s*fresh:\s*true\s*\}\)/);
+  assert.match(globalMessaging, /requireAlphaAdminApi\(\{\s*\n\s*fresh:\s*true/);
+  assert.match(globalMessaging, /record_alpha_admin_access/);
+  const globalPage = globalMessaging.slice(globalMessaging.indexOf('export async function loadGlobalThreadListForCurrentAdmin'));
+  assert.ok(globalPage.indexOf('recordGlobalAccess') < globalPage.indexOf('readGlobalThreadSummaries'));
 });

@@ -135,6 +135,14 @@ async function applyMigrations(db: PGlite): Promise<void> {
         // builds the same indexes one statement at a time without that keyword.
         const body = sql.replace(/\bconcurrently\b/gi, '');
         for (const statement of sqlStatements(body)) {
+          const relation = statement.match(/\bon\s+((?:public|pg_temp)\.[a-z0-9_]+)/i)?.[1];
+          if (relation) {
+            const present = await db.query<{ rel: string | null }>(
+              'select to_regclass($1) as rel',
+              [relation],
+            );
+            if (!present.rows[0]?.rel) continue;
+          }
           await db.exec(statement);
         }
       } else {
@@ -207,6 +215,7 @@ describe('held store transaction grants', { concurrency: 1, timeout: 180_000 }, 
     const db = new PGlite();
     const notices: string[] = [];
     await prepare(db);
+    await applyMigrations(db);
     await applyMigrations(db);
     await db.exec(readFileSync(
       join(MIGRATIONS, '20261213050000_phase_2a_multi_tenant_alpha_admin.sql'),

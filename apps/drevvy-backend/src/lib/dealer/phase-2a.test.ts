@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import { PGlite } from '@electric-sql/pglite';
 
-import { requireAlphaAdminApi } from '@/lib/admin/guard';
+import { requireAdmin, requireAlphaAdminApi } from '@/lib/admin/guard';
 import {
   handleInspectDashboard,
   handlePlatformKpis,
@@ -101,6 +101,31 @@ test('Alpha Admin requires the allowlist and platform_role together', async () =
 
   const guard = readFileSync(join(HERE, '../admin/guard.ts'), 'utf8');
   assert.equal(guard.includes('user_dealerships'), false);
+
+  const signedOut = await requireAdmin({
+    fresh: true,
+    deps: { ...allowlisted('platform_admin'), getUser: async () => null },
+  }).then(() => null, (error: unknown) => error);
+  assert.match(String((signedOut as { digest?: string }).digest), /\/auth\?next=\/admin/);
+
+  const pageDenied = await requireAdmin({
+    fresh: true,
+    deps: allowlisted('dealer'),
+  }).then(() => null, (error: unknown) => error);
+  assert.match(String((pageDenied as { digest?: string }).digest), /NEXT_HTTP_ERROR_FALLBACK;404/);
+
+  const pageEmail = await requireAdmin({
+    fresh: true,
+    deps: allowlisted('platform_admin', 'other@example.com'),
+  }).then(() => null, (error: unknown) => error);
+  assert.match(String((pageEmail as { digest?: string }).digest), /NEXT_HTTP_ERROR_FALLBACK;404/);
+
+  const pageAllowed = await requireAdmin({
+    fresh: true,
+    deps: allowlisted('platform_admin'),
+  });
+  assert.equal(pageAllowed.email, 'dw@drevvy.com');
+  assert.equal(pageAllowed.userId, ADMIN);
 });
 
 test('the six rooftop roles keep billing, sold, team, and cross-rooftop apart', () => {
@@ -166,6 +191,11 @@ test('the six rooftop roles keep billing, sold, team, and cross-rooftop apart', 
   assert.equal(mapCanonicalDealerRole('bdc_manager'), 'internet_lead');
   assert.equal(mapCanonicalDealerRole('owner'), 'owner');
   assert.equal(mapCanonicalDealerRole('salesperson'), 'salesperson');
+  assert.equal(mapCanonicalDealerRole('manager'), 'gsm');
+  assert.equal(mapCanonicalDealerRole('general_sales_manager'), 'gsm');
+  assert.equal(mapCanonicalDealerRole('internet_manager'), 'internet_lead');
+  assert.equal(mapCanonicalDealerRole('internet'), 'internet_rep');
+  assert.equal(mapCanonicalDealerRole('sales'), 'salesperson');
   assert.equal(mapCanonicalDealerRole('mystery'), 'salesperson');
   assert.equal(permissionsFor('salesperson').includes('billing'), false);
 });
@@ -331,14 +361,44 @@ test('phase 2A SQL is idempotent and the KPI function stays service-role only', 
       .join('\n')
       .trim())
     .filter((statement) => statement.length > 0);
-  assert.equal(indexStatements.length, 6);
+  assert.equal(indexStatements.length, 17);
   for (const statement of indexStatements) {
     assert.match(statement, /^create index concurrently if not exists/i);
   }
-  assert.doesNotMatch(INDEXES, /\b(begin|commit)\b/i);
-  assert.match(INDEXES, /dealership_id, created_at desc/i);
+  assert.match(INDEXES, /-- non-transactional/);
+  assert.doesNotMatch(INDEXES, /dealership_id, created_at desc/i);
+  assert.doesNotMatch(INDEXES, /conversation_id, sent_at desc/i);
+  assert.match(INDEXES, /shopper_dealer_conversations \(rooftop_id, assigned_rep_id, created_at desc\)/i);
   assert.match(INDEXES, /where first_reply_at is null/i);
   assert.match(INDEXES, /where accepted_at is null and revoked_at is null/i);
+  assert.match(INDEXES, /shopper_dealer_conversations \(created_at\)/i);
+  assert.match(INDEXES, /shopper_deals \(created_at\)/i);
+  assert.match(INDEXES, /shopper_credit_events \(created_at\)/i);
+  assert.match(INDEXES, /dealer_close_fees \(created_at\)/i);
+  assert.match(INDEXES, /shopper_market_unlocks \(unlocked_at\)/i);
+  assert.match(INDEXES, /store_transactions \(granted_at\)/i);
+  assert.match(INDEXES, /store_transactions \(reversed_at\)/i);
+  assert.match(INDEXES, /where reversed_at is not null/i);
+  assert.match(INDEXES, /drevvy_search_queries \(created_at\)/i);
+  assert.match(INDEXES, /drevvy_fair_use_daily \(day\)/i);
+  assert.match(INDEXES, /app_events \(occurred_at\)/i);
+  assert.match(INDEXES, /brain_runs \(started_at\)/i);
+  assert.match(INDEXES, /where author = 'shopper'/i);
+  assert.match(INDEXES, /consumer_profiles \(created_at\)/i);
+  assert.doesNotMatch(INDEXES, /\b(begin|commit)\b/i);
+  assert.match(MIGRATION, /Platform admins can view profiles/);
+  assert.match(MIGRATION, /Platform admins can view user preferences/);
+  assert.match(MIGRATION, /Platform admins can view app sessions/);
+  assert.match(MIGRATION, /Platform admins can view app events/);
+  assert.match(MIGRATION, /general_sales_manager/);
+  assert.match(MIGRATION, /when 'manager' then 'gsm'/);
+  assert.match(MIGRATION, /when 'internet' then 'internet_rep'/);
+  assert.match(MIGRATION, /when 'sales' then 'salesperson'/);
+  assert.match(MIGRATION, /pg_temp\.alpha_admin_activity/);
+  assert.doesNotMatch(MIGRATION, /drop trigger if exists security_events_no_truncate/);
+  assert.doesNotMatch(MIGRATION, /alpha_admin_prior/);
+  const discoverAssignments = MIGRATION.match(/v_discover :=/g) ?? [];
+  assert.equal(discoverAssignments.length, 1);
 
   const db = new PGlite();
   const live = '44444444-4444-4444-8444-444444444444';
@@ -465,6 +525,57 @@ test('phase 2A SQL is idempotent and the KPI function stays service-role only', 
     assert.equal(payload?.response_time_sla.top_rooftops.some((row) => row.name === 'QA Store'), false);
     assert.equal(payload?.response_time_sla.top_rooftops.some((row) => row.name === 'North Motors'), true);
     assert.equal(payload?.response_time_sla.top_rooftops[0]?.meets_sample, false);
+    const missing = (payload as { missing?: string[] } | undefined)?.missing ?? [];
+    assert.equal(missing.includes('public.drevvy_search_queries'), true);
+    assert.equal(missing.includes('public.dealerships'), false);
+
+    const blank = '66666666-6666-4666-8666-666666666666';
+    const inbound = '77777777-7777-4777-8777-777777777777';
+    await db.exec(`
+      insert into public.dealerships (id, name) values ('${blank}', 'Blank Source');
+      insert into public.dealerships (id, name, onboard_source) values ('${inbound}', 'Inbound Store', 'inbound');
+      create table if not exists public.store_transactions (
+        transaction_id text primary key,
+        pack_price_cents integer,
+        granted_at timestamptz,
+        reversed_at timestamptz
+      );
+      insert into public.store_transactions (transaction_id, pack_price_cents, granted_at, reversed_at) values
+        ('grant-open', 3500, now() - interval '1 day', null),
+        ('grant-reversed', 5500, now() - interval '2 days', now() - interval '1 day'),
+        ('old-reversed', 1000, now() - interval '40 days', now() - interval '1 day');
+      create table if not exists public.dealer_close_fees (
+        deal_id uuid primary key,
+        rooftop_id uuid,
+        amount_cents integer,
+        status text,
+        created_at timestamptz
+      );
+      insert into public.dealer_close_fees (deal_id, rooftop_id, amount_cents, status, created_at) values
+        ('88888888-8888-4888-8888-888888888881', '${live}', 30000, 'due', now() - interval '1 day'),
+        ('88888888-8888-4888-8888-888888888882', '${live}', 30000, 'void', now() - interval '1 day'),
+        ('88888888-8888-4888-8888-888888888883', '${qa}', 30000, 'paid', now() - interval '1 day');
+    `);
+    const again = await db.query<{
+      payload: {
+        dealer_onboarding: { live: number; qa: number };
+        fair_price_and_revenue: { gross_cents: number; refunds_cents: number; net_cents: number };
+        otd_and_closed_deals: { close_fees: number; close_fee_cents: number; close_fee_status: { due: number; paid: number } };
+        active_shoppers: { new_shoppers: number; returning_shoppers: number };
+      };
+    }>('select public.alpha_admin_platform_kpis(30) as payload');
+    const second = again.rows[0]?.payload;
+    assert.equal(Number(second?.dealer_onboarding.qa), 1);
+    assert.equal(Number(second?.dealer_onboarding.live) >= 3, true);
+    assert.equal(Number(second?.fair_price_and_revenue.gross_cents), 9000);
+    assert.equal(Number(second?.fair_price_and_revenue.refunds_cents), 6500);
+    assert.equal(Number(second?.fair_price_and_revenue.net_cents), 2500);
+    assert.equal(Number(second?.otd_and_closed_deals.close_fees), 1);
+    assert.equal(Number(second?.otd_and_closed_deals.close_fee_cents), 30000);
+    assert.equal(Number(second?.otd_and_closed_deals.close_fee_status.due), 1);
+    assert.equal(Number(second?.otd_and_closed_deals.close_fee_status.paid), 0);
+    assert.equal(Number(second?.active_shoppers.new_shoppers), 0);
+    assert.equal(Number(second?.active_shoppers.returning_shoppers) >= 0, true);
 
     const clamped = await db.query<{ days: number }>(
       `select (public.alpha_admin_platform_kpis(0) ->> 'window_days')::int as days`,

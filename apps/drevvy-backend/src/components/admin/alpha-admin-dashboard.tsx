@@ -18,6 +18,20 @@ function moneyCents(value: unknown): string {
   return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(value / 100);
 }
 
+function percentRate(value: unknown): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  return `${(value * 100).toFixed(1)}%`;
+}
+
+function eventTotal(value: unknown): string {
+  if (!Array.isArray(value)) return '—';
+  const total = value.reduce((sum, row) => {
+    const count = asRecord(row).count;
+    return sum + (typeof count === 'number' && Number.isFinite(count) ? count : 0);
+  }, 0);
+  return num(total);
+}
+
 function Panel({ title, children }: { title: string; children: ReactNode }) {
   return (
     <article className="g card">
@@ -58,6 +72,8 @@ export function AlphaAdminDashboard({
   const vendor = asRecord(root.vendor_cost_health);
   const vendorLimits = asRecord(vendor.rate_limits);
   const topRooftops = Array.isArray(sla.top_rooftops) ? sla.top_rooftops : [];
+  const missing = Array.isArray(root.missing) ? root.missing : [];
+  const closeFeeStatus = asRecord(otd.close_fee_status);
 
   return (
     <section className="space-y-4">
@@ -70,6 +86,9 @@ export function AlphaAdminDashboard({
           Aggregates only. QA rooftops stay out of the live counts.
         </p>
         {error ? <p className="mut">Alpha Admin metrics were not loaded ({error}).</p> : null}
+        {missing.length > 0 ? (
+          <p className="mut">Some sources were missing and were left out of the totals.</p>
+        ) : null}
       </header>
       <ViewAsDealerSelect rooftops={rooftops} />
       <div className="row" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))' }}>
@@ -82,18 +101,21 @@ export function AlphaAdminDashboard({
         </Panel>
         <Panel title="2. Searches and AI discovery">
           <Row label="Searches" value={num(searches.total)} />
-          <Row label="Zero-result rate" value={num(searches.zero_result_rate)} />
+          <Row label="Zero-result rate" value={percentRate(searches.zero_result_rate)} />
           <Row label="Fair-use asks" value={num(fairUse.total_asks)} />
           <Row label="Cap hits" value={num(fairUse.cap_hits)} />
           <Row label="disc:search" value={num(discoveryLimits.disc_search)} />
           <Row label="disc:detail" value={num(discoveryLimits.disc_detail)} />
           <Row label="ask:u" value={num(discoveryLimits.ask_user)} />
           <Row label="ask:ip" value={num(discoveryLimits.ask_ip)} />
+          <p className="mut">Rate limits are the current buckets. They are pruned daily, not a 30-day total.</p>
         </Panel>
         <Panel title="3. Fair price and key revenue">
           <Row label="Unlocks" value={num(revenue.unlocks)} />
-          <Row label="Key events" value={num(Array.isArray(revenue.credit_events) ? revenue.credit_events.length : null)} />
-          <Row label="Pack revenue" value={moneyCents(revenue.store_revenue_cents)} />
+          <Row label="Key events" value={eventTotal(revenue.credit_events)} />
+          <Row label="Pack gross" value={moneyCents(revenue.gross_cents)} />
+          <Row label="Pack refunds" value={moneyCents(revenue.refunds_cents)} />
+          <Row label="Pack net" value={moneyCents(revenue.net_cents)} />
           <Row label="RevenueCat events" value={num(revenue.revenuecat_events)} />
         </Panel>
         <Panel title="4. Dealer onboarding">
@@ -120,6 +142,9 @@ export function AlphaAdminDashboard({
           <Row label="Marked sold" value={num(otd.marked_sold)} />
           <Row label="Close fees" value={num(otd.close_fees)} />
           <Row label="Close fee total" value={moneyCents(otd.close_fee_cents)} />
+          <Row label="Due" value={num(closeFeeStatus.due)} />
+          <Row label="Invoiced" value={num(closeFeeStatus.invoiced)} />
+          <Row label="Paid" value={num(closeFeeStatus.paid)} />
         </Panel>
         <Panel title="7. MarketCheck and model cost">
           <Row label="mc:car" value={num(vendorLimits.mc_car)} />

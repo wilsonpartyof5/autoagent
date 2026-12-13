@@ -98,16 +98,33 @@ export async function requireAdminApi(
   return requireAlphaAdminApi(options);
 }
 
-export async function requireAdmin(options?: AdminAuthOptions): Promise<{ email: string }> {
+/**
+ * Page gate for /admin. Signed-out visitors go to sign-in.
+ * Everyone else needs both the email allowlist and profiles.platform_role.
+ */
+export async function requireAdmin(options?: AdminAuthOptions): Promise<AlphaAdminIdentity> {
   liveAdminCheck(options);
-  if (adminPreviewEnabled()) return { email: 'preview@local' };
-  if (parseAdminEmails(process.env.ADMIN_EMAILS).length === 0) notFound();
+  if (!options?.deps && adminPreviewEnabled()) {
+    return { userId: 'preview', email: 'preview@local' };
+  }
 
-  const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const deps = options?.deps;
+  const user = deps
+    ? await deps.getUser()
+    : await liveUser();
   if (!user) redirect('/auth?next=/admin');
-  if (!isAllowlistedAdmin(user.email)) notFound();
-  return { email: user.email ?? '' };
+
+  const result = await requireAlphaAdminApi({
+    fresh: options?.fresh ?? true,
+    deps: {
+      preview: false,
+      emails: deps ? deps.emails : process.env.ADMIN_EMAILS,
+      getUser: async () => user,
+      platformRole: deps ? deps.platformRole : platformRoleFor,
+    },
+  });
+  if (isAdminAuthFailure(result)) notFound();
+  return result;
 }
 
 export async function requireAlphaAdmin(options?: AdminAuthOptions): Promise<AlphaAdminIdentity> {
