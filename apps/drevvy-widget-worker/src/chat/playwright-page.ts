@@ -1,6 +1,7 @@
-import type { Frame, Page } from 'playwright';
+import type { Frame, Page, Route } from 'playwright';
 
 import { detectLeadForms, LEAD_OPENER_PATTERNS } from '../forms/detect';
+import { assertNetworkTarget, assertPublicResolution, outboundUrlAllowed } from '../net/ssrf';
 import { isPrivateFieldHint, type OutreachFill } from '../forms/outreach';
 import type { FrameSnapshot } from '../widgets/evidence';
 import { asksForShopperContact, hasCaptchaChallenge, isContactField, isForbiddenContactSelector } from '../widgets/guards';
@@ -54,6 +55,7 @@ export async function launchChatBrowser(settleMs = 3_000): Promise<{ chatPage: C
 export class PlaywrightChatPage implements ChatPage {
   private readonly network: string[] = [];
   private statusCode: number | null = null;
+  private guardReady: Promise<void> | null = null;
 
   constructor(
     private readonly page: Page,
@@ -65,8 +67,33 @@ export class PlaywrightChatPage implements ChatPage {
   }
 
   async goto(url: string): Promise<void> {
-    const response = await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    const target = assertNetworkTarget(url);
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+      throw new Error('URL scheme is not allowed.');
+    }
+    await assertPublicResolution(target.hostname);
+    await this.installRequestGuard();
+    const response = await this.page.goto(target.toString(), { waitUntil: 'domcontentloaded', timeout: 30_000 });
     this.statusCode = response?.status() ?? null;
+  }
+
+  private installRequestGuard(): Promise<void> {
+    if (!this.guardReady) {
+      this.guardReady = this.page.route('**/*', (route) => this.guardRequest(route));
+    }
+    return this.guardReady;
+  }
+
+  private async guardRequest(route: Route): Promise<void> {
+    try {
+      if (!(await outboundUrlAllowed(route.request().url()))) {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      await route.continue();
+    } catch {
+      await route.abort('blockedbyclient').catch(() => undefined);
+    }
   }
 
   httpStatus(): number | null {

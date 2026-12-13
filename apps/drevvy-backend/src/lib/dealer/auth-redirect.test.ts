@@ -36,6 +36,29 @@ test('dealer OTP redirect stays on the desk host', () => {
   assert.equal(dealerAuthRedirectTo('http://admin.drevvy.com'), null);
   assert.equal(dealerAuthRedirectTo('javascript:alert(1)'), null);
   assert.equal(dealerAuthRedirectTo('https://admin.drevvy.com.evil.com'), null);
+  assert.equal(dealerAuthRedirectTo('https://autoagent-git-feature.vercel.app'), null);
+  assert.equal(dealerAuthRedirectTo('https://evil.vercel.app', { NODE_ENV: 'development' }), null);
+  assert.equal(
+    dealerAuthRedirectTo('http://127.0.0.1:3000', { NODE_ENV: 'development' }),
+    'http://127.0.0.1:3000/dealer/auth/callback',
+  );
+  assert.equal(dealerAuthRedirectTo('https://localhost:3000', { NODE_ENV: 'development' }), null);
+  assert.equal(dealerAuthRedirectTo('http://user:pass@localhost:3000', { NODE_ENV: 'development' }), null);
+  assert.equal(
+    dealerAuthRedirectTo('http://localhost:3000', { NODE_ENV: 'production', VERCEL_ENV: 'production' }),
+    null,
+  );
+  assert.equal(
+    dealerAuthRedirectTo('http://localhost:3000', { NODE_ENV: 'production', VERCEL_ENV: 'preview' }),
+    'http://localhost:3000/dealer/auth/callback',
+  );
+  assert.equal(
+    dealerAuthRedirectTo('https://admin.drevvy.com', { NODE_ENV: 'production', VERCEL_ENV: 'production' }),
+    'https://admin.drevvy.com/dealer/auth/callback',
+  );
+
+  const source = readFileSync(join(HERE, 'auth-redirect.ts'), 'utf8');
+  assert.equal(source.includes('vercel.app'), false);
 });
 
 test('a marketing homepage PKCE code is forwarded to the dealer callback', () => {

@@ -5,29 +5,90 @@ import { adminPreviewEnabled, isAllowlistedAdmin, safeAdminNextPath } from '@/li
 const SESSION_COOKIE_NAME = 'aa_session_id'
 const SESSION_DURATION_MS = 30 * 60 * 1000
 
+const MARKETING_HOSTS = new Set(['www.drevvy.com', 'drevvy.com', 'api.drevvy.com'])
+
 function generateSessionId(): string {
-  const timestamp = Date.now().toString(36)
-  const random = Math.random().toString(36).substring(2, 15)
-  return `sess_${timestamp}_${random}`
+  return `sess_${crypto.randomUUID()}`
+}
+
+export function requestHostname(host: string): string {
+  let trimmed = host.trim().toLowerCase()
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']')
+    if (end > 1) trimmed = trimmed.slice(1, end)
+  } else {
+    trimmed = trimmed.replace(/:\d+$/, '')
+  }
+  if (trimmed.endsWith('.')) trimmed = trimmed.slice(0, -1)
+  return trimmed
+}
+
+export function isExactAdminHost(host: string): boolean {
+  return requestHostname(host) === 'admin.drevvy.com'
+}
+
+function nonProductionRuntime(env: { NODE_ENV?: string; VERCEL_ENV?: string }): boolean {
+  if (env.VERCEL_ENV === 'production') return false
+  if (env.NODE_ENV === 'production' && env.VERCEL_ENV !== 'preview') return false
+  return true
+}
+
+function localDevHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1'
+}
+
+function previewHost(hostname: string): boolean {
+  return hostname.endsWith('.vercel.app') && hostname !== 'vercel.app'
+}
+
+/**
+ * Desk and admin pages are served from admin.drevvy.com.
+ * Localhost and *.vercel.app stay available for dev and preview.
+ * Marketing and API hosts do not serve those surfaces.
+ */
+export function deskSurfaceAllowed(
+  host: string,
+  env: { NODE_ENV?: string; VERCEL_ENV?: string } = process.env,
+): boolean {
+  const hostname = requestHostname(host)
+  if (hostname === 'admin.drevvy.com') return true
+  if (!nonProductionRuntime(env)) return false
+  return localDevHost(hostname) || previewHost(hostname)
 }
 
 function isAdminHost(host: string): boolean {
-  return host.startsWith('admin.') || host.includes('admin.')
+  return isExactAdminHost(host)
 }
 
 function isPublicHost(host: string): boolean {
-  const normalized = host.replace(/:\d+$/, '').toLowerCase()
+  const normalized = requestHostname(host)
   return (
-    normalized === 'www.drevvy.com' ||
-    normalized === 'drevvy.com' ||
+    MARKETING_HOSTS.has(normalized) ||
     normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
     normalized.endsWith('.vercel.app')
   )
+}
+
+function dealerPath(pathname: string): boolean {
+  return pathname === '/dealer' || pathname.startsWith('/dealer/')
+}
+
+function adminSurfacePath(pathname: string): boolean {
+  return pathname === '/admin' || pathname.startsWith('/admin/') || pathname.startsWith('/api/admin')
 }
 
 export async function middleware(request: NextRequest) {
   const host = request.headers.get('host') || ''
   const pathname = request.nextUrl.pathname
+
+  if ((adminSurfacePath(pathname) || dealerPath(pathname)) && !deskSurfaceAllowed(host)) {
+    return new NextResponse(null, { status: 404 })
+  }
+
+  if (dealerPath(pathname)) {
+    return NextResponse.next()
+  }
 
   let response = NextResponse.next({
     request: {
@@ -113,5 +174,13 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ['/auth', '/auth/:path*', '/admin', '/admin/:path*', '/api/admin/:path*'],
+  matcher: [
+    '/auth',
+    '/auth/:path*',
+    '/admin',
+    '/admin/:path*',
+    '/api/admin/:path*',
+    '/dealer',
+    '/dealer/:path*',
+  ],
 }

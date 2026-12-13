@@ -370,8 +370,11 @@ describe('dealer desk mock', { concurrency: false }, () => {
   test('dealer routes stay outside the admin guard', () => {
     const middleware = readFileSync(join(HERE, '../../middleware.ts'), 'utf8');
     const matcher = middleware.slice(middleware.indexOf('matcher'));
-    assert.equal(matcher.includes('/dealer'), false);
     assert.equal(matcher.includes('/api/dealer'), false);
+    assert.match(matcher, /'\/dealer'/);
+    const dealerReturn = middleware.indexOf('if (dealerPath(pathname))');
+    const allowlist = middleware.indexOf('isAllowlistedAdmin(user.email)');
+    assert.ok(dealerReturn >= 0 && dealerReturn < allowlist);
 
     const routeFiles = [
       '../../app/api/dealer/v1/inbox/route.ts',

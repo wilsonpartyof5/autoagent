@@ -14,10 +14,24 @@ export const DEMO_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 
 const DEMO_EMAIL = 'derek@lakesidehonda.com';
 
+/**
+ * Demo desk is a non-production walkthrough.
+ * Off on Vercel production, and off whenever NODE_ENV is production
+ * unless this deployment is a Vercel preview.
+ */
+export function isDemoDeskAllowed(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (env.VERCEL_ENV === 'production') return false;
+  if (env.NODE_ENV === 'production' && env.VERCEL_ENV !== 'preview') return false;
+  return true;
+}
+
 export function demoSessionSecret(
   env: Record<string, string | undefined> = process.env,
 ): string | null {
-  const value = env.SUPABASE_JWT_SECRET || env.CRON_SECRET || '';
+  if (!isDemoDeskAllowed(env)) return null;
+  const value = env.DEMO_DESK_SECRET ?? '';
   return value.length >= 16 ? value : null;
 }
 

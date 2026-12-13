@@ -9,6 +9,7 @@ import {
   DEMO_SESSION_TTL_MS,
   demoCookieOptions,
   demoSessionSecret,
+  isDemoDeskAllowed,
   sealDemoDealerSession,
 } from '@/lib/dealer/demo-session';
 import { knownDemoRooftopIds, recordOnboardingFixture } from '@/lib/dealer/onboarding-acceptance';
@@ -28,6 +29,7 @@ export async function saveDemoRooftops(formData: FormData) {
 }
 
 export async function acceptDemoOnboarding(formData: FormData) {
+  if (!isDemoDeskAllowed()) redirect('/dealer/onboarding/terms?error=session');
   const secret = demoSessionSecret();
   if (!secret) redirect('/dealer/onboarding/terms?error=session');
   const jar = await cookies();

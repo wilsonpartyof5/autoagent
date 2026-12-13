@@ -8,6 +8,7 @@ import { vendorFromModel } from '../widgets/vendors';
 import { blockWallSignature } from '../forms/outreach';
 import { buildPageExcerpt } from './excerpt';
 import { hintLines, type MarketCheckContactHint } from './hints';
+import { fetchPublicText, type HostLookup } from '../net/ssrf';
 import { siteUrlFromVehiclePage } from './urls';
 import { fenceUntrusted } from '../ai/untrusted';
 import { groundEmails, groundName, groundPhones, roundConfidence } from './validate';
@@ -183,18 +184,21 @@ export async function fetchDealerPages(
 
 export const RESEARCH_USER_AGENT = 'Mozilla/5.0 (compatible; DrevvyDealerResearch/0.1; +https://drevvy.com)';
 
-export function createHttpFetcher(timeoutMs: number): PageFetcher {
+export function createHttpFetcher(
+  timeoutMs: number,
+  deps: { lookup?: HostLookup; fetchImpl?: typeof fetch } = {},
+): PageFetcher {
   return async (url) => {
-    const response = await fetch(url, {
-      redirect: 'follow',
-      signal: AbortSignal.timeout(timeoutMs),
+    const result = await fetchPublicText(url, {
+      timeoutMs,
+      lookup: deps.lookup,
+      fetchImpl: deps.fetchImpl,
       headers: {
         accept: 'text/html,application/xhtml+xml',
         'user-agent': RESEARCH_USER_AGENT,
       },
     });
-    const html = (await response.text()).slice(0, 1_500_000);
-    return { url, status: response.status, html };
+    return { url: result.finalUrl, status: result.status, html: result.text };
   };
 }
 
