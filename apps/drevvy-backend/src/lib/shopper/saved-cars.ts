@@ -8,6 +8,12 @@ import { ShopperDealError, isShopperListingId } from './deals';
 export const LISTING_DATA_MESSAGE =
   'Drevvy saves the listing id and VIN only. Price, photos, dealer, and specs are fetched live, which keeps the car a transparency check.';
 
+/** Newest rows loaded and live-read on one saved-car list. */
+export const SAVED_CAR_LIST_CAP = 50;
+
+/** MarketCheck listing reads in flight while that list is built. */
+export const SAVED_CAR_LOOKUP_CONCURRENCY = 5;
+
 const STORED_COLUMNS = ['user_id', 'listing_id', 'vin', 'saved_at', 'moved_to_deal_id'] as const;
 
 const SAVE_KEYS = new Set(['listingId', 'vin', 'movedToDealId']);
@@ -114,9 +120,22 @@ export function readSaveCarInput(body: unknown): SaveCarInput {
   return input;
 }
 
+/**
+ * Live-reads the newest saved cars. Listing detail is not stored.
+ * Rows past the cap stay on the list with `listing: null` and do not
+ * call MarketCheck. At most SAVED_CAR_LOOKUP_CONCURRENCY reads run at once.
+ */
 export async function listSavedCars(userId: string, deps: SavedCarDeps): Promise<SavedCarView[]> {
-  const rows = await deps.repo.list(userId);
-  return Promise.all(rows.map((row) => withLiveListing(row, deps.lookup)));
+  const rows = newestFirst(await deps.repo.list(userId));
+  const page = rows.slice(0, SAVED_CAR_LIST_CAP);
+  const overflow = rows.slice(SAVED_CAR_LIST_CAP);
+  const live = await mapWithConcurrency(page, SAVED_CAR_LOOKUP_CONCURRENCY, (row) => (
+    withLiveListing(row, deps.lookup)
+  ));
+  return [
+    ...live,
+    ...overflow.map((row) => ({ ...row, listing: null })),
+  ];
 }
 
 export async function saveSavedCar(userId: string, body: unknown, deps: SavedCarDeps): Promise<SavedCarView> {
@@ -206,6 +225,39 @@ export function toLiveListing(value: unknown): LiveListing | null {
   if (longitude != null) listing.longitude = longitude;
   if (photoUrls.length > 0) listing.photoUrls = photoUrls;
   return listing;
+}
+
+function newestFirst(rows: readonly SavedCarRow[]): SavedCarRow[] {
+  return [...rows].sort((a, b) => {
+    const byTime = b.savedAt.localeCompare(a.savedAt);
+    if (byTime !== 0) return byTime;
+    return a.listingId.localeCompare(b.listingId);
+  });
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  if (items.length === 0) return results;
+  const lanes = Math.max(1, Math.min(concurrency, items.length));
+  let next = 0;
+
+  async function lane(): Promise<void> {
+    for (;;) {
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      const item = items[index];
+      if (item === undefined) return;
+      results[index] = await worker(item);
+    }
+  }
+
+  await Promise.all(Array.from({ length: lanes }, () => lane()));
+  return results;
 }
 
 async function withLiveListing(row: SavedCarRow, lookup: ListingLookup): Promise<SavedCarView> {

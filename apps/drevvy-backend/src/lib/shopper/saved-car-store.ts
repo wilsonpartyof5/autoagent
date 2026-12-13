@@ -2,6 +2,7 @@ import { createAdminClient } from '@/lib/supabase/admin';
 
 import { ShopperDealError } from './deals';
 import {
+  SAVED_CAR_LIST_CAP,
   savedCarColumns,
   type SavedCarRepository,
   type SavedCarRow,
@@ -25,7 +26,8 @@ export function supabaseSavedCarRepository(): SavedCarRepository {
         .from('saved_cars')
         .select(COLUMNS)
         .eq('user_id', userId)
-        .order('saved_at', { ascending: false });
+        .order('saved_at', { ascending: false })
+        .limit(SAVED_CAR_LIST_CAP);
       if (error) throw storageError(error.message);
       return (data ?? []).map((row) => toRow(row as SavedCarTableRow));
     },
