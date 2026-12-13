@@ -1,10 +1,16 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import type { Metadata } from 'next';
+import * as React from 'react';
 
 import { fetchMarketCheckListing } from '@/lib/marketcheck/listing-car';
 import { ListingCarLimitUnavailable, ListingCarRateLimited } from '@/lib/marketcheck/listing-car-limit';
 import { MarketCheckUpstreamError, McpQuotaError, McpRateLimitError } from '@/lib/marketcheck/mcp-client';
 import { isPrivateAddress, toClientPhotoUrl } from '@/lib/marketcheck/photos';
+import { rateLimitIpKey } from '@/lib/public-discover/client-ip';
+import { DISCOVER_DAY_MS } from '@/lib/public-discover/constants';
+import type { RateLimitStore } from '@/lib/public-discover/rate-limit';
+import { takeDurableLimits } from '@/lib/shopper/durable-rate-limit';
 
 /**
  * Public share card for https://www.drevvy.com/cars/<listingId>.
@@ -15,8 +21,10 @@ import { isPrivateAddress, toClientPhotoUrl } from '@/lib/marketcheck/photos';
  * marketing site already uses.
  *
  * Listing detail is read with the existing GET /v2/listing/car helper and is
- * not stored. Next memoizes that GET for the lifetime of one request, which
- * is what generateMetadata and the page share.
+ * not stored. That GET is cache: 'no-store', so React cache() is what keeps
+ * generateMetadata and the page on one upstream call per request.
+ * The call spends its own daily windows on the existing Discover counter
+ * (a global cap and a per-IP cap). Those windows are not the deal/OTD buckets.
  */
 
 export const SHARE_LISTING_ID_MAX = 128;
@@ -24,8 +32,11 @@ export const SHARE_LISTING_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 export const SHARE_PAGE_ORIGIN = 'https://www.drevvy.com';
 export const SHARE_FALLBACK_TITLE = 'View this car on Drevvy';
 export const SHARE_FALLBACK_DESCRIPTION = 'This listing may have sold or is temporarily unavailable.';
-export const SHARE_OPEN_APP_LABEL = 'Open in the Drevvy app';
 export const SHARE_GET_APP_LABEL = 'Get the Drevvy app';
+
+/** Separate from the deal/OTD buckets (`mc:car:shop:*`). Same counter, own windows. */
+export const SHARE_LISTING_GLOBAL_PER_DAY = 2_000;
+export const SHARE_LISTING_IP_PER_DAY = 100;
 
 const LABEL_PATTERN = /^[\p{L}\p{N}][\p{L}\p{N} .'+&()/-]{0,79}$/u;
 const PLACE_PATTERN = /^[\p{L}\p{M}][\p{L}\p{M} .'-]{0,39}$/u;
@@ -299,7 +310,56 @@ export function sharePageMetadata(listingId: string, view: PublicShareView): Met
       description: view.description,
       ...(photo ? { images: [photo] } : {}),
     },
+    robots: { index: false, follow: false },
   };
+}
+
+export function shareListingLimitWindows(
+  ip: string,
+  limits: { global: number; ip: number } = {
+    global: SHARE_LISTING_GLOBAL_PER_DAY,
+    ip: SHARE_LISTING_IP_PER_DAY,
+  },
+): { bucket: string; windowMs: number; limit: number }[] {
+  const hashed = createHash('sha256').update(rateLimitIpKey(ip)).digest('hex');
+  return [
+    { bucket: `mc:car:vdp:ip:${hashed}:d`, windowMs: DISCOVER_DAY_MS, limit: limits.ip },
+    { bucket: 'mc:car:vdp:g:d', windowMs: DISCOVER_DAY_MS, limit: limits.global },
+  ];
+}
+
+type ShareLimitScope = {
+  nowMs?: number;
+  store?: RateLimitStore;
+  env?: NodeJS.ProcessEnv;
+  limits?: { global: number; ip: number };
+};
+
+const shareLimitScope = new AsyncLocalStorage<ShareLimitScope>();
+
+/** Tests inject a store and smaller windows. The page does not set this. */
+export function withShareListingLimit<T>(scope: ShareLimitScope, run: () => Promise<T>): Promise<T> {
+  return shareLimitScope.run(scope, run);
+}
+
+async function enforceShareListingCap(ip: string): Promise<void> {
+  const scope = shareLimitScope.getStore();
+  const limits = {
+    global: scope?.limits?.global ?? SHARE_LISTING_GLOBAL_PER_DAY,
+    ip: scope?.limits?.ip ?? SHARE_LISTING_IP_PER_DAY,
+  };
+  try {
+    const blocked = await takeDurableLimits({
+      windows: shareListingLimitWindows(ip, limits),
+      nowMs: scope?.nowMs ?? Date.now(),
+      store: scope?.store,
+      env: scope?.env,
+    });
+    if (blocked) throw new ListingCarRateLimited();
+  } catch (error) {
+    if (error instanceof ListingCarRateLimited) throw error;
+    throw new ListingCarLimitUnavailable();
+  }
 }
 
 function shareLogId(listingId: string): string {
@@ -317,8 +377,9 @@ function shareFailureReason(error: unknown): string {
   return 'error';
 }
 
-export async function loadPublicShareListing(listingId: string): Promise<PublicShareView> {
+async function loadPublicShareListingOnce(listingId: string, ip: string): Promise<PublicShareView> {
   try {
+    await enforceShareListingCap(ip);
     const listing = await fetchMarketCheckListing(listingId);
     if (!listing) return unavailableView();
     return shareViewFromListing(listing) ?? unavailableView();
@@ -331,3 +392,35 @@ export async function loadPublicShareListing(listingId: string): Promise<PublicS
     return unavailableView();
   }
 }
+
+const fallbackLoads = new Map<string, Promise<PublicShareView>>();
+
+export function resetShareListingCacheForTests(): void {
+  fallbackLoads.clear();
+}
+
+function fallbackShareLoadCache(
+  fn: (listingId: string, ip: string) => Promise<PublicShareView>,
+): (listingId: string, ip: string) => Promise<PublicShareView> {
+  return (listingId, ip) => {
+    const key = `${ip}\n${listingId}`;
+    const existing = fallbackLoads.get(key);
+    if (existing) return existing;
+    const pending = fn(listingId, ip);
+    fallbackLoads.set(key, pending);
+    return pending;
+  };
+}
+
+/**
+ * Next's server React provides `cache` and dedupes generateMetadata with the
+ * page for one request. The npm React 18 build used by unit tests does not
+ * export it, so those runs keep the same promise until the test resets it.
+ */
+const reactCache = (React as {
+  cache?: (
+    fn: (listingId: string, ip: string) => Promise<PublicShareView>,
+  ) => (listingId: string, ip: string) => Promise<PublicShareView>;
+}).cache;
+
+export const loadPublicShareListing = (reactCache ?? fallbackShareLoadCache)(loadPublicShareListingOnce);

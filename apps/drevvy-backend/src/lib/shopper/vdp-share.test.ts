@@ -8,15 +8,21 @@ import { NextRequest } from 'next/server';
 
 import CarSharePage, { generateMetadata } from '@/app/(public)/cars/[listingId]/page';
 import { resetMarketCheckUsageForTests } from '@/lib/marketcheck/usage';
+import { MemoryRateLimitStore, type RateLimitStore } from '@/lib/public-discover/rate-limit';
 import { middleware } from '@/middleware';
 import {
+  loadPublicShareListing,
   parseShareListingId,
+  resetShareListingCacheForTests,
   SHARE_FALLBACK_DESCRIPTION,
   SHARE_FALLBACK_TITLE,
   SHARE_GET_APP_LABEL,
+  SHARE_LISTING_GLOBAL_PER_DAY,
   SHARE_LISTING_ID_MAX,
-  SHARE_OPEN_APP_LABEL,
+  SHARE_LISTING_IP_PER_DAY,
+  shareListingLimitWindows,
   verifiedHttpsPhotoUrl,
+  withShareListingLimit,
 } from '@/lib/shopper/vdp-share';
 import { GET_PATH } from '@/lib/store-links';
 
@@ -89,6 +95,7 @@ async function withMarketCheck(
   const previousKey = process.env.MARKETCHECK_API_KEY;
   process.env.MARKETCHECK_API_KEY = API_KEY;
   resetMarketCheckUsageForTests();
+  resetShareListingCacheForTests();
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     urls.push(url);
@@ -103,6 +110,7 @@ async function withMarketCheck(
     globalThis.fetch = originalFetch;
     console.error = originalError;
     resetMarketCheckUsageForTests();
+    resetShareListingCacheForTests();
     if (previousKey === undefined) delete process.env.MARKETCHECK_API_KEY;
     else process.env.MARKETCHECK_API_KEY = previousKey;
   }
@@ -114,8 +122,8 @@ function assertNoPrivateListingData(value: string) {
   }
 }
 
-function metaField(value: object | null | undefined, key: string): unknown {
-  if (!value || !(key in value)) return undefined;
+function metaField(value: unknown, key: string): unknown {
+  if (!value || typeof value !== 'object' || !(key in value)) return undefined;
   return (value as Record<string, unknown>)[key];
 }
 
@@ -178,13 +186,16 @@ test('a live listing renders the share card and Open Graph image without the VIN
     assert.equal(html.includes(`src="${PHOTO}"`), true);
     assert.equal(html.includes('alt="2025 Toyota RAV4 XLE Premium"'), true);
     assert.equal(html.includes(`href="${GET_PATH}"`), true);
-    assert.equal(html.includes(SHARE_OPEN_APP_LABEL), true);
+    assert.equal(html.includes(SHARE_GET_APP_LABEL), true);
+    assert.equal(html.includes('Open in the Drevvy app'), false);
     assert.equal(html.includes('<script'), false);
+    assert.equal(metaField(meta.robots, 'index'), false);
+    assert.equal(metaField(meta.robots, 'follow'), false);
 
     assertNoPrivateListingData(JSON.stringify(meta));
     assertNoPrivateListingData(html);
     assertNoPrivateListingData(logs.join('\n'));
-    assert.equal(urls.length, 2);
+    assert.equal(urls.length, 1);
     for (const url of urls) {
       assert.match(url, new RegExp(`/v2/listing/car/${LISTING_ID}\\?`));
       assert.equal(url.includes(VIN), false);
@@ -241,6 +252,8 @@ test('quota, upstream failure, timeout, and a missing listing render the fallbac
       assert.equal(html.includes(SHARE_FALLBACK_TITLE), true, item.name);
       assert.equal(html.includes(SHARE_FALLBACK_DESCRIPTION), true, item.name);
       assert.equal(html.includes(SHARE_GET_APP_LABEL), true, item.name);
+      assert.equal(metaField(meta.robots, 'index'), false, item.name);
+      assert.equal(metaField(meta.robots, 'follow'), false, item.name);
       assert.equal(html.includes(`href="${GET_PATH}"`), true, item.name);
       assert.equal(html.includes('<img'), false, item.name);
       assertNoPrivateListingData(JSON.stringify(meta));
@@ -316,6 +329,104 @@ test('markup in the vehicle name is not rendered or placed in metadata', async (
   });
 });
 
+test('share windows hash the IP and keep a separate global daily cap', () => {
+  const windows = shareListingLimitWindows('203.0.113.10');
+  assert.equal(windows[0]?.limit, SHARE_LISTING_IP_PER_DAY);
+  assert.equal(windows[0]?.bucket.startsWith('mc:car:vdp:ip:'), true);
+  assert.equal(windows[0]?.bucket.includes('203.0.113.10'), false);
+  assert.equal(windows[1]?.bucket, 'mc:car:vdp:g:d');
+  assert.equal(windows[1]?.limit, SHARE_LISTING_GLOBAL_PER_DAY);
+  assert.equal(windows.some((window) => window.bucket.includes('mc:car:shop:')), false);
+
+  const samePrefix = shareListingLimitWindows('2001:db8:abcd:12::1');
+  const samePrefixOther = shareListingLimitWindows('2001:db8:abcd:12::9');
+  const otherPrefix = shareListingLimitWindows('2001:db8:abcd:13::1');
+  assert.equal(samePrefix[0]?.bucket, samePrefixOther[0]?.bucket);
+  assert.notEqual(samePrefix[0]?.bucket, otherPrefix[0]?.bucket);
+});
+
+test('a capped share IP or the global daily cap renders the unavailable card', async () => {
+  const store = new MemoryRateLimitStore();
+  const nowMs = Date.parse('2026-12-13T12:00:00.000Z');
+  const limits = { global: 3, ip: 2 };
+  await withMarketCheck(() => jsonResponse(listingPayload()), async ({ urls, logs }) => {
+    await withShareListingLimit({ store, nowMs, limits }, async () => {
+      resetShareListingCacheForTests();
+      assert.equal((await loadPublicShareListing('cap-a', '203.0.113.10')).status, 'available');
+      resetShareListingCacheForTests();
+      assert.equal((await loadPublicShareListing('cap-b', '203.0.113.10')).status, 'available');
+      const fetchesAtIpCap = urls.length;
+      resetShareListingCacheForTests();
+      const blockedIp = await loadPublicShareListing('cap-c', '203.0.113.10');
+      assert.equal(blockedIp.status, 'unavailable');
+      assert.equal(blockedIp.title, SHARE_FALLBACK_TITLE);
+      assert.equal(urls.length, fetchesAtIpCap);
+
+      resetShareListingCacheForTests();
+      assert.equal((await loadPublicShareListing('cap-d', '203.0.113.11')).status, 'available');
+      const fetchesAtGlobalCap = urls.length;
+      resetShareListingCacheForTests();
+      const blockedGlobal = await loadPublicShareListing('cap-e', '198.51.100.20');
+      assert.equal(blockedGlobal.status, 'unavailable');
+      assert.equal(urls.length, fetchesAtGlobalCap);
+
+      resetShareListingCacheForTests();
+      const html = renderToStaticMarkup(await CarSharePage(pageProps('cap-e')));
+      assert.equal(html.includes(SHARE_FALLBACK_TITLE), true);
+      assert.equal(html.includes(SHARE_FALLBACK_DESCRIPTION), true);
+      assert.equal(html.includes(SHARE_GET_APP_LABEL), true);
+      assert.equal(urls.length, fetchesAtGlobalCap);
+      const logged = logs.join('\n');
+      assert.match(logged, /"reason":"capped"/);
+      assert.equal(logged.includes('203.0.113.10'), false);
+      assert.equal(logged.includes('198.51.100.20'), false);
+      assertNoPrivateListingData(html);
+    });
+  });
+});
+
+test('a share lookup fails closed to the unavailable card when the counter is down', async () => {
+  const nowMs = Date.parse('2026-12-13T12:00:00.000Z');
+  await withMarketCheck(() => jsonResponse(listingPayload()), async ({ urls, logs }) => {
+    await withShareListingLimit({
+      nowMs,
+      env: { NODE_ENV: 'production', VERCEL_ENV: 'production' },
+    }, async () => {
+      const view = await loadPublicShareListing('closed-1', '203.0.113.77');
+      assert.equal(view.status, 'unavailable');
+      assert.equal(view.title, SHARE_FALLBACK_TITLE);
+      assert.equal(urls.length, 0);
+      const logged = logs.join('\n');
+      assert.match(logged, /"reason":"cap_unavailable"/);
+      assert.equal(logged.includes('203.0.113.77'), false);
+    });
+  });
+});
+
+test('generateMetadata and the page share one MarketCheck call', async () => {
+  const store = new MemoryRateLimitStore();
+  const nowMs = Date.parse('2026-12-13T12:00:00.000Z');
+  let hits = 0;
+  const counting: RateLimitStore = {
+    async hit(bucket, windowStartMs, windowMs, limit, now) {
+      hits += 1;
+      assert.equal(bucket.startsWith('mc:car:vdp:'), true);
+      assert.equal(bucket.includes('unknown'), false);
+      return store.hit(bucket, windowStartMs, windowMs, limit, now);
+    },
+  };
+  await withMarketCheck(() => jsonResponse(listingPayload()), async ({ urls }) => {
+    await withShareListingLimit({ store: counting, nowMs, limits: { global: 10, ip: 10 } }, async () => {
+      await generateMetadata(pageProps(LISTING_ID));
+      const html = renderToStaticMarkup(await CarSharePage(pageProps(LISTING_ID)));
+      assert.equal(urls.length, 1);
+      assert.equal(hits, 2);
+      assert.equal(html.includes(SHARE_GET_APP_LABEL), true);
+      assert.equal(html.includes('$31,400'), true);
+    });
+  });
+});
+
 test('www and apex /cars links are outside the desk matcher and are not redirected', async () => {
   const middlewareSource = readFileSync(join(HERE, '../../middleware.ts'), 'utf8');
   const matcher = middlewareSource.slice(middlewareSource.lastIndexOf('export const config'));
@@ -336,6 +447,12 @@ test('www and apex /cars links are outside the desk matcher and are not redirect
   assert.match(pageSource, /GET_PATH/);
   assert.equal(pageSource.includes('drevvy://'), false);
   assert.match(helperSource, /fetchMarketCheckListing/);
+  assert.match(helperSource, /rateLimitIpKey/);
+  assert.match(helperSource, /takeDurableLimits/);
+  assert.match(helperSource, /reactCache/);
+  assert.match(helperSource, /index: false, follow: false/);
+  assert.match(pageSource, /SHARE_GET_APP_LABEL/);
+  assert.equal(pageSource.includes('SHARE_OPEN_APP_LABEL'), false);
   assert.equal(helperSource.includes('getVehicleDetailMcp'), false);
 
   const env = process.env as Record<string, string | undefined>;
