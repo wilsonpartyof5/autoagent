@@ -596,7 +596,7 @@ export async function liveBilling(
     dayToDay: 'free',
     closeFeeCents: CLOSE_FEE_CENTS,
     closeFeeLabel: CLOSE_FEE_COPY,
-    paymentMethod: { brand: 'Visa', last4: '4242', placeholder: true },
+    paymentMethod: null,
     charges,
   };
 }

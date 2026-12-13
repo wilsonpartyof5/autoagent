@@ -203,6 +203,50 @@ export function snippetFrom(conversation: Conversation): string {
   return `${flat.slice(0, 139)}…`;
 }
 
+/**
+ * Minutes for the "Replied in" badge.
+ * One completed shopper→dealer turn keeps the first-reply delta (`firstReplyAt` − `openedAt`).
+ * Later turns use the latest dealer reply minus the most recent shopper message before it.
+ */
+export function latestCompletedReplyMinutes(
+  conversation: Pick<Conversation, 'openedAt' | 'firstReplyAt' | 'messages'>,
+): number | null {
+  if (!conversation.firstReplyAt) return null;
+  const opened = Date.parse(conversation.openedAt);
+  const firstReply = Date.parse(conversation.firstReplyAt);
+  if (!Number.isFinite(opened) || !Number.isFinite(firstReply)) return null;
+  const firstMinutes = (firstReply - opened) / 60_000;
+
+  const sorted = conversation.messages
+    .map((message) => ({ ...message, at: Date.parse(message.sentAt) }))
+    .filter((message) => Number.isFinite(message.at))
+    .sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+
+  let pendingShopperAt: number | null = null;
+  let countedOpening = false;
+  let followUps = 0;
+  let latestFollowUp: number | null = null;
+
+  for (const message of sorted) {
+    if (message.author === 'shopper') {
+      pendingShopperAt = message.at;
+      continue;
+    }
+    if (message.author !== 'salesperson') continue;
+    if (pendingShopperAt != null && pendingShopperAt <= message.at) {
+      followUps += 1;
+      latestFollowUp = (message.at - pendingShopperAt) / 60_000;
+      pendingShopperAt = null;
+      continue;
+    }
+    if (!countedOpening) countedOpening = true;
+  }
+
+  const turns = (countedOpening ? 1 : 0) + followUps;
+  if (turns <= 1 || latestFollowUp == null) return firstMinutes;
+  return latestFollowUp;
+}
+
 export function slaChip(
   conversation: Pick<
     Conversation,
@@ -211,10 +255,8 @@ export function slaChip(
   now: Date
 ): SlaChip {
   if (!needsReply(conversation as Conversation) && conversation.firstReplyAt) {
-    const minutes =
-      (Date.parse(conversation.firstReplyAt) -
-        Date.parse(conversation.openedAt)) /
-      60_000;
+    const minutes = latestCompletedReplyMinutes(conversation)
+      ?? (Date.parse(conversation.firstReplyAt) - Date.parse(conversation.openedAt)) / 60_000;
     return {
       label: `Replied in ${formatDuration(minutes)}`,
       tone: 'replied',
