@@ -37,5 +37,6 @@ export async function POST(
       const result = postMessageHttp(leadId, payload);
       return NextResponse.json(result.body, { status: result.status });
     },
+    { fresh: true },
   );
 }

@@ -70,5 +70,6 @@ export async function POST(
       const result = shareNumbersHttp(leadId, payload);
       return NextResponse.json(result.body, { status: result.status });
     },
+    { fresh: true },
   );
 }
