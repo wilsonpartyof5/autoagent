@@ -7,7 +7,7 @@
  */
 
 import type { ParsedFilters, ParseOpenAIResult } from './parse-inventory-query';
-import { parseQueryWithOpenAI, scrubShopperMessage, toMapboxPlace } from './parse-inventory-query';
+import { canonicalBodyType, parseQueryWithOpenAI, scrubShopperMessage, toMapboxPlace } from './parse-inventory-query';
 import { logParserFallback } from './shopper-openai';
 import {
   matchVehicle,
@@ -228,7 +228,7 @@ function parseBody(text: string): string | undefined {
   if (/\bsedans?\b/i.test(text)) return 'Sedan';
   if (/\bwagons?\b/i.test(text)) return 'Wagon';
   if (/\bsport\s+utilit(?:y|ies)\b|\b(?:suvs?|crossovers?|cuvs?)\b/i.test(text)) return 'SUV';
-  if (/\b(?:pickups?|trucks?)\b/i.test(text)) return 'Pickup';
+  if (/\bpick[\s-]?ups?(?:\s+trucks?)?\b|\btrucks?\b/i.test(text)) return 'Pickup';
   if (/\bvans?\b/i.test(text)) return 'Minivan';
   return undefined;
 }
@@ -311,6 +311,12 @@ export function deterministicParse(message: string): ParseOpenAIResult {
   return { filters, explicitFields, confidence };
 }
 
+/** True when the text names a make, model, or body. Price, miles, year, and color do not count. */
+export function askTextNamesVehicle(message: string): boolean {
+  const parsed = deterministicParse(message);
+  return Boolean(parsed.filters.make || parsed.filters.model || parsed.filters.bodyType);
+}
+
 function llmHas(filters: ParsedFilters, explicit: Set<string>, field: string): boolean {
   if (!explicit.has(field)) return false;
   const value = filters[field as keyof ParsedFilters];
@@ -337,6 +343,14 @@ export function mergeAskParses(
     const key = field as keyof ParsedFilters;
     const value = deterministic.filters[key];
     if (value == null || value === '') continue;
+    if (field === 'bodyType') {
+      // MarketCheck searches "Pickup", not "Truck" or "cars". A model body
+      // that is not that word used to block this fill and then fail the
+      // Discover allowlist, so the body named in the text wins.
+      filters.bodyType = canonicalBodyType(String(value));
+      explicit.add('bodyType');
+      continue;
+    }
     if (!llmHas(filters, explicit, field)) {
       filters[key] = value as never;
       explicit.add(field);
@@ -360,6 +374,9 @@ export function mergeAskParses(
       provider: options?.provider ?? 'openai',
       fields: conflicts,
     }));
+  }
+  if (typeof filters.bodyType === 'string' && filters.bodyType.trim()) {
+    filters.bodyType = canonicalBodyType(filters.bodyType);
   }
   if (explicit.size === 0) return null;
   return {

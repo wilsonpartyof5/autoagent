@@ -41,7 +41,7 @@ import type { RateLimitStore } from '@/lib/public-discover/rate-limit';
 import { discoverFiltersSchema, type DiscoverFiltersInput } from '@/lib/public-discover/schema';
 import { searchResolvedInventory, type InventorySearchFailure } from '@/lib/query/inventory-search';
 import { parseAskQuery } from '@/lib/query/deterministic-parse';
-import { geocodeLocation, toMapboxPlace, type LocationData, type ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
+import { canonicalBodyType, geocodeLocation, toMapboxPlace, type LocationData, type ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
 import { completeShopperText, logParserFallback } from '@/lib/query/shopper-openai';
 import type { CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 import { createAdminClient } from '@/lib/supabase/admin';
@@ -49,6 +49,7 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import { callAskModel, type AskModelContext, type AskModelResult } from './ask-model';
 import {
   mergeAskTurn,
+  messageForAskParse,
   readAskFilterCache,
   writeAskFilterCache,
   type AskCarriedFilters,
@@ -366,6 +367,9 @@ const ASK_TEXT_FIELDS = [
 /** A string that is not a vehicle name is dropped. Other fields stay. */
 export function allowAskFilterFields(parsed: ParseOpenAIResult): ParseOpenAIResult {
   const filters: ParseOpenAIResult['filters'] = { ...parsed.filters };
+  if (typeof filters.bodyType === 'string' && filters.bodyType.trim()) {
+    filters.bodyType = canonicalBodyType(filters.bodyType);
+  }
   const dropped = new Set<string>();
   for (const field of ASK_TEXT_FIELDS) {
     const value = filters[field];
@@ -848,7 +852,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
         onProvider: (next) => {
           provider = next;
         },
-      })))(ask.message)
+      })))(messageForAskParse(ask.message))
         ?? { filters: {}, explicitFields: [], confidence: 0 },
     );
     const verifiedConversationId = verifiedPresentedConversation(ask.conversationId, thread.conversationId);

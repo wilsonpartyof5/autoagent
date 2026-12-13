@@ -7,13 +7,21 @@
  * The cache key is sha256(`${userId}:${conversationId}`). Raw ids are not
  * stored. Nothing is written to the database, and error responses are not cached.
  *
- * A reset phrase drops carried filters. A changed make, model, body,
- * powertrain, fuel, year, or location replaces the fields that would
- * contradict it. Every other carried field stays until the new turn sets it.
+ * A reset phrase drops carried filters. A leading reset clause is removed
+ * before parsing (`messageForAskParse`) so "New search:" is not read as
+ * condition "new", while this module still treats the original message
+ * as a reset. A changed make, model, body, powertrain, fuel, year, or
+ * location replaces the fields that would contradict it. Every other
+ * carried field stays until the new turn sets it.
+ *
+ * "Actually show me pickup trucks" is a new search. "Actually make it
+ * under $28,000" is not: a pivot counts only when the words after it
+ * name a make, model, or body.
  */
 
 import { createHash } from 'node:crypto';
 
+import { askTextNamesVehicle } from '@/lib/query/deterministic-parse';
 import type { ParsedFilters, ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
 
 export const ASK_FILTER_CACHE_MAX = 2_000;
@@ -48,8 +56,34 @@ const PARSED_FIELDS = [
 /** Shopper text that means the next parse stands alone. */
 const ASK_RESET = /\b(?:start over|start again|start fresh|new search|forget (?:that|it)|scratch that|clear (?:my |the )?filters?|from scratch|reset)\b/i;
 
+/**
+ * A reset clause at the start of the message, then the search itself.
+ * Longer phrases come first so "start from scratch" is not cut at "from scratch".
+ */
+const LEADING_RESET = /^(?:please\s+)?(?:start\s+from\s+scratch|start\s+over|start\s+again|start\s+fresh|new\s+search|forget\s+(?:that|it)|scratch\s+that|clear\s+(?:my\s+|the\s+)?filters?|from\s+scratch|reset)\b[\s,.:;\-–—]*(.+)$/i;
+
+/** Opens a different search. The remainder has to name a vehicle or body. */
+const ASK_PIVOT = /^(?:(?:actually|instead)\s+show\s+me|switch\s+to|never\s+mind\s*,?\s*show\s+me)\b[\s,.:;\-–—]*(.*)$/i;
+
 export function messageResetsAskFilters(message: string): boolean {
-  return ASK_RESET.test(message);
+  if (ASK_RESET.test(message)) return true;
+  const pivot = ASK_PIVOT.exec(message.trim());
+  if (!pivot) return false;
+  const remainder = (pivot[1] ?? '').trim();
+  if (!remainder) return false;
+  return askTextNamesVehicle(remainder);
+}
+
+/**
+ * Parse the search that follows a leading reset clause.
+ * "Start over" alone is unchanged. The original text still resets the turn.
+ */
+export function messageForAskParse(message: string): string {
+  const trimmed = message.trim();
+  const match = LEADING_RESET.exec(trimmed);
+  const remainder = match?.[1]?.trim();
+  if (!remainder) return trimmed;
+  return remainder;
 }
 
 export function mergeAskTurn(input: {

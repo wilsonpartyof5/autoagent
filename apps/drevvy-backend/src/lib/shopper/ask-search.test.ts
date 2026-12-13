@@ -297,6 +297,55 @@ test('OpenAI keeps its price and only loses a contradicted make or model', async
   }
 });
 
+test('pickup wording stays Pickup when the model says Truck or nothing', async () => {
+  for (const phrase of ['pickup trucks', 'pickup truck', 'pickups', 'pickup', 'pick-up', 'trucks', 'a truck']) {
+    assert.equal(deterministicParse(phrase).filters.bodyType, 'Pickup', phrase);
+  }
+  assert.equal(deterministicParse('Start over, show me pickup trucks under $35,000').filters.bodyType, 'Pickup');
+  assert.equal(deterministicParse('New search: show me pickup trucks under $35,000').filters.condition, 'new');
+
+  const omitted = await parseAskQuery('show me pickup trucks under $35,000', {
+    env: { OPENAI_API_KEY: 'sk-test' },
+    parseWithModel: async () => ({
+      filters: { maxPrice: 35000 },
+      explicitFields: ['maxPrice'],
+      confidence: 0.7,
+    }),
+  });
+  assert.equal(omitted?.filters.bodyType, 'Pickup');
+  assert.equal(omitted?.filters.maxPrice, 35000);
+  assert.equal(omitted?.explicitFields.includes('bodyType'), true);
+
+  const truck = await parseAskQuery('Start over, show me pickup trucks under $35,000', {
+    env: { OPENAI_API_KEY: 'sk-test' },
+    parseWithModel: async () => ({
+      filters: { bodyType: 'Truck', maxPrice: 35000 },
+      explicitFields: ['bodyType', 'maxPrice'],
+      confidence: 0.8,
+    }),
+  });
+  assert.equal(truck?.filters.bodyType, 'Pickup');
+  assert.equal(truck?.filters.maxPrice, 35000);
+
+  const cars = await parseAskQuery('pickup trucks under $35,000', {
+    env: { OPENAI_API_KEY: 'sk-test' },
+    parseWithModel: async () => ({
+      filters: { bodyType: 'cars', maxPrice: 35000 },
+      explicitFields: ['bodyType', 'maxPrice'],
+      confidence: 0.8,
+    }),
+  });
+  assert.equal(cars?.filters.bodyType, 'Pickup');
+  assert.equal(cars?.explicitFields.includes('bodyType'), true);
+
+  const phrase = mergeAskParses(
+    deterministicParse('a sedan'),
+    { filters: { bodyType: 'pickup trucks', maxPrice: 1 }, explicitFields: ['bodyType', 'maxPrice'], confidence: 0.4 },
+  );
+  assert.equal(phrase?.filters.bodyType, 'Sedan');
+  assert.equal(phrase?.filters.maxPrice, 1);
+});
+
 test('merge keeps an OpenAI price when the text says something else', () => {
   const merged = mergeAskParses(
     deterministicParse('150s under $45k'),
