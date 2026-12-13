@@ -817,12 +817,35 @@ test('an active QA shopper cannot post on a real rooftop thread', async () => {
         }
         return {
           select() {
-            return { eq: () => Promise.resolve({ data: messages.map((row) => ({ ...row })), error: null }) };
+            return {
+              eq() {
+                const builder = {
+                  order() { return builder; },
+                  limit() { return builder; },
+                  then(
+                    onFulfilled: (value: { data: Array<Record<string, unknown>>; error: null }) => unknown,
+                    onRejected?: (error: unknown) => unknown,
+                  ) {
+                    return Promise.resolve({
+                      data: messages.map((row) => ({ ...row })),
+                      error: null as null,
+                    }).then(onFulfilled, onRejected);
+                  },
+                };
+                return builder;
+              },
+            };
           },
-          async insert(data: Record<string, unknown>) {
+          insert(data: Record<string, unknown>) {
             inserts.push(data);
-            messages.push({ id: 'shopper-1', ...data });
-            return { error: null };
+            const row = { id: 'shopper-1', ...data };
+            messages.push(row);
+            const result = { data: row, error: null as null };
+            const builder = {
+              select() { return builder; },
+              maybeSingle: async () => result,
+            };
+            return builder;
           },
         };
       },

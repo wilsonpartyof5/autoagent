@@ -6,6 +6,7 @@ import {
   postIsolatedShopperMessage,
   threadFixtureEnabled,
 } from '@/lib/dealer/isolated-thread';
+import { privateNoStore } from '@/lib/http/private-no-store';
 import { shopperDealErrorResponse } from '@/lib/shopper/deals';
 import { requireShopperAuth } from '@/lib/shopper/session';
 import { postShopperThreadMessage, readShopperThread } from '@/lib/shopper/thread';
@@ -38,19 +39,19 @@ export async function GET(
   if (fixtureRequested(request) && isIsolatedThreadId(id)) {
     const thread = isolatedShopperThread(id);
     if (!thread) {
-      return NextResponse.json(
+      return privateNoStore(NextResponse.json(
         { success: false, error: { code: 'not_found', message: 'That fixture thread does not exist.' }, source: 'test-owned', liveSystems: false },
         { status: 404 },
-      );
+      ));
     }
-    return NextResponse.json({ success: true, source: 'test-owned', data: thread });
+    return privateNoStore(NextResponse.json({ success: true, source: 'test-owned', data: thread }));
   }
   try {
     const auth = await requireShopperAuth(request);
     const data = await readShopperThread(createAdminClient(), auth.userId, id);
-    return NextResponse.json({ success: true, source: 'live', data });
+    return privateNoStore(NextResponse.json({ success: true, source: 'live', data }));
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return privateNoStore(shopperDealErrorResponse(error));
   }
 }
 
@@ -63,18 +64,18 @@ export async function POST(
   if (fixtureRequested(request) && isIsolatedThreadId(id)) {
     const result = postIsolatedShopperMessage(id, readBody(payload));
     if (!result.ok) {
-      return NextResponse.json(
+      return privateNoStore(NextResponse.json(
         { success: false, error: result.error, source: 'test-owned', liveSystems: false },
         { status: result.status },
-      );
+      ));
     }
-    return NextResponse.json({ success: true, source: 'test-owned', data: result.thread });
+    return privateNoStore(NextResponse.json({ success: true, source: 'test-owned', data: result.thread }));
   }
   try {
     const auth = await requireShopperAuth(request);
     const data = await postShopperThreadMessage(createAdminClient(), auth.userId, id, readBody(payload));
-    return NextResponse.json({ success: true, source: 'live', data });
+    return privateNoStore(NextResponse.json({ success: true, source: 'live', data }));
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return privateNoStore(shopperDealErrorResponse(error));
   }
 }

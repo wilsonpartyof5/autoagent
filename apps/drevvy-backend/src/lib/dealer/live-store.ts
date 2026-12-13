@@ -48,6 +48,19 @@ const REPLY_WINDOW_MS = 60 * 60 * 1000;
 const DEAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RANGE_DAYS: Record<AnalyticsRange, number> = { '7d': 7, '30d': 30, '90d': 90 };
 
+/** PostgREST puts `.in` filters in the URL. Stay under common proxy limits. */
+export const SELECT_IN_BATCH = 100;
+
+/** Additive cap on the rooftop conversation list. Newest rows are kept. */
+export const DESK_CONVERSATION_LIMIT = 500;
+
+export class DealerDeskQueryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DealerDeskQueryError';
+  }
+}
+
 export type DealerResult<T> =
   | { ok: true; data: T }
   | { ok: false; error: DealerDemoError };
@@ -368,21 +381,71 @@ function adminOrNull(): SupabaseClient | null {
   }
 }
 
-async function selectIn<T>(
+function chunkIds(ids: string[], size: number): string[][] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    unique.push(id);
+  }
+  const batches: string[][] = [];
+  for (let index = 0; index < unique.length; index += size) {
+    batches.push(unique.slice(index, index + size));
+  }
+  return batches;
+}
+
+export type SelectInBatchesOptions = {
+  /**
+   * Optional tables that are not migrated yet. A missing relation or schema-cache
+   * error returns []. Network, timeout, and other database errors still throw.
+   */
+  allowMissingRelation?: boolean;
+};
+
+/**
+ * `.in` lookups for one column, in parallel batches of at most SELECT_IN_BATCH.
+ * A Supabase error throws. An empty list is a real miss, not a hidden failure.
+ * `allowMissingRelation` is only for a table that may not exist yet.
+ */
+export async function selectInBatches<T>(
   supabase: SupabaseClient,
   table: string,
   columns: string,
   column: string,
   ids: string[],
+  options: SelectInBatchesOptions = {},
 ): Promise<T[]> {
-  if (ids.length === 0) return [];
-  const { data, error } = await supabase.from(table).select(columns).in(column, ids);
-  if (error) {
-    if (/does not exist|schema cache|column/i.test(error.message)) return [];
-    console.error(JSON.stringify({ event: 'dealer_desk_query_failed', table, message: error.message }));
+  const batches = chunkIds(ids, SELECT_IN_BATCH);
+  if (batches.length === 0) return [];
+  let missingRelation = false;
+  const parts = await Promise.all(batches.map(async (batch) => {
+    const { data, error } = await supabase.from(table).select(columns).in(column, batch);
+    if (error) {
+      if (options.allowMissingRelation && isMissingDeskRelation(error)) {
+        missingRelation = true;
+        return [] as T[];
+      }
+      console.error(JSON.stringify({ event: 'dealer_desk_query_failed', table, message: error.message }));
+      throw new DealerDeskQueryError(error.message);
+    }
+    return (data ?? []) as T[];
+  }));
+  if (missingRelation) {
+    console.warn(JSON.stringify({ event: 'dealer_desk_relation_pending', table }));
     return [];
   }
-  return (data ?? []) as T[];
+  return parts.flat();
+}
+
+function isMissingDeskRelation(error: { message?: string; code?: string }): boolean {
+  const code = error.code ?? '';
+  const message = (error.message ?? '').toLowerCase();
+  return code === '42P01'
+    || code === 'PGRST205'
+    || message.includes('does not exist')
+    || message.includes('schema cache');
 }
 
 export async function loadLiveDeskBundle(
@@ -395,11 +458,12 @@ export async function loadLiveDeskBundle(
   let query = supabase
     .from('shopper_dealer_conversations')
     .select('deal_id, rooftop_id, shopper_first_name, opener, created_at, otd_warning_count, otd_itemized_at, otd_removal_recommended_at, come_in_admin_flag, first_reply_at, stated_price_cents, written_otd_cents, dealer_marked_sold_at')
-    .in('rooftop_id', rooftopIds)
-    .order('created_at', { ascending: false });
+    .in('rooftop_id', rooftopIds);
   if (dealId) query = query.eq('deal_id', dealId);
 
-  const loaded = await query;
+  const loaded = await query
+    .order('created_at', { ascending: false })
+    .limit(DESK_CONVERSATION_LIMIT);
   if (loaded.error) {
     console.error(JSON.stringify({
       event: 'dealer_inbox_failed',
@@ -411,13 +475,29 @@ export async function loadLiveDeskBundle(
   const conversations = ((loaded.data ?? []) as ConversationRow[]).filter((row) => isDealId(row.deal_id));
   const dealIds = conversations.map((row) => row.deal_id);
   const [deals, messages, warnings, lifecycle] = await Promise.all([
-    selectIn<DealRow>(supabase, 'shopper_deals', 'id, listing_id, status, vehicle_snapshot, created_at', 'id', dealIds),
-    selectIn<MessageRow>(supabase, 'shopper_dealer_messages', 'id, deal_id, author, kind, body, sent_at', 'deal_id', dealIds),
-    selectIn<WarningRow>(supabase, 'dealer_otd_warnings', 'deal_id, warning_number, body, removal_notice, created_at', 'deal_id', dealIds),
-    selectIn<LifecycleRow>(supabase, 'shopper_deal_lifecycle', 'deal_id, end_state, bought', 'deal_id', dealIds),
+    selectInBatches<DealRow>(supabase, 'shopper_deals', 'id, listing_id, status, vehicle_snapshot, created_at', 'id', dealIds),
+    selectInBatches<MessageRow>(supabase, 'shopper_dealer_messages', 'id, deal_id, author, kind, body, sent_at', 'deal_id', dealIds),
+    selectInBatches<WarningRow>(supabase, 'dealer_otd_warnings', 'deal_id, warning_number, body, removal_notice, created_at', 'deal_id', dealIds),
+    selectInBatches<LifecycleRow>(
+      supabase,
+      'shopper_deal_lifecycle',
+      'deal_id, end_state, bought',
+      'deal_id',
+      dealIds,
+      { allowMissingRelation: true },
+    ),
   ]);
 
   return { conversations, deals, messages, warnings, lifecycle };
+}
+
+export function analyticsForLiveBundle(
+  bundle: LiveDeskBundle,
+  ranges: readonly AnalyticsRange[],
+  now = new Date(),
+): AnalyticsSummary[] {
+  const conversations = conversationsFromBundle(bundle);
+  return ranges.map((range) => assembleLiveAnalytics(conversations, range, now));
 }
 
 function conversationsFromBundle(bundle: LiveDeskBundle): Conversation[] {
@@ -475,7 +555,7 @@ export async function liveBilling(
   const supabase = adminOrNull();
   if (!supabase) return null;
   const ids = sessionRooftopIds(session);
-  const fees = await selectIn<CloseFeeRow>(
+  const fees = await selectInBatches<CloseFeeRow>(
     supabase,
     'dealer_close_fees',
     'deal_id, rooftop_id, amount_cents, status, created_at',
@@ -483,7 +563,7 @@ export async function liveBilling(
     ids,
   );
   const dealIds = fees.map((row) => row.deal_id);
-  const deals = await selectIn<DealRow>(
+  const deals = await selectInBatches<DealRow>(
     supabase,
     'shopper_deals',
     'id, listing_id, status, vehicle_snapshot, created_at',

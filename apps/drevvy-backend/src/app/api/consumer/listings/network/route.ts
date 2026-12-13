@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { privateNoStore } from '@/lib/http/private-no-store';
 import { withMarketCheckContext } from '@/lib/marketcheck/context';
 import { payloadContainsSecret } from '@/lib/marketcheck/secrets';
 import { supabaseRooftopDirectory } from '@/lib/dealer/rooftop-store';
@@ -48,13 +49,13 @@ export async function POST(request: NextRequest) {
     const payload = { success: true, data: publicShopperNetwork(data) };
     if (payloadContainsSecret(payload)) {
       console.error(JSON.stringify({ event: 'marketcheck_secret_blocked', surface: 'listing_network' }));
-      return NextResponse.json(
+      return privateNoStore(NextResponse.json(
         { success: false, error: { code: 'INTERNAL_ERROR', message: 'Could not resolve this listing.' } },
         { status: 500 },
-      );
+      ));
     }
-    return NextResponse.json(payload);
+    return privateNoStore(NextResponse.json(payload));
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return privateNoStore(shopperDealErrorResponse(error));
   }
 }

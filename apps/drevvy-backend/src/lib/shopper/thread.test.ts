@@ -6,7 +6,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 
 import { ShopperDealError } from './deals';
-import { postShopperThreadMessage, readShopperThread } from './thread';
+import { postShopperThreadMessage, readShopperThread, SHOPPER_THREAD_MESSAGE_LIMIT } from './thread';
 import {
   SHOPPER_MESSAGE_DAY_COPY,
   SHOPPER_MESSAGE_DEAL_PER_MINUTE,
@@ -20,6 +20,66 @@ import {
 
 const USER = '11111111-1111-4111-8111-111111111111';
 const DEAL = '22222222-2222-4222-8222-222222222222';
+
+type ThreadRow = Record<string, unknown> & { id?: string; sent_at?: string };
+
+function messageRead(rows: ThreadRow[], seen?: { limit?: number; sentAscending?: boolean; idAscending?: boolean }) {
+  const state = {
+    sentAscending: null as boolean | null,
+    idAscending: null as boolean | null,
+    limit: Number.POSITIVE_INFINITY,
+  };
+  const builder = {
+    order(column: string, options?: { ascending?: boolean }) {
+      const ascending = options?.ascending !== false;
+      if (column === 'sent_at') state.sentAscending = ascending;
+      if (column === 'id') state.idAscending = ascending;
+      return builder;
+    },
+    limit(count: number) {
+      state.limit = count;
+      return builder;
+    },
+    then(
+      onFulfilled: (value: { data: ThreadRow[]; error: null }) => unknown,
+      onRejected?: (error: unknown) => unknown,
+    ) {
+      if (seen) {
+        seen.limit = state.limit;
+        if (state.sentAscending != null) seen.sentAscending = state.sentAscending;
+        if (state.idAscending != null) seen.idAscending = state.idAscending;
+      }
+      const sorted = [...rows].sort((left, right) => {
+        const sent = String(left.sent_at).localeCompare(String(right.sent_at));
+        if (sent !== 0) return state.sentAscending === false ? -sent : sent;
+        const id = String(left.id).localeCompare(String(right.id));
+        return state.idAscending === false ? -id : id;
+      });
+      return Promise.resolve({
+        data: sorted.slice(0, state.limit).map((row) => ({ ...row })),
+        error: null as null,
+      }).then(onFulfilled, onRejected);
+    },
+  };
+  return builder;
+}
+
+function messageWrite(row: ThreadRow) {
+  const result = { data: row, error: null as null };
+  const builder = {
+    select() {
+      return builder;
+    },
+    maybeSingle: async () => result,
+    then(
+      onFulfilled: (value: { data: ThreadRow[]; error: null }) => unknown,
+      onRejected?: (error: unknown) => unknown,
+    ) {
+      return Promise.resolve({ data: [row], error: null as null }).then(onFulfilled, onRejected);
+    },
+  };
+  return builder;
+}
 
 test('shopper thread round-trips on the message table and hides contact fields', async () => {
   const messages: Array<Record<string, unknown>> = [{
@@ -59,15 +119,16 @@ test('shopper thread round-trips on the message table and hides contact fields',
         select() {
           return {
             eq() {
-              return Promise.resolve({ data: messages.map((row) => ({ ...row })), error: null });
+              return messageRead(messages);
             },
           };
         },
-        async insert(data: Record<string, unknown>) {
+        insert(data: Record<string, unknown>) {
           assert.equal(table, 'shopper_dealer_messages');
           assert.equal(data.author, 'shopper');
-          messages.push({ id: 'shopper-1', ...data });
-          return { error: null };
+          const row = { id: 'shopper-1', ...data };
+          messages.push(row);
+          return messageWrite(row);
         },
       };
     },
@@ -188,14 +249,15 @@ function messageClient(owner: string) {
         select() {
           return {
             eq() {
-              return Promise.resolve({ data: messages.map((row) => ({ ...row })), error: null });
+              return messageRead(messages);
             },
           };
         },
-        async insert(data: Record<string, unknown>) {
+        insert(data: Record<string, unknown>) {
           inserts.push(data);
-          messages.push({ id: `m-${inserts.length}`, ...data });
-          return { error: null };
+          const row = { id: `m-${inserts.length}`, ...data };
+          messages.push(row);
+          return messageWrite(row);
         },
       };
     },
@@ -327,4 +389,147 @@ test('reading a thread allows sixty polls a minute and then says to wait', async
   assert.equal(dana.reads(), reads);
   const still = await readShopperThread(other as unknown as SupabaseClient, USER_B, DEAL, { store, nowMs: MINUTE });
   assert.equal(still.shopperFirstName, 'Dana');
+});
+
+test('shopper thread reads the newest 200 messages and returns them oldest first', async () => {
+  assert.equal(SHOPPER_THREAD_MESSAGE_LIMIT, 200);
+  const rows: ThreadRow[] = [];
+  for (let index = 0; index < 205; index += 1) {
+    rows.push({
+      id: `m-${String(index).padStart(3, '0')}`,
+      author: 'shopper',
+      kind: 'chat',
+      body: `note ${index}`,
+      sent_at: new Date(Date.parse('2026-11-05T22:00:00.000Z') + index * 1000).toISOString(),
+    });
+  }
+  rows.push({
+    id: 'm-tie-b',
+    author: 'salesperson',
+    kind: 'chat',
+    body: 'later id',
+    sent_at: rows[204]?.sent_at,
+  });
+  rows.push({
+    id: 'm-tie-a',
+    author: 'drevvy',
+    kind: 'chat',
+    body: 'earlier id',
+    sent_at: rows[204]?.sent_at,
+  });
+  const seen: { limit?: number; sentAscending?: boolean; idAscending?: boolean } = {};
+  const client = {
+    from(table: string) {
+      if (table === 'shopper_dealer_conversations') {
+        return {
+          select() {
+            return {
+              eq() {
+                return {
+                  async maybeSingle() {
+                    return {
+                      data: {
+                        deal_id: DEAL,
+                        consumer_user_id: USER,
+                        shopper_first_name: 'Dana',
+                        opener: 'Dana wants your best itemized out-the-door',
+                        channel: 'in_app_message',
+                      },
+                      error: null,
+                    };
+                  },
+                };
+              },
+            };
+          },
+        };
+      }
+      return {
+        select() {
+          return { eq: () => messageRead(rows, seen) };
+        },
+      };
+    },
+  };
+
+  const thread = await readShopperThread(client as unknown as SupabaseClient, USER, DEAL);
+  assert.equal(seen.sentAscending, false);
+  assert.equal(seen.idAscending, false);
+  assert.equal(seen.limit, 200);
+  assert.equal(thread.messages.length, 200);
+  assert.equal(thread.messages[0]?.body, 'note 7');
+  assert.equal(thread.messages[198]?.body, 'earlier id');
+  assert.equal(thread.messages[199]?.body, 'later id');
+  assert.equal(thread.messages.some((message) => message.body === 'note 0'), false);
+  for (let index = 1; index < thread.messages.length; index += 1) {
+    const previous = thread.messages[index - 1];
+    const current = thread.messages[index];
+    assert.ok(previous && current);
+    const order = previous.sentAt.localeCompare(current.sentAt) || previous.id.localeCompare(current.id);
+    assert.equal(order < 0, true);
+  }
+});
+
+test('posting a shopper message returns the inserted row without a second thread read', async () => {
+  const prior: ThreadRow[] = [{
+    id: 'opener-1',
+    author: 'drevvy',
+    kind: 'opener',
+    body: 'Dana wants your best itemized out-the-door',
+    sent_at: '2026-11-05T22:00:00.000Z',
+  }];
+  let selects = 0;
+  const client = {
+    from(table: string) {
+      if (table === 'shopper_dealer_conversations') {
+        return {
+          select() {
+            return {
+              eq() {
+                return {
+                  async maybeSingle() {
+                    return {
+                      data: {
+                        deal_id: DEAL,
+                        consumer_user_id: USER,
+                        shopper_first_name: 'Dana Blake',
+                        opener: 'Dana wants your best itemized out-the-door',
+                        channel: 'in_app_message',
+                      },
+                      error: null,
+                    };
+                  },
+                };
+              },
+            };
+          },
+        };
+      }
+      return {
+        select() {
+          selects += 1;
+          return { eq: () => messageRead(prior) };
+        },
+        insert(data: Record<string, unknown>) {
+          const row = { id: 'shopper-9', ...data };
+          return messageWrite(row);
+        },
+      };
+    },
+  };
+
+  const posted = await postShopperThreadMessage(
+    client as unknown as SupabaseClient,
+    USER,
+    DEAL,
+    'Is the car still there?',
+    new Date('2026-11-05T22:01:00.000Z'),
+  );
+  assert.equal(selects, 1);
+  assert.deepEqual(posted.messages.map((message) => message.id), ['opener-1', 'shopper-9']);
+  assert.equal(posted.messages[1]?.body, 'Is the car still there?');
+  assert.equal(posted.messages[1]?.author, 'shopper');
+  assert.equal(posted.messages[1]?.kind, 'chat');
+  assert.equal(posted.channel, 'in_app_message');
+  assert.equal(posted.shopperFirstName, 'Dana');
 });

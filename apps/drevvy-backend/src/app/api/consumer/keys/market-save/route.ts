@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 
+import { privateNoStore } from '@/lib/http/private-no-store';
 import { withMarketCheckContext } from '@/lib/marketcheck/context';
 import { getVehicleDetailMcp } from '@/lib/marketcheck/mcp-adapter';
 import { payloadContainsSecret } from '@/lib/marketcheck/secrets';
@@ -59,14 +60,14 @@ export async function POST(request: NextRequest) {
     };
     if (payloadContainsSecret(payload)) {
       console.error(JSON.stringify({ event: 'marketcheck_secret_blocked', surface: 'market_save' }));
-      return NextResponse.json(
+      return privateNoStore(NextResponse.json(
         { success: false, error: { code: 'INTERNAL_ERROR', message: 'Could not save this car.' } },
         { status: 500 },
-      );
+      ));
     }
-    return NextResponse.json(payload);
+    return privateNoStore(NextResponse.json(payload));
   } catch (error) {
-    return shopperDealErrorResponse(error);
+    return privateNoStore(shopperDealErrorResponse(error));
   }
 }
 

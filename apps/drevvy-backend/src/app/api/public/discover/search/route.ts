@@ -12,6 +12,8 @@ import { discoverOptionsResponse, handleDiscoverSearch } from '@/lib/public-disc
 
 export const dynamic = 'force-dynamic';
 
+export const maxDuration = 30;
+
 export async function OPTIONS() {
   return discoverOptionsResponse();
 }

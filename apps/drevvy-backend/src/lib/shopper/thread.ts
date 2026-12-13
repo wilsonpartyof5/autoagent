@@ -18,6 +18,9 @@ import {
 
 const MESSAGE_LIMIT = 2000;
 
+/** Newest messages only. The read is ordered descending and reversed below. */
+export const SHOPPER_THREAD_MESSAGE_LIMIT = 200;
+
 const THREAD_AUTHORS = ['drevvy', 'shopper', 'salesperson'] as const;
 const THREAD_KINDS = ['chat', 'opener', 'numbers'] as const;
 
@@ -90,32 +93,48 @@ async function ownedConversation(
   return row;
 }
 
+type StoredMessageRow = {
+  id: string;
+  author: string;
+  kind: string;
+  body: string;
+  sent_at: string;
+};
+
+function presentStoredMessage(row: StoredMessageRow): ShopperThreadMessage | null {
+  if (row.author !== 'drevvy' && row.author !== 'shopper' && row.author !== 'salesperson') return null;
+  if (row.kind !== 'chat' && row.kind !== 'opener' && row.kind !== 'numbers') return null;
+  return {
+    id: row.id,
+    author: row.author,
+    kind: row.kind,
+    body: row.body,
+    sentAt: row.sent_at,
+  };
+}
+
+function chronological(messages: ShopperThreadMessage[]): ShopperThreadMessage[] {
+  return messages.slice().sort((a, b) => a.sentAt.localeCompare(b.sentAt) || a.id.localeCompare(b.id));
+}
+
 async function loadMessages(supabase: SupabaseClient, dealId: string): Promise<ShopperThreadMessage[]> {
   const loaded = await supabase
     .from('shopper_dealer_messages')
     .select('id, author, kind, body, sent_at')
-    .eq('deal_id', dealId);
+    .eq('deal_id', dealId)
+    .order('sent_at', { ascending: false })
+    .order('id', { ascending: false })
+    .limit(SHOPPER_THREAD_MESSAGE_LIMIT);
   if (loaded.error) {
     throw new ShopperDealError('Drevvy could not load this conversation.', 500, 'thread_failed');
   }
-  const rows = (loaded.data ?? []) as Array<{
-    id: string;
-    author: string;
-    kind: string;
-    body: string;
-    sent_at: string;
-  }>;
-  return rows
-    .filter((row) => row.author === 'drevvy' || row.author === 'shopper' || row.author === 'salesperson')
-    .filter((row) => row.kind === 'chat' || row.kind === 'opener' || row.kind === 'numbers')
-    .map((row) => ({
-      id: row.id,
-      author: row.author as ShopperThreadMessage['author'],
-      kind: row.kind as ShopperThreadMessage['kind'],
-      body: row.body,
-      sentAt: row.sent_at,
-    }))
-    .sort((a, b) => a.sentAt.localeCompare(b.sentAt) || a.id.localeCompare(b.id));
+  const rows = (loaded.data ?? []) as StoredMessageRow[];
+  const newestFirst = rows.flatMap((row) => {
+    const message = presentStoredMessage(row);
+    return message ? [message] : [];
+  });
+  newestFirst.reverse();
+  return newestFirst;
 }
 
 export async function readShopperThread(
@@ -173,15 +192,25 @@ export async function postShopperThreadMessage(
     store: limits?.store,
     env: limits?.env,
   });
-  const saved = await supabase.from('shopper_dealer_messages').insert({
-    deal_id: dealId,
-    author: 'shopper',
-    kind: 'chat',
-    body: text,
-    sent_at: now.toISOString(),
-  });
+  const prior = await loadMessages(supabase, dealId);
+  const saved = await supabase
+    .from('shopper_dealer_messages')
+    .insert({
+      deal_id: dealId,
+      author: 'shopper',
+      kind: 'chat',
+      body: text,
+      sent_at: now.toISOString(),
+    })
+    .select('id, author, kind, body, sent_at')
+    .maybeSingle();
   if (saved.error) {
     throw new ShopperDealError('Drevvy could not send that message.', 500, 'thread_failed');
+  }
+  const created = saved.data ? presentStoredMessage(saved.data as StoredMessageRow) : null;
+  if (created) {
+    const already = prior.some((message) => message.id === created.id);
+    return present(row, chronological(already ? prior : [...prior, created]));
   }
   const messages = await loadMessages(supabase, dealId);
   return present(row, messages);

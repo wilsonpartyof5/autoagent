@@ -22,7 +22,10 @@
  * written to the database.
  *
  * After auth, the checks run in this order: Content-Length, rate limit,
- * dealer membership, then the model calls.
+ * then dealer membership is resolved before a search. The membership lookup
+ * overlaps reading the JSON body. parseAskQuery runs only after that lookup
+ * resolves to a shopper, so a 403 dealer account or a 503 membership failure
+ * never starts a paid parse.
  *
  * Ask does not spend shopper keys or call the market intel routes.
  */
@@ -817,33 +820,42 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       env: deps.env,
     });
 
-    const dealer = await shopperHasDealerMembership(auth.userId, deps.dealerLookup);
+    const dealerPromise = shopperHasDealerMembership(auth.userId, deps.dealerLookup);
+    const preparedPromise = (async () => {
+      let body: unknown;
+      try {
+        body = await request.json();
+      } catch {
+        throw new AskError('Send a message.', 400, 'invalid_request');
+      }
+      const ask = readAskRequest(body);
+      const secret = askConversationSecret(deps.env ?? process.env);
+      const thread = resolveAskConversation({
+        userId: auth.userId,
+        presented: ask.conversationId,
+        secret,
+        uuid: deps.uuid,
+      });
+      if (!thread.ok) {
+        throw thread.reason === 'mismatch'
+          ? new AskError('That conversation belongs to another shopper.', 403, 'conversation_forbidden')
+          : new AskError(UNAVAILABLE, 503, 'ask_unavailable');
+      }
+      return { ask, conversationId: thread.conversationId };
+    })();
+    const preparedSettled = preparedPromise.then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+
+    const dealer = await dealerPromise;
     if (dealer) {
       return finish(askErrorResponse(new AskError(DEALER_COPY, 403, 'dealer_account')));
     }
 
-    let body: unknown;
-    try {
-      body = await request.json();
-    } catch {
-      return finish(askErrorResponse(new AskError('Send a message.', 400, 'invalid_request')));
-    }
-    const ask = readAskRequest(body);
-
-    const secret = askConversationSecret(deps.env ?? process.env);
-    const thread = resolveAskConversation({
-      userId: auth.userId,
-      presented: ask.conversationId,
-      secret,
-      uuid: deps.uuid,
-    });
-    if (!thread.ok) {
-      const error = thread.reason === 'mismatch'
-        ? new AskError('That conversation belongs to another shopper.', 403, 'conversation_forbidden')
-        : new AskError(UNAVAILABLE, 503, 'ask_unavailable');
-      return finish(askErrorResponse(error));
-    }
-
+    const prepared = await preparedSettled;
+    if (!prepared.ok) throw prepared.error;
+    const { ask, conversationId } = prepared.value;
     const nowMs = deps.nowMs ?? Date.now();
     const current = applyAskFilterGuards(
       await (deps.parse ?? ((message: string) => parseAskQuery(message, {
@@ -855,7 +867,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       })))(messageForAskParse(ask.message))
         ?? { filters: {}, explicitFields: [], confidence: 0 },
     );
-    const verifiedConversationId = verifiedPresentedConversation(ask.conversationId, thread.conversationId);
+    const verifiedConversationId = verifiedPresentedConversation(ask.conversationId, conversationId);
     let carried: AskCarriedFilters | undefined;
     if (ask.previousFilters) {
       carried = sanitizeCarriedAskFilters(ask.previousFilters);
@@ -970,7 +982,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
 
     const payload = {
       reply,
-      conversationId: thread.conversationId,
+      conversationId,
       filters,
       listings,
       total: searched.total,
@@ -978,7 +990,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
     if (payloadContainsSecret(payload)) {
       return finish(askErrorResponse(new AskError(UNAVAILABLE, 503, 'ask_unavailable')));
     }
-    writeAskFilterCache(auth.userId, thread.conversationId, filters, nowMs);
+    writeAskFilterCache(auth.userId, conversationId, filters, nowMs);
     return finish(NextResponse.json(payload));
   } catch (error) {
     if (error instanceof AskError) return finish(askErrorResponse(error));
