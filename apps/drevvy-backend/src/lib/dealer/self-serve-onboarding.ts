@@ -4,8 +4,9 @@
  * only that exact registrable domain, or an unexpired alias row whose
  * dealership_id / dealer_group_id points at that rooftop. Telnyx sending
  * domains (dealer_id + alias_domain, no rooftop id) are not aliases.
- * An existing owner or GM blocks a second claimant. The first claimant
- * is the Phase 2A `owner` role.
+ * Any existing membership blocks a second claimant. The first claimant
+ * is inserted as the Phase 2A `owner` role. The claim itself is one
+ * transactional RPC so two concurrent first callers cannot both become owner.
  */
 
 import { createHash } from 'node:crypto';
@@ -23,7 +24,6 @@ import {
 } from '@/lib/public-discover/rate-limit';
 
 import { ONBOARDING_MESSAGES, ONBOARDING_REDIRECT } from './onboarding-copy';
-import { mapCanonicalDealerRole } from './roles';
 import {
   isQaDrevvyWebsite,
   normalizeDealershipWebsite,
@@ -101,7 +101,20 @@ export type OnboardingRepository = {
     createdBy: string;
   }): Promise<{ ok: true; dealership: OnboardingDealership } | { ok: false; conflict: true }>;
   claimDealership(id: string, createdBy: string | null): Promise<void>;
-  grantOwner(userId: string, dealershipId: string): Promise<void>;
+  /**
+   * Insert an owner row only when this user has no membership.
+   * Never updates salesperson, gsm, or any other existing role to owner.
+   */
+  grantOwner(userId: string, dealershipId: string): Promise<'inserted' | 'already_owner' | 'blocked'>;
+  claimSelfServe(input: {
+    userId: string;
+    websiteRoot: string;
+    canonicalUrl: string;
+    name: string;
+    ipHash: string;
+    match: 'website' | 'alias';
+    dealershipId: string | null;
+  }): Promise<{ ok: true; dealershipId: string } | { ok: false; error: 'claimed' }>;
   insertSecurityEvent(input: {
     eventType: string;
     actorUserId: string;
@@ -164,14 +177,13 @@ function devMemoryStore(): RateLimitStore {
   };
 }
 
+/**
+ * Any membership blocks a self-serve takeover: owner, gm, gsm, salesperson,
+ * and a blank role (fail closed). Self-serve never promotes that row.
+ */
 export function isClaimingRole(role: string | null | undefined): boolean {
-  if (typeof role !== 'string' || role.trim() === '') return true;
-  const normalized = role.trim().toLowerCase().replace(/[\s/-]+/g, '_');
-  if (normalized === 'gm_owner' || normalized === 'dealer_group_owner' || normalized === 'owner_gm') {
-    return true;
-  }
-  const mapped = mapCanonicalDealerRole(role);
-  return mapped === 'owner' || mapped === 'gm';
+  if (role === null || role === undefined) return true;
+  return role.trim().length >= 0;
 }
 
 export async function handleDealerOnboarding(request: Request, deps: OnboardingDeps): Promise<Response> {
@@ -294,7 +306,10 @@ async function joinQaDealership(
       dealership = inserted.dealership;
     }
   }
-  await repository.grantOwner(userId, dealership.id);
+  const granted = await repository.grantOwner(userId, dealership.id);
+  if (granted === 'blocked') {
+    return fail(403, 'claimed', ONBOARDING_MESSAGES.claimed);
+  }
   await repository.insertSecurityEvent({
     eventType: 'dealer_self_serve_onboarding',
     actorUserId: userId,
@@ -327,85 +342,33 @@ async function claimLiveDealership(
   if (!emailMatchesRoot && matches.length === 0) {
     return fail(400, 'domain_mismatch', ONBOARDING_MESSAGES.domain);
   }
-  const aliasMatch = !emailMatchesRoot;
-
   const memberships = new Map<string, OnboardingMembership[]>();
   for (const row of matches) {
     memberships.set(row.id, await repository.memberships(row.id));
   }
 
-  const claimedByOther = matches.some((row) => (
-    (memberships.get(row.id) ?? []).some((member) => member.userId !== input.userId && isClaimingRole(member.role))
+  const alreadyOwner = matches.find((row) => (
+    (memberships.get(row.id) ?? []).some((member) => (
+      member.userId === input.userId && (member.role ?? '').trim().toLowerCase() === 'owner'
+    ))
   ));
-  if (claimedByOther) {
-    await repository.insertSecurityEvent({
-      eventType: 'dealer_self_serve_onboarding_denied',
-      actorUserId: input.userId,
-      actorRole: SELF_SERVE_CLAIMANT_ROLE,
-      dealershipId: matches[0]?.id ?? null,
-      ipHash: input.ipHash,
-      metadata: { reason: 'claimed', onboard_source: 'self_serve', is_qa: false },
-    }).catch(() => undefined);
-    return fail(403, 'claimed', ONBOARDING_MESSAGES.claimed);
-  }
-
-  const already = matches.find((row) => (
-    (memberships.get(row.id) ?? []).some((member) => member.userId === input.userId && isClaimingRole(member.role))
-  ));
-  if (already) {
-    return finishLive(repository, already.id, input.userId, input.ipHash, aliasMatch ? 'alias' : 'website');
-  }
-
-  const unclaimed = matches
-    .filter((row) => !(memberships.get(row.id) ?? []).some((member) => isClaimingRole(member.role)))
+  const staffed = matches.find((row) => (memberships.get(row.id) ?? []).length > 0);
+  const open = matches
+    .filter((row) => (memberships.get(row.id) ?? []).length === 0)
     .sort((left, right) => left.id.localeCompare(right.id))[0];
+  const dealershipId = alreadyOwner?.id ?? staffed?.id ?? open?.id ?? null;
 
-  if (unclaimed) {
-    await repository.claimDealership(unclaimed.id, unclaimed.createdBy ? null : input.userId);
-    await repository.grantOwner(input.userId, unclaimed.id);
-    return finishLive(repository, unclaimed.id, input.userId, input.ipHash, aliasMatch ? 'alias' : 'website');
-  }
-
-  const inserted = await repository.insertDealership({
+  const claimed = await repository.claimSelfServe({
+    userId: input.userId,
+    websiteRoot: root,
+    canonicalUrl: input.website.canonicalUrl,
     name: input.name,
-    websiteUrl: input.website.canonicalUrl,
-    onboardSource: 'self_serve',
-    isQa: false,
-    marketcheckDealerId: null,
-    createdBy: input.userId,
-  });
-  if (!inserted.ok) {
-    const raced = (await repository.findWebsiteCandidates(root, input.website.canonicalUrl))
-      .find((row) => websiteRoot(row) === root && !row.isQa && row.onboardSource !== 'qa');
-    if (!raced) return fail(503, 'unavailable', ONBOARDING_MESSAGES.unavailable);
-    const racedMembers = await repository.memberships(raced.id);
-    if (racedMembers.some((member) => member.userId !== input.userId && isClaimingRole(member.role))) {
-      return fail(403, 'claimed', ONBOARDING_MESSAGES.claimed);
-    }
-    await repository.claimDealership(raced.id, raced.createdBy ? null : input.userId);
-    await repository.grantOwner(input.userId, raced.id);
-    return finishLive(repository, raced.id, input.userId, input.ipHash, 'website');
-  }
-  await repository.grantOwner(input.userId, inserted.dealership.id);
-  return finishLive(repository, inserted.dealership.id, input.userId, input.ipHash, 'website');
-}
-
-async function finishLive(
-  repository: OnboardingRepository,
-  dealershipId: string,
-  userId: string,
-  ipHash: string,
-  match: 'website' | 'alias',
-): Promise<OnboardingOutcome> {
-  await repository.insertSecurityEvent({
-    eventType: 'dealer_self_serve_onboarding',
-    actorUserId: userId,
-    actorRole: SELF_SERVE_CLAIMANT_ROLE,
+    ipHash: input.ipHash,
+    match: emailMatchesRoot ? 'website' : 'alias',
     dealershipId,
-    ipHash,
-    metadata: { onboard_source: 'self_serve', is_qa: false, match },
   });
-  return success(dealershipId, 'self_serve', false);
+  if (!claimed.ok) return fail(403, 'claimed', ONBOARDING_MESSAGES.claimed);
+  return success(claimed.dealershipId, 'self_serve', false);
 }
 
 async function aliasAuthorizedDealerships(

@@ -5,7 +5,8 @@
 
 import { createPublicKey, verify } from 'crypto';
 
-import { suppressedQaOutreach } from '../dealer/qa-outreach-guard';
+import { loadDealershipOutreach } from '../dealer/dealership-outreach';
+import { suppressedLiveOutreach, type DealershipOutreachLoader } from '../dealer/qa-outreach-guard';
 
 const TIMESTAMP_TOLERANCE_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -874,13 +875,15 @@ export async function createTexmlAiCall(
     onboardSource?: string | null;
     dealerId?: string | null;
   },
-  options: { apiKey: string; fetchImpl?: typeof fetch } ,
+  options: { apiKey: string; fetchImpl?: typeof fetch; loadDealership?: DealershipOutreachLoader },
 ): Promise<{ callSid: string | null; clientState: string } | { error: string; suppressed?: true }> {
-  const suppressed = suppressedQaOutreach('call', {
+  const suppressed = await suppressedLiveOutreach('call', {
     recipient: input.to,
-    isQa: input.isQa,
-    onboardSource: input.onboardSource,
-    dealerId: input.dealerId ?? input.link.dealerId,
+    linkDealerId: input.link.dealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership: options.loadDealership ?? loadDealershipOutreach,
   });
   if (suppressed) return suppressed;
   const webhookUrl = input.webhookUrl || telnyxStatusCallbackUrl();
@@ -916,13 +919,15 @@ export async function createOutboundCall(
     onboardSource?: string | null;
     dealerId?: string | null;
   },
-  options: { apiKey: string; fetchImpl?: typeof fetch },
+  options: { apiKey: string; fetchImpl?: typeof fetch; loadDealership?: DealershipOutreachLoader },
 ): Promise<{ callControlId: string | null; clientState: string } | { error: string; suppressed?: true }> {
-  const suppressed = suppressedQaOutreach('call', {
+  const suppressed = await suppressedLiveOutreach('call', {
     recipient: input.to,
-    isQa: input.isQa,
-    onboardSource: input.onboardSource,
-    dealerId: input.dealerId ?? input.link.dealerId,
+    linkDealerId: input.link.dealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership: options.loadDealership ?? loadDealershipOutreach,
   });
   if (suppressed) return suppressed;
   const webhookUrl = input.webhookUrl || telnyxStatusCallbackUrl();
@@ -958,13 +963,15 @@ export async function createOutboundEmail(
     onboardSource?: string | null;
     dealerId?: string | null;
   },
-  options: { apiKey: string; fetchImpl?: typeof fetch },
+  options: { apiKey: string; fetchImpl?: typeof fetch; loadDealership?: DealershipOutreachLoader },
 ): Promise<{ messageId: string | null } | { error: string; suppressed?: true }> {
-  const suppressed = suppressedQaOutreach('email', {
+  const suppressed = await suppressedLiveOutreach('email', {
     recipient: input.to,
-    isQa: input.isQa,
-    onboardSource: input.onboardSource,
-    dealerId: input.dealerId ?? input.link?.dealerId,
+    linkDealerId: input.link?.dealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership: options.loadDealership ?? loadDealershipOutreach,
   });
   if (suppressed) return suppressed;
   const webhookUrl = input.webhookUrl || telnyxStatusCallbackUrl();
@@ -989,17 +996,20 @@ export async function createOutboundSms(
     to: string;
     text: string;
     webhookUrl?: string;
+    link?: CallLink | null;
     isQa?: boolean | null;
     onboardSource?: string | null;
     dealerId?: string | null;
   },
-  options: { apiKey: string; fetchImpl?: typeof fetch },
+  options: { apiKey: string; fetchImpl?: typeof fetch; loadDealership?: DealershipOutreachLoader },
 ): Promise<{ messageId: string | null } | { error: string; suppressed?: true }> {
-  const suppressed = suppressedQaOutreach('sms', {
+  const suppressed = await suppressedLiveOutreach('sms', {
     recipient: input.to,
-    isQa: input.isQa,
-    onboardSource: input.onboardSource,
-    dealerId: input.dealerId,
+    linkDealerId: input.link?.dealerId,
+    callerDealerId: input.dealerId,
+    callerIsQa: input.isQa,
+    callerOnboardSource: input.onboardSource,
+    loadDealership: options.loadDealership ?? loadDealershipOutreach,
   });
   if (suppressed) return suppressed;
   const webhookUrl = input.webhookUrl || telnyxStatusCallbackUrl();

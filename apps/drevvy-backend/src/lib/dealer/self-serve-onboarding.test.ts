@@ -5,7 +5,10 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { PGlite } from '@electric-sql/pglite';
+
 import { POST as postOnboarding } from '@/app/api/dealer/v1/onboarding/route';
+import { sendOutboundSms, type CommunicationsStore } from '@/lib/brain/communications';
 import { createOutboundCall, createOutboundEmail, createOutboundSms } from '@/lib/brain/telnyx';
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 import { sendSms } from '@/lib/sms/telnyx-send-gateway';
@@ -28,7 +31,7 @@ import {
   personalEmailDomains,
   QA_DEALER_EMAIL,
 } from './work-email';
-import { normalizeDealershipWebsite } from './website-domain';
+import { normalizeDealershipWebsite, registrableDomainOfWebsite } from './website-domain';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -45,6 +48,7 @@ class MemoryOnboardingRepository implements OnboardingRepository {
   aliases: OnboardingAlias[] = [];
   events: EventRow[] = [];
   private seq = 1;
+  private claimTails = new Map<string, Promise<void>>();
 
   async findWebsiteCandidates(registrableDomain: string, canonicalUrl: string) {
     return this.dealerships.filter((row) => {
@@ -115,10 +119,101 @@ class MemoryOnboardingRepository implements OnboardingRepository {
   async grantOwner(userId: string, dealershipId: string) {
     const existing = this.members.find((row) => row.userId === userId && row.dealershipId === dealershipId);
     if (existing) {
-      existing.role = 'owner';
-      return;
+      return (existing.role ?? '').trim().toLowerCase() === 'owner' ? 'already_owner' as const : 'blocked' as const;
     }
     this.members.push({ userId, dealershipId, role: 'owner' });
+    return 'inserted' as const;
+  }
+
+  async claimSelfServe(input: {
+    userId: string;
+    websiteRoot: string;
+    canonicalUrl: string;
+    name: string;
+    ipHash: string;
+    match: 'website' | 'alias';
+    dealershipId: string | null;
+  }) {
+    const key = input.websiteRoot.trim().toLowerCase();
+    const previous = this.claimTails.get(key) ?? Promise.resolve();
+    const run = previous.then(() => this.claimLocked(input));
+    this.claimTails.set(key, run.then(() => undefined, () => undefined));
+    return run;
+  }
+
+  private async claimLocked(input: {
+    userId: string;
+    websiteRoot: string;
+    canonicalUrl: string;
+    name: string;
+    ipHash: string;
+    match: 'website' | 'alias';
+    dealershipId: string | null;
+  }): Promise<{ ok: true; dealershipId: string } | { ok: false; error: 'claimed' }> {
+    const root = input.websiteRoot.trim().toLowerCase();
+    let row = input.dealershipId
+      ? this.dealerships.find((item) => item.id === input.dealershipId) ?? null
+      : this.dealerships.find((item) => (
+        !item.isQa
+        && item.onboardSource !== 'qa'
+        && (item.websiteUrl ?? '').toLowerCase() === input.canonicalUrl.toLowerCase()
+      )) ?? null;
+
+    if (input.dealershipId) {
+      if (!row || row.isQa || row.onboardSource === 'qa' || registrableDomainOfWebsite(row.websiteUrl) !== root) {
+        this.recordClaim(input, row?.id ?? null, false);
+        return { ok: false, error: 'claimed' };
+      }
+    } else if (!row) {
+      const inserted = await this.insertDealership({
+        name: input.name,
+        websiteUrl: input.canonicalUrl,
+        onboardSource: 'self_serve',
+        isQa: false,
+        marketcheckDealerId: null,
+        createdBy: input.userId,
+      });
+      if (!inserted.ok) {
+        this.recordClaim(input, null, false);
+        return { ok: false, error: 'claimed' };
+      }
+      row = inserted.dealership;
+    }
+
+    const members = this.members.filter((member) => member.dealershipId === row.id);
+    const alreadyOwner = members.some((member) => (
+      member.userId === input.userId && (member.role ?? '').trim().toLowerCase() === 'owner'
+    ));
+    if (alreadyOwner) {
+      this.recordClaim(input, row.id, true);
+      return { ok: true, dealershipId: row.id };
+    }
+    if (members.length > 0) {
+      this.recordClaim(input, row.id, false);
+      return { ok: false, error: 'claimed' };
+    }
+
+    row.onboardSource = 'self_serve';
+    row.isQa = false;
+    if (!row.createdBy) row.createdBy = input.userId;
+    this.members.push({ userId: input.userId, dealershipId: row.id, role: 'owner' });
+    this.recordClaim(input, row.id, true);
+    return { ok: true, dealershipId: row.id };
+  }
+
+  private recordClaim(
+    input: { userId: string; ipHash: string; match: 'website' | 'alias' },
+    dealershipId: string | null,
+    ok: boolean,
+  ) {
+    this.events.push({
+      eventType: ok ? 'dealer_self_serve_onboarding' : 'dealer_self_serve_onboarding_denied',
+      actorUserId: input.userId,
+      dealershipId,
+      metadata: ok
+        ? { onboard_source: 'self_serve', is_qa: false, match: input.match }
+        : { reason: 'claimed', onboard_source: 'self_serve', is_qa: false, match: input.match },
+    });
   }
 
   async insertSecurityEvent(input: EventRow & { actorRole: string; ipHash: string | null }) {
@@ -221,6 +316,23 @@ test('website hosts are normalized and spoofed or non-public hosts are rejected'
   assert.equal(normalizeDealershipWebsite('https://evil-rockhillgmc.com')?.registrableDomain, 'evil-rockhillgmc.com');
   assert.equal(normalizeDealershipWebsite('https://rockhillgmc.com.evil.com')?.registrableDomain, 'evil.com');
   assert.equal(normalizeDealershipWebsite('https://notrockhillgmc.com')?.registrableDomain, 'notrockhillgmc.com');
+  for (const shared of [
+    'https://joneshonda.github.io',
+    'https://github.io',
+    'staff.github.io',
+    'https://dealer.vercel.app',
+    'https://store.myshopify.com',
+    'https://blog.blogspot.co.uk',
+    'https://blog.blogspot.com',
+    'https://site.wixsite.com',
+    'https://x.netlify.app',
+    'https://app.pages.dev',
+    'https://foo.herokuapp.com',
+    'https://x.squarespace.com',
+    'https://squarespace.com',
+  ]) {
+    assert.equal(normalizeDealershipWebsite(shared), null, shared);
+  }
 
   for (const raw of [
     'http://127.0.0.1',
@@ -387,14 +499,18 @@ test('an approved alias can claim the rooftop and a Telnyx sending domain cannot
   assert.equal(expired.json.error, 'domain_mismatch');
 });
 
-test('an existing owner or GM blocks a second self-serve claimant', async () => {
+test('any existing membership blocks a second self-serve claimant', async () => {
   assert.equal(isClaimingRole('owner'), true);
   assert.equal(isClaimingRole('gm'), true);
+  assert.equal(isClaimingRole('gsm'), true);
   assert.equal(isClaimingRole('gm_owner'), true);
   assert.equal(isClaimingRole('dealer_group_owner'), true);
-  assert.equal(isClaimingRole('salesperson'), false);
+  assert.equal(isClaimingRole('salesperson'), true);
+  assert.equal(isClaimingRole('internet_rep'), true);
+  assert.equal(isClaimingRole(''), true);
+  assert.equal(isClaimingRole(null), true);
 
-  for (const role of ['owner', 'gm'] as const) {
+  for (const role of ['owner', 'gm', 'gsm', 'salesperson', 'internet_rep'] as const) {
     const repo = new MemoryOnboardingRepository();
     repo.dealerships.push({
       id: `roof-${role}`,
@@ -411,7 +527,7 @@ test('an existing owner or GM blocks a second self-serve claimant', async () => 
       current: user(`new-${role}`, 'new@rockhillgmc.com'),
       body: { dealershipName: 'Rock Hill GMC', website: 'rockhillgmc.com' },
       repo,
-      ip: role === 'owner' ? '203.0.113.70' : '203.0.113.71',
+      ip: `203.0.113.${70 + ['owner', 'gm', 'gsm', 'salesperson', 'internet_rep'].indexOf(role)}`,
     });
     assert.equal(response.status, 403, role);
     assert.equal(response.headers.get('cache-control'), 'private, no-store');
@@ -423,31 +539,85 @@ test('an existing owner or GM blocks a second self-serve claimant', async () => 
   }
 });
 
-test('a rooftop with only a salesperson can be claimed by the matching work email', async () => {
+test('a salesperson or gsm membership is not promoted and blocks self-serve takeover', async () => {
+  for (const [index, role] of ['salesperson', 'gsm'].entries()) {
+    const repo = new MemoryOnboardingRepository();
+    repo.dealerships.push({
+      id: 'roof-open',
+      name: 'Rock Hill GMC',
+      websiteUrl: 'https://rockhillgmc.com/used',
+      onboardSource: null,
+      isQa: false,
+      marketcheckDealerId: '1038994',
+      dealerGroupId: null,
+      createdBy: null,
+    });
+    repo.members.push({ userId: 'rep-1', dealershipId: 'roof-open', role });
+    const sameUser = await onboard({
+      current: user('rep-1', 'rep@rockhillgmc.com'),
+      body: { dealershipName: 'Renamed', website: 'https://rockhillgmc.com' },
+      repo,
+      ip: `203.0.113.${80 + index}`,
+    });
+    assert.equal(sameUser.response.status, 403, role);
+    assert.equal(sameUser.json.error, 'claimed');
+    assert.equal(sameUser.json.message, ONBOARDING_MESSAGES.claimed);
+    assert.equal(repo.dealerships[0]?.name, 'Rock Hill GMC');
+    assert.equal(repo.dealerships[0]?.websiteUrl, 'https://rockhillgmc.com/used');
+    assert.equal(repo.dealerships[0]?.onboardSource, null);
+    assert.equal(repo.members.find((row) => row.userId === 'rep-1')?.role, role);
+    assert.equal(repo.members.filter((row) => row.role === 'owner').length, 0);
+
+    const other = await onboard({
+      current: user('new-gm', 'gm@rockhillgmc.com'),
+      body: { dealershipName: 'Rock Hill GMC', website: 'https://rockhillgmc.com' },
+      repo,
+      ip: `198.51.100.${80 + index}`,
+    });
+    assert.equal(other.response.status, 403, role);
+    assert.equal(other.json.error, 'claimed');
+    assert.equal(repo.members.some((row) => row.userId === 'new-gm'), false);
+    assert.equal(repo.dealerships.length, 1);
+  }
+});
+
+test('two concurrent first claims produce one owner and one already-claimed response', async () => {
   const repo = new MemoryOnboardingRepository();
-  repo.dealerships.push({
-    id: 'roof-open',
-    name: 'Rock Hill GMC',
-    websiteUrl: 'https://rockhillgmc.com/used',
-    onboardSource: null,
-    isQa: false,
-    marketcheckDealerId: '1038994',
-    dealerGroupId: null,
-    createdBy: null,
+  const body = { dealershipName: 'Rock Hill GMC', website: 'https://www.rockhillgmc.com' };
+  const [first, second] = await Promise.all([
+    onboard({
+      current: user('race-a', 'a@rockhillgmc.com'),
+      body,
+      repo,
+      ip: '203.0.113.110',
+    }),
+    onboard({
+      current: user('race-b', 'b@rockhillgmc.com'),
+      body,
+      repo,
+      ip: '203.0.113.111',
+    }),
+  ]);
+  const statuses = [first.response.status, second.response.status].sort((left, right) => left - right);
+  assert.deepEqual(statuses, [200, 403]);
+  const denied = first.response.status === 403 ? first : second;
+  assert.equal(denied.json.error, 'claimed');
+  assert.equal(denied.json.message, ONBOARDING_MESSAGES.claimed);
+  assert.equal(repo.dealerships.length, 1);
+  assert.equal(repo.members.filter((row) => row.role === 'owner').length, 1);
+  assert.equal(repo.members.length, 1);
+});
+
+test('a shared-platform host cannot be claimed from the platform mailbox', async () => {
+  const { response, json, repo } = await onboard({
+    current: user('gh-staff', 'staff@github.io'),
+    body: { dealershipName: 'Jones Honda', website: 'https://joneshonda.github.io' },
+    ip: '203.0.113.120',
   });
-  repo.members.push({ userId: 'rep-1', dealershipId: 'roof-open', role: 'salesperson' });
-  const { json, repo: same } = await onboard({
-    current: user('rep-1', 'rep@rockhillgmc.com'),
-    body: { dealershipName: 'Renamed', website: 'https://rockhillgmc.com' },
-    repo,
-    ip: '203.0.113.80',
-  });
-  assert.equal(json.dealershipId, 'roof-open');
-  assert.equal(json.redirectTo, '/dealer/inbox');
-  assert.equal(same.dealerships[0]?.name, 'Rock Hill GMC');
-  assert.equal(same.dealerships[0]?.onboardSource, 'self_serve');
-  assert.equal(same.dealerships[0]?.isQa, false);
-  assert.equal(same.members.find((row) => row.userId === 'rep-1')?.role, 'owner');
+  assert.equal(response.status, 400);
+  assert.equal(json.error, 'invalid_website');
+  assert.equal(repo.dealerships.length, 0);
+  assert.equal(repo.members.length, 0);
 });
 
 test('the QA mailbox joins one QA rooftop and cannot claim a real website', async () => {
@@ -507,7 +677,9 @@ test('onboarding responses stay private and a body email field is rejected', asy
   assert.match(handler, /rateLimitIpKey/);
   const store = readFileSync(join(HERE, 'self-serve-onboarding-store.ts'), 'utf8');
   assert.match(store, /domain, dealership_id, dealer_group_id, is_qa, expires_at/);
+  assert.match(store, /claim_self_serve_dealership/);
   assert.doesNotMatch(store, /\balias_domain\b/);
+  assert.doesNotMatch(store, /update\(\{ role:/);
 });
 
 test('onboarding rejects an inspect rooftop override before any write', async () => {
@@ -527,6 +699,22 @@ test('the self-serve website index is additive and is not applied from app code'
   const sql = readFileSync(join(HERE, '../../../../../supabase/migrations/20261213170000_phase_2b_self_serve_website_uidx.sql'), 'utf8');
   assert.match(sql, /create unique index if not exists dealerships_self_serve_website_uidx/);
   assert.match(sql, /onboard_source in \('self_serve', 'qa'\)/);
+  assert.equal(/drop table|delete from|apply_migration/i.test(sql), false);
+  const digest = createHash('sha256').update(sql).digest('hex');
+  assert.equal(digest.length, 64);
+});
+
+test('the claim RPC locks the website, denies a second caller, and does not add an owner unique index', () => {
+  const sql = readFileSync(join(HERE, '../../../../../supabase/migrations/20261213183000_phase_2b_claim_self_serve_dealership.sql'), 'utf8');
+  assert.match(sql, /pg_advisory_xact_lock\(hashtext\(v_root\)::bigint\)/);
+  assert.match(sql, /for update/);
+  assert.match(sql, /security definer/);
+  assert.match(sql, /set search_path = public, pg_temp/);
+  assert.match(sql, /revoke all on function public\.claim_self_serve_dealership\(uuid, text, text, text, text, text, uuid\) from public, anon, authenticated/);
+  assert.match(sql, /grant execute on function public\.claim_self_serve_dealership\(uuid, text, text, text, text, text, uuid\) to service_role/);
+  assert.match(sql, /when unique_violation then/);
+  assert.doesNotMatch(sql, /create unique index/i);
+  assert.doesNotMatch(sql, /update public\.user_dealerships/i);
   assert.equal(/drop table|delete from|apply_migration/i.test(sql), false);
   const digest = createHash('sha256').update(sql).digest('hex');
   assert.equal(digest.length, 64);
@@ -582,16 +770,26 @@ test('QA outreach never places a live email, text, or call', async () => {
   assert.equal('suppressed' in sms && sms.suppressed, true);
   assert.equal(fetches, 0);
 
+  const lookedUp: string[] = [];
   const call = await createOutboundCall({
     connectionId: 'conn',
     from: '+18039878296',
     to: '+18035550100',
     webhookUrl,
     dealerId: 'qa-drevvy',
+    isQa: true,
     link: { dealId: 'deal-1', dealerId: '1038994', touchpointId: 'D0' },
-  }, { apiKey: 'test', fetchImpl });
-  assert.equal('suppressed' in call && call.suppressed, true);
-  assert.equal(fetches, 0);
+  }, {
+    apiKey: 'test',
+    fetchImpl,
+    loadDealership: async (id) => {
+      lookedUp.push(id);
+      return { isQa: false, onboardSource: 'sales' };
+    },
+  });
+  assert.deepEqual(lookedUp, ['1038994']);
+  assert.equal('suppressed' in call, false);
+  assert.equal(fetches, 1);
 
   let posted = 0;
   const gateway = await sendSms({
@@ -616,6 +814,321 @@ test('QA outreach never places a live email, text, or call', async () => {
     text: 'Is stock 1 still available?',
     webhookUrl,
   }, { apiKey: 'test', fetchImpl });
-  assert.equal(fetches, 1);
+  assert.equal(fetches, 2);
   assert.equal('messageId' in allowed ? allowed.messageId : null, 'should-not-send');
 });
+
+test('outreach fails closed on the resolved dealership and ignores a mismatched caller dealerId', async () => {
+  let fetches = 0;
+  const fetchImpl: typeof fetch = async () => {
+    fetches += 1;
+    return new Response(JSON.stringify({ data: { call_control_id: 'call-1', id: 'msg-1' } }), { status: 200 });
+  };
+  const webhookUrl = 'https://admin.drevvy.com/api/webhooks/telnyx';
+  const link = { dealId: 'deal-1', dealerId: '1038994', touchpointId: 'D0' };
+
+  const missing = await createOutboundCall({
+    connectionId: 'conn',
+    from: '+18039878296',
+    to: '+18035550100',
+    webhookUrl,
+    dealerId: '1038994',
+    isQa: false,
+    link,
+  }, { apiKey: 'test', fetchImpl, loadDealership: async () => null });
+  assert.equal('suppressed' in missing && missing.suppressed, true);
+  assert.equal(fetches, 0);
+
+  const thrown = await createOutboundCall({
+    connectionId: 'conn',
+    from: '+18039878296',
+    to: '+18035550100',
+    webhookUrl,
+    dealerId: 'qa-drevvy',
+    link,
+  }, {
+    apiKey: 'test',
+    fetchImpl,
+    loadDealership: async () => {
+      throw new Error('dealerships lookup failed');
+    },
+  });
+  assert.equal('suppressed' in thrown && thrown.suppressed, true);
+  assert.equal(fetches, 0);
+
+  let qaLookup = '';
+  const qaRow = await createOutboundCall({
+    connectionId: 'conn',
+    from: '+18039878296',
+    to: '+18035550100',
+    webhookUrl,
+    dealerId: '1038994',
+    isQa: false,
+    onboardSource: 'sales',
+    link: { dealId: 'deal-1', dealerId: 'qa-drevvy', touchpointId: 'D0' },
+  }, {
+    apiKey: 'test',
+    fetchImpl,
+    loadDealership: async (id) => {
+      qaLookup = id;
+      return { isQa: true, onboardSource: 'sales' };
+    },
+  });
+  assert.equal(qaLookup, 'qa-drevvy');
+  assert.equal('suppressed' in qaRow && qaRow.suppressed, true);
+  assert.equal(fetches, 0);
+
+  const sourceQa = await createOutboundEmail({
+    from: 'Alex <alex.ab12@offers.drevvy.com>',
+    replyTo: 'alex.ab12@offers.drevvy.com',
+    to: 'sales@rockhillgmc.com',
+    subject: 'Still available?',
+    text: 'Is stock 1 still available?',
+    webhookUrl,
+    dealerId: '1038994',
+    link,
+  }, {
+    apiKey: 'test',
+    fetchImpl,
+    loadDealership: async () => ({ isQa: false, onboardSource: 'QA' }),
+  });
+  assert.equal('suppressed' in sourceQa && sourceQa.suppressed, true);
+  assert.equal(fetches, 0);
+
+  let posted = 0;
+  const gateway = await sendSms({
+    to: '+18035550100',
+    body: 'Out-the-door price?',
+    dealerId: 'qa-drevvy',
+    resolvedDealerId: '1038994',
+  }, {
+    fromNumber: '+18039878296',
+    apiKey: 'test-key',
+    tenDlcApproved: true,
+    store: {
+      async isSuppressed() { return false; },
+      async suppress() {},
+      async getOptOutLineSetting() { return { mode: 'never' as const, silenceHours: null }; },
+      async threadSnapshot() { return { priorOutboundCount: 0, lastActivityAt: null }; },
+      async recordMessage() {},
+    },
+    loadDealership: async (id) => {
+      assert.equal(id, '1038994');
+      return { isQa: false, onboardSource: 'sales' };
+    },
+    post: async () => {
+      posted += 1;
+      return { ok: true, id: 'sms-1' };
+    },
+  });
+  assert.equal(gateway.ok, true);
+  assert.equal(posted, 1);
+
+  const closed = await sendSms({
+    to: '+18035550100',
+    body: 'Out-the-door price?',
+    dealerId: 'qa-drevvy',
+    resolvedDealerId: '1038994',
+  }, {
+    loadDealership: async () => null,
+    post: async () => {
+      posted += 1;
+      return { ok: true, id: 'nope' };
+    },
+  });
+  assert.deepEqual(closed, { ok: false, blocked: 'qa_outreach' });
+  assert.equal(posted, 1);
+
+  const store: CommunicationsStore = {
+    async testNumbers() { return new Set<string>(); },
+    async findByVendorEvent() { return null; },
+    async findCallContext() { return null; },
+    async save() { return { id: 'saved-1' }; },
+    async attach() {},
+    async uploadRecording() { return true; },
+  };
+  const routed = await sendOutboundSms(store, {
+    testMode: true,
+    from: '+18039878296',
+    to: '+18035550100',
+    text: 'Is the car still available?',
+    webhookUrl,
+    apiKey: 'secret',
+    fetchImpl,
+    dealerId: 'qa-drevvy',
+    isQa: true,
+    link,
+    loadDealership: async (id) => {
+      assert.equal(id, '1038994');
+      return { isQa: false, onboardSource: 'inbound' };
+    },
+  });
+  assert.equal('messageId' in routed ? routed.messageId : null, 'msg-1');
+  assert.equal(fetches, 1);
+
+  const routedClosed = await sendOutboundSms(store, {
+    testMode: true,
+    from: '+18039878296',
+    to: '+18035550100',
+    text: 'Is the car still available?',
+    webhookUrl,
+    apiKey: 'secret',
+    fetchImpl,
+    dealerId: '1038994',
+    isQa: false,
+    link: { dealId: 'deal-1', dealerId: 'qa-drevvy', touchpointId: 'D0' },
+    loadDealership: async (id) => {
+      assert.equal(id, 'qa-drevvy');
+      return { isQa: false, onboardSource: 'qa' };
+    },
+  });
+  assert.equal('suppressed' in routedClosed && routedClosed.suppressed, true);
+  assert.equal(fetches, 1);
+});
+
+test('claim_self_serve_dealership rejects a second caller, a staffed role, and a unique violation', async () => {
+  const db = new PGlite();
+  const userA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+  const userB = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
+  const userRep = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3';
+  const staffed = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
+  const gsmRoof = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2';
+  try {
+    await db.exec(`
+      create schema if not exists auth;
+      create table auth.users (id uuid primary key);
+      create role anon nologin;
+      create role authenticated nologin;
+      create role service_role nologin;
+      create table public.dealerships (
+        id uuid primary key default gen_random_uuid(),
+        name text not null,
+        marketcheck_dealer_id text,
+        marketcheck_website_url text,
+        onboard_source text,
+        is_qa boolean not null default false,
+        created_by uuid,
+        created_at timestamptz not null default now(),
+        updated_at timestamptz not null default now()
+      );
+      create table public.user_dealerships (
+        user_id uuid not null references auth.users(id),
+        dealership_id uuid not null references public.dealerships(id),
+        role text,
+        created_at timestamptz not null default now(),
+        primary key (user_id, dealership_id)
+      );
+      create table public.security_events (
+        id uuid primary key default gen_random_uuid(),
+        created_at timestamptz not null default now(),
+        event_type text not null,
+        actor_user_id uuid,
+        actor_role text,
+        dealership_id uuid,
+        target_type text,
+        target_id text,
+        ip_hash text,
+        metadata jsonb not null default '{}'::jsonb
+      );
+      insert into auth.users (id) values ('${userA}'), ('${userB}'), ('${userRep}');
+    `);
+    await db.exec(readFileSync(join(HERE, '../../../../../supabase/migrations/20261213170000_phase_2b_self_serve_website_uidx.sql'), 'utf8'));
+    await db.exec(readFileSync(join(HERE, '../../../../../supabase/migrations/20261213183000_phase_2b_claim_self_serve_dealership.sql'), 'utf8'));
+
+    const anon = await db.query<{ allowed: boolean }>(
+      `select has_function_privilege('anon', 'public.claim_self_serve_dealership(uuid, text, text, text, text, text, uuid)', 'execute') as allowed`,
+    );
+    const authenticated = await db.query<{ allowed: boolean }>(
+      `select has_function_privilege('authenticated', 'public.claim_self_serve_dealership(uuid, text, text, text, text, text, uuid)', 'execute') as allowed`,
+    );
+    const service = await db.query<{ allowed: boolean }>(
+      `select has_function_privilege('service_role', 'public.claim_self_serve_dealership(uuid, text, text, text, text, text, uuid)', 'execute') as allowed`,
+    );
+    assert.equal(anon.rows[0]?.allowed, false);
+    assert.equal(authenticated.rows[0]?.allowed, false);
+    assert.equal(service.rows[0]?.allowed, true);
+
+    const first = await claim(db, userA, 'rockhillgmc.com', null);
+    assert.equal(first.ok, true);
+    const owners = await db.query<{ n: number }>(
+      `select count(*)::int as n from public.user_dealerships where role = 'owner'`,
+    );
+    assert.equal(owners.rows[0]?.n, 1);
+
+    const second = await claim(db, userB, 'rockhillgmc.com', null);
+    assert.deepEqual(second, { ok: false, error: 'claimed' });
+    const stillOne = await db.query<{ n: number }>(
+      `select count(*)::int as n from public.user_dealerships where role = 'owner'`,
+    );
+    assert.equal(stillOne.rows[0]?.n, 1);
+
+    const reentry = await claim(db, userA, 'rockhillgmc.com', String(first.dealership_id));
+    assert.equal(reentry.ok, true);
+    const stillReentry = await db.query<{ n: number }>(
+      `select count(*)::int as n from public.user_dealerships where role = 'owner'`,
+    );
+    assert.equal(stillReentry.rows[0]?.n, 1);
+
+    await db.exec(`
+      insert into public.dealerships (id, name, marketcheck_website_url, onboard_source, is_qa)
+      values ('${staffed}', 'Staffed GMC', 'https://staffed.example/used', 'inbound', false);
+      insert into public.user_dealerships (user_id, dealership_id, role)
+      values ('${userRep}', '${staffed}', 'salesperson');
+      insert into public.dealerships (id, name, marketcheck_website_url, onboard_source, is_qa)
+      values ('${gsmRoof}', 'GSM GMC', 'https://gsm.example', null, false);
+      insert into public.user_dealerships (user_id, dealership_id, role)
+      values ('${userB}', '${gsmRoof}', 'gsm');
+    `);
+    const promoted = await claim(db, userRep, 'staffed.example', staffed);
+    assert.deepEqual(promoted, { ok: false, error: 'claimed' });
+    const repRole = await db.query<{ role: string; source: string | null }>(
+      `select ud.role, d.onboard_source as source
+         from public.user_dealerships ud
+         join public.dealerships d on d.id = ud.dealership_id
+        where ud.user_id = '${userRep}'`,
+    );
+    assert.equal(repRole.rows[0]?.role, 'salesperson');
+    assert.equal(repRole.rows[0]?.source, 'inbound');
+
+    const gsmBlocked = await claim(db, userA, 'gsm.example', gsmRoof);
+    assert.deepEqual(gsmBlocked, { ok: false, error: 'claimed' });
+    const gsmRole = await db.query<{ role: string }>(
+      `select role from public.user_dealerships where dealership_id = '${gsmRoof}'`,
+    );
+    assert.deepEqual(gsmRole.rows.map((row) => row.role), ['gsm']);
+
+    await db.exec(`
+      insert into public.dealerships (name, marketcheck_website_url, onboard_source, is_qa)
+      values ('QA Clash', 'https://clash.example', 'qa', true);
+    `);
+    const clash = await claim(db, userA, 'clash.example', null);
+    assert.deepEqual(clash, { ok: false, error: 'claimed' });
+    const clashRows = await db.query<{ n: number; owners: number }>(
+      `select count(*)::int as n,
+              (select count(*)::int from public.user_dealerships ud
+                join public.dealerships d on d.id = ud.dealership_id
+               where d.marketcheck_website_url = 'https://clash.example') as owners
+         from public.dealerships
+        where marketcheck_website_url = 'https://clash.example'`,
+    );
+    assert.equal(clashRows.rows[0]?.n, 1);
+    assert.equal(clashRows.rows[0]?.owners, 0);
+  } finally {
+    await db.close();
+  }
+});
+
+async function claim(
+  db: PGlite,
+  userId: string,
+  root: string,
+  dealershipId: string | null,
+): Promise<{ ok: boolean; error?: string; dealership_id?: string }> {
+  const result = await db.query<{ result: { ok: boolean; error?: string; dealership_id?: string } | string }>(
+    `select public.claim_self_serve_dealership($1::uuid, $2, $3, $4, $5, $6, $7::uuid) as result`,
+    [userId, root, `https://${root}`, `${root} motors`, 'ip-hash', 'website', dealershipId],
+  );
+  const payload = result.rows[0]?.result;
+  if (typeof payload === 'string') return JSON.parse(payload) as { ok: boolean; error?: string; dealership_id?: string };
+  return payload ?? { ok: false, error: 'invalid' };
+}

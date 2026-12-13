@@ -1,44 +1,48 @@
 /**
- * Dealership website → registrable domain.
- * Matching is equality of the whole registrable host. Prefix and suffix
- * lookalikes (`evil-dealer.com`, `dealer.com.evil.com`) do not match.
+ * Dealership website → registrable domain, using the Public Suffix List.
+ * Private suffixes (github.io, vercel.app, myshopify.com, …) and other
+ * shared-platform hosts are rejected, so a mailbox on the platform apex
+ * cannot claim a tenant host. Prefix and suffix lookalikes
+ * (`evil-dealer.com`, `dealer.com.evil.com`) do not match.
  * This parser never fetches the URL.
  */
 
+import { parse } from 'tldts';
+
 import { QA_EMAIL_DOMAIN } from './work-email';
 
-const MULTI_PART_PUBLIC_SUFFIXES = new Set([
-  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'ltd.uk', 'me.uk', 'net.uk', 'plc.uk', 'sch.uk',
-  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au', 'asn.au', 'id.au',
-  'co.nz', 'net.nz', 'org.nz', 'govt.nz', 'ac.nz',
-  'co.za', 'org.za', 'web.za', 'net.za',
-  'com.br', 'net.br', 'org.br', 'gov.br',
-  'com.mx', 'org.mx', 'gob.mx',
-  'co.jp', 'or.jp', 'ne.jp', 'ac.jp', 'go.jp',
-  'com.sg', 'net.sg', 'org.sg', 'edu.sg',
-  'com.hk', 'org.hk', 'edu.hk',
-  'co.in', 'net.in', 'org.in', 'gen.in', 'firm.in', 'ind.in',
-  'com.tr', 'org.tr', 'net.tr', 'gen.tr',
-  'co.kr', 'or.kr', 'ne.kr', 'go.kr',
-  'com.tw', 'org.tw', 'net.tw',
-  'com.cn', 'net.cn', 'org.cn', 'gov.cn',
-  'com.ar', 'org.ar', 'net.ar',
-  'co.il', 'org.il', 'net.il', 'ac.il',
-  'com.my', 'net.my', 'org.my',
-  'com.ph', 'net.ph', 'org.ph',
-  'co.id', 'or.id', 'web.id', 'ac.id', 'go.id',
-  'com.ng', 'org.ng', 'net.ng',
-  'co.ke', 'or.ke', 'ne.ke', 'go.ke',
-  'com.pe', 'org.pe', 'net.pe',
-  'com.co', 'net.co', 'org.co',
-  'com.ua', 'net.ua', 'org.ua',
-  'co.th', 'or.th', 'ac.th', 'go.th',
-  'com.vn', 'net.vn', 'org.vn',
-  'com.pk', 'org.pk', 'net.pk',
-  'com.eg', 'org.eg', 'net.eg',
-  'com.sa', 'org.sa', 'net.sa',
-  'co.ae', 'org.ae', 'net.ae',
-]);
+/**
+ * Hosts that are a shared platform even when the PSL marks the parent as a
+ * public suffix (`blogspot.co.uk`, `squarespace.com`).
+ */
+const SHARED_PLATFORM_SUFFIXES = [
+  'github.io',
+  'gitlab.io',
+  'vercel.app',
+  'wixsite.com',
+  'myshopify.com',
+  'blogspot.com',
+  'blogspot.co.uk',
+  'netlify.app',
+  'pages.dev',
+  'herokuapp.com',
+  'squarespace.com',
+  'square.site',
+  'web.app',
+  'firebaseapp.com',
+  'azurewebsites.net',
+  'cloudfront.net',
+  'amazonaws.com',
+  'onrender.com',
+  'fly.dev',
+  'workers.dev',
+  'webflow.io',
+  'notion.site',
+  'framer.app',
+  'godaddysites.com',
+  'weebly.com',
+  'carrd.co',
+] as const;
 
 const BLOCKED_EXACT_HOSTS = new Set([
   'localhost',
@@ -148,14 +152,25 @@ function publicHostname(raw: string): string | null {
 }
 
 function registrableHost(host: string): string | null {
-  const labels = host.split('.');
-  if (labels.length < 2) return null;
-  const lastTwo = labels.slice(-2).join('.');
-  if (MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo)) {
-    if (labels.length < 3) return null;
-    return labels.slice(-3).join('.');
-  }
-  return lastTwo;
+  const parsed = parse(host, { allowPrivateDomains: true, detectIp: true });
+  if (parsed.isIp || parsed.isPrivate) return null;
+  const domain = parsed.domain?.toLowerCase() ?? null;
+  const suffix = parsed.publicSuffix?.toLowerCase() ?? null;
+  if (!domain || !domain.includes('.')) return null;
+  if (isSharedPlatform(host, domain, suffix)) return null;
+  return domain;
+}
+
+function isSharedPlatform(host: string, domain: string, suffix: string | null): boolean {
+  return SHARED_PLATFORM_SUFFIXES.some((platform) => (
+    hostIsUnder(host, platform)
+    || hostIsUnder(domain, platform)
+    || (suffix !== null && hostIsUnder(suffix, platform))
+  ));
+}
+
+function hostIsUnder(host: string, suffix: string): boolean {
+  return host === suffix || host.endsWith(`.${suffix}`);
 }
 
 function isIpLiteral(host: string): boolean {

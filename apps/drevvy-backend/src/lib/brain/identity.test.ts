@@ -482,6 +482,7 @@ test('the send gateway reads the identity and unmatched inbound is kept for revi
     fetchImpl,
     identity,
     link: { dealId: identity.dealId, dealerId: identity.dealerId, touchpointId: 'D0-T1' },
+    loadDealership: async () => ({ isQa: false, onboardSource: 'sales' }),
   });
   assert.equal('messageId' in sms ? sms.messageId : null, 'sms-1');
   assert.equal(memory.saved[0]?.from_address, identity.smsNumberE164);
@@ -502,6 +503,7 @@ test('the send gateway reads the identity and unmatched inbound is kept for revi
     fetchImpl: emailFetch,
     identity,
     link: { dealId: identity.dealId, dealerId: identity.dealerId, touchpointId: 'D0-E1' },
+    loadDealership: async () => ({ isQa: false, onboardSource: 'sales' }),
   });
   assert.equal('messageId' in email ? email.messageId : null, 'email-1');
   assert.equal(sent.email?.from, `"Maya" <${identity.emailAlias}>`);

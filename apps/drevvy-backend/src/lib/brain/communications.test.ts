@@ -151,6 +151,7 @@ test('outbound sms and email helpers store the full copy', async () => {
     link: { dealId: 'deal-sms', dealerId: 'dlr-1', touchpointId: 'D0-T1' },
     apiKey: 'secret',
     fetchImpl,
+    loadDealership: async () => ({ isQa: false, onboardSource: 'sales' }),
   });
   assert.equal('messageId' in sms ? sms.messageId : null, 'msg-out-1');
   assert.equal(memory.saved[0]?.body, 'Outbound text that must be kept in full.');

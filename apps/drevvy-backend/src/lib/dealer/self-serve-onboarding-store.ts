@@ -142,14 +142,35 @@ export function createSupabaseOnboardingRepository(admin?: Admin): OnboardingRep
         dealership_id: dealershipId,
         role: SELF_SERVE_CLAIMANT_ROLE,
       });
-      if (!error) return;
+      if (!error) return 'inserted';
       if (!isUniqueViolation(error)) throw storeError(error);
-      const updated = await db()
+      const existing = await db()
         .from('user_dealerships')
-        .update({ role: SELF_SERVE_CLAIMANT_ROLE })
+        .select('role')
         .eq('user_id', userId)
-        .eq('dealership_id', dealershipId);
-      if (updated.error) throw storeError(updated.error);
+        .eq('dealership_id', dealershipId)
+        .limit(1);
+      if (existing.error) throw storeError(existing.error);
+      const role = text((existing.data ?? [])[0]?.role).toLowerCase();
+      if (role === SELF_SERVE_CLAIMANT_ROLE) return 'already_owner';
+      return 'blocked';
+    },
+    async claimSelfServe(input) {
+      const { data, error } = await db().rpc('claim_self_serve_dealership', {
+        p_user_id: input.userId,
+        p_website_root: input.websiteRoot,
+        p_canonical_url: input.canonicalUrl,
+        p_name: input.name,
+        p_ip_hash: input.ipHash,
+        p_match: input.match,
+        p_dealership_id: input.dealershipId,
+      });
+      if (error) throw storeError(error);
+      const record = data && typeof data === 'object' ? data as Record<string, unknown> : {};
+      const dealershipId = text(record.dealership_id);
+      if (record.ok === true && dealershipId) return { ok: true as const, dealershipId };
+      if (record.error === 'claimed') return { ok: false as const, error: 'claimed' as const };
+      throw storeError({ code: 'claim_rejected' });
     },
     async insertSecurityEvent(input) {
       const { error } = await db().from('security_events').insert({
