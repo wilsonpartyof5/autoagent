@@ -57,7 +57,7 @@ export async function GET(request: NextRequest) {
     const result = await listShopperCars(auth.userId, deps, { includeHidden });
     result.deals = await withMarketCheckContext(
       { origin: request.nextUrl.origin, subject: auth.userId },
-      () => enrichShopperDealReads(result.deals, { mode: 'list' }),
+      () => enrichShopperDealReads(result.deals, { mode: 'list', subject: auth.userId }),
     );
     return shopperPrivateJson({ success: true, data: result.deals, credits: result.credits });
   } catch (error) {

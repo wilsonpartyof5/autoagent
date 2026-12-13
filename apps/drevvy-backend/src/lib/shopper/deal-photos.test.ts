@@ -6,10 +6,15 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { resetMarketCheckCacheForTests } from '@/lib/marketcheck/cache-policy';
+import { MemoryRateLimitStore, type RateLimitStore } from '@/lib/public-discover/rate-limit';
 
 import {
+  DEAL_PHOTO_GLOBAL_PER_DAY,
   DEAL_PHOTO_LIST_CAP,
   DEAL_PHOTO_LOOKUP_CONCURRENCY,
+  DEAL_PHOTO_USER_PER_DAY,
+  DEAL_PHOTO_USER_PER_MINUTE,
+  dealPhotoLimitWindows,
   enrichShopperDealReads,
   liveMarketCheckDealPhoto,
   safeDealPhotoUrl,
@@ -95,9 +100,9 @@ test('GET /api/consumer/deals and GET /api/consumer/deals/[id] add a live photoU
   const detailRoute = readFileSync(join(HERE, '../../app/api/consumer/deals/[id]/route.ts'), 'utf8');
   const listGet = handlerSource(listRoute, 'GET', 'POST');
   const detailGet = handlerSource(detailRoute, 'GET', 'PATCH');
-  assert.match(listGet, /enrichShopperDealReads\(result\.deals, \{ mode: 'list' \}\)/);
+  assert.match(listGet, /enrichShopperDealReads\(result\.deals, \{ mode: 'list', subject: auth\.userId \}\)/);
   assert.match(listGet, /shopperPrivateJson\(\{ success: true, data: result\.deals, credits: result\.credits \}\)/);
-  assert.match(detailGet, /enrichShopperDealReads\(\[loaded\], \{ mode: 'detail' \}\)/);
+  assert.match(detailGet, /enrichShopperDealReads\(\[loaded\], \{ mode: 'detail', subject: auth\.userId \}\)/);
   assert.match(detailGet, /shopperPrivateJson\(\{ success: true, data \}\)/);
   assert.match(listGet, /withMarketCheckContext/);
   assert.match(detailGet, /withMarketCheckContext/);
@@ -105,11 +110,14 @@ test('GET /api/consumer/deals and GET /api/consumer/deals/[id] add a live photoU
   assertNoDealWrite(detailGet);
   const helper = readFileSync(join(HERE, 'deal-photos.ts'), 'utf8');
   assert.equal(helper.includes('.insert('), false);
-  assert.equal(helper.includes('.update('), false);
+  assert.equal(helper.includes('.update({'), false);
   assert.equal(helper.includes('.upsert('), false);
   assert.equal(helper.includes('createAdminClient'), false);
   assert.equal(helper.includes('supabase'), false);
   assert.match(helper, /getVehicleDetailMcp\(listingId, vin \?\? undefined, \['listing'\]\)/);
+  assert.match(helper, /takeDurableLimits\(/);
+  const photoRead = helper.slice(helper.indexOf('async function readGroupPhoto'));
+  assert.ok(photoRead.indexOf('consumeDealPhotoAllowance') < photoRead.indexOf('lookup('));
 
   const { GET: listDeals } = await import('@/app/api/consumer/deals/route');
   const { GET: readDeal } = await import('@/app/api/consumer/deals/[id]/route');
@@ -198,8 +206,8 @@ test('identical listing ids and VINs share one live photo lookup', async () => {
   assert.equal(enriched[4]?.photoUrl, enriched[3]?.photoUrl);
 });
 
-test('a list reads at most 20 open deals and keeps concurrency bounded', async () => {
-  assert.equal(DEAL_PHOTO_LIST_CAP, 20);
+test('a list reads at most 8 open deals and keeps concurrency bounded', async () => {
+  assert.equal(DEAL_PHOTO_LIST_CAP, 8);
   assert.equal(DEAL_PHOTO_LOOKUP_CONCURRENCY, 4);
 
   const deals = [
@@ -231,13 +239,12 @@ test('a list reads at most 20 open deals and keeps concurrency bounded', async (
   });
 
   assert.equal(seen.length, DEAL_PHOTO_LIST_CAP);
-  assert.deepEqual(seen, Array.from({ length: 20 }, (_, index) => `mc-cap-${index}`));
+  assert.deepEqual(seen, Array.from({ length: DEAL_PHOTO_LIST_CAP }, (_, index) => `mc-cap-${index}`));
   assert.equal(maxActive <= DEAL_PHOTO_LOOKUP_CONCURRENCY, true);
   assert.equal(enriched[0]?.photoUrl, null);
   assert.equal(enriched[1]?.photoUrl, 'https://cdn.dealer.example/mc-cap-0.jpg');
-  assert.equal(enriched[20]?.photoUrl, 'https://cdn.dealer.example/mc-cap-19.jpg');
-  assert.equal(enriched[21]?.photoUrl, null);
-  assert.equal(enriched[22]?.photoUrl, null);
+  assert.equal(enriched[DEAL_PHOTO_LIST_CAP]?.photoUrl, `https://cdn.dealer.example/mc-cap-${DEAL_PHOTO_LIST_CAP - 1}.jpg`);
+  assert.equal(enriched[DEAL_PHOTO_LIST_CAP + 1]?.photoUrl, null);
   assert.equal(enriched[23]?.photoUrl, enriched[1]?.photoUrl);
 });
 
@@ -428,7 +435,12 @@ test('a live listing photo is returned and a MarketCheck error stays null', asyn
       openDeal('mc-missing'),
       openDeal('mc-limited'),
       openDeal('mc-bad-photo'),
-    ], { mode: 'list' });
+    ], {
+      mode: 'list',
+      subject: 'shopper-live',
+      store: new MemoryRateLimitStore(),
+      nowMs: Date.now(),
+    });
     assert.equal(enriched[0]?.photoUrl, PHOTO);
     assert.equal(enriched[1]?.photoUrl, PHOTO);
     assert.equal(enriched[2]?.photoUrl, null);
@@ -446,4 +458,132 @@ test('a live listing photo is returned and a MarketCheck error stays null', asyn
     if (previousKey === undefined) delete process.env.MARKETCHECK_API_KEY;
     else process.env.MARKETCHECK_API_KEY = previousKey;
   }
+});
+
+const SHOPPER = '11111111-1111-4111-8111-111111111111';
+const LIMIT_NOW = 1_700_000_000_000;
+
+function limitHit(allowed: boolean, limit: number) {
+  return {
+    allowed,
+    count: allowed ? 1 : limit + 1,
+    limit,
+    remaining: allowed ? limit - 1 : 0,
+    resetAtMs: 0,
+  };
+}
+
+test('durable photo limits are checked before MarketCheck and a block or outage is photoUrl null', async () => {
+  const windows = dealPhotoLimitWindows(SHOPPER);
+  assert.equal(windows[0]?.limit, DEAL_PHOTO_USER_PER_MINUTE);
+  assert.equal(windows[0]?.bucket.startsWith('mc:photo:u:'), true);
+  assert.equal(windows[0]?.bucket.endsWith(':m'), true);
+  assert.equal(windows[1]?.limit, DEAL_PHOTO_USER_PER_DAY);
+  assert.equal(windows[1]?.bucket.startsWith('mc:photo:u:'), true);
+  assert.equal(windows[1]?.bucket.endsWith(':d'), true);
+  assert.equal(windows[2]?.bucket, 'mc:photo:global:d');
+  assert.equal(windows[2]?.limit, DEAL_PHOTO_GLOBAL_PER_DAY);
+  for (const window of windows) {
+    assert.equal(window.bucket.includes(SHOPPER), false);
+    assert.equal(window.bucket.length >= 8 && window.bucket.length <= 180, true);
+  }
+
+  const events: string[] = [];
+  const allowed = await enrichShopperDealReads([openDeal('mc-photo-ok', VIN)], {
+    mode: 'detail',
+    subject: SHOPPER,
+    nowMs: LIMIT_NOW,
+    store: {
+      async hit(_bucket, _windowStart, _windowMs, limit) {
+        events.push('limit');
+        return limitHit(true, limit);
+      },
+    },
+    lookup: async () => {
+      events.push('lookup');
+      return { photoUrls: [PHOTO] };
+    },
+  });
+  assert.deepEqual(events, ['limit', 'limit', 'limit', 'lookup']);
+  assert.equal(allowed[0]?.photoUrl, PHOTO);
+  assert.equal(allowed[0]?.listingId, 'mc-photo-ok');
+  assert.equal(allowed[0]?.vehicle.vin, VIN);
+
+  async function blocked(kind: 'minute' | 'day' | 'global') {
+    let lookups = 0;
+    const enriched = await enrichShopperDealReads([openDeal('mc-photo-blocked', VIN)], {
+      mode: 'list',
+      subject: SHOPPER,
+      nowMs: LIMIT_NOW,
+      store: {
+        async hit(bucket, _windowStart, _windowMs, limit) {
+          const minute = bucket.startsWith('mc:photo:u:') && bucket.endsWith(':m');
+          const day = bucket.startsWith('mc:photo:u:') && bucket.endsWith(':d');
+          const global = bucket === 'mc:photo:global:d';
+          const deny = (kind === 'minute' && minute) || (kind === 'day' && day) || (kind === 'global' && global);
+          return limitHit(!deny, limit);
+        },
+      },
+      lookup: async () => {
+        lookups += 1;
+        return { photoUrls: [PHOTO] };
+      },
+    });
+    assert.equal(lookups, 0);
+    assert.equal(enriched[0]?.photoUrl, null);
+    assert.equal(enriched[0]?.status, 'interested');
+    const response = shopperPrivateJson({ success: true, data: enriched[0] });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  }
+  await blocked('minute');
+  await blocked('day');
+  await blocked('global');
+
+  let unavailableLookups = 0;
+  const unavailable = await enrichShopperDealReads([openDeal('mc-photo-down', VIN)], {
+    mode: 'detail',
+    subject: SHOPPER,
+    nowMs: LIMIT_NOW,
+    env: { NODE_ENV: 'production', VERCEL_ENV: 'production' },
+    store: {
+      async hit() {
+        throw new Error('rate limit store unavailable');
+      },
+    },
+    lookup: async () => {
+      unavailableLookups += 1;
+      return { photoUrls: [PHOTO] };
+    },
+  });
+  assert.equal(unavailableLookups, 0);
+  assert.equal(unavailable[0]?.photoUrl, null);
+  assert.equal(unavailable[0]?.id.length > 0, true);
+
+  let injectedLookups = 0;
+  const injected = await enrichShopperDealReads([openDeal('mc-photo-inject', VIN)], {
+    mode: 'detail',
+    subject: SHOPPER,
+    limit: async () => {
+      throw new Error('limiter down');
+    },
+    lookup: async () => {
+      injectedLookups += 1;
+      return { photoUrls: [PHOTO] };
+    },
+  });
+  assert.equal(injectedLookups, 0);
+  assert.equal(injected[0]?.photoUrl, null);
+  const blockedCallback = await enrichShopperDealReads([openDeal('mc-photo-callback', VIN)], {
+    mode: 'list',
+    subject: SHOPPER,
+    limit: async () => 'block',
+    lookup: async () => {
+      injectedLookups += 1;
+      return { photoUrls: [PHOTO] };
+    },
+  });
+  assert.equal(injectedLookups, 0);
+  assert.equal(blockedCallback[0]?.photoUrl, null);
+  assert.equal(blockedCallback[0]?.vehicle.price, 52900);
 });

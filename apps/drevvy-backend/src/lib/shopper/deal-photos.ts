@@ -1,6 +1,12 @@
+import { createHash } from 'node:crypto';
+
 import { getVehicleDetailMcp } from '@/lib/marketcheck/mcp-adapter';
 import { toClientPhotoUrl } from '@/lib/marketcheck/photos';
 import { payloadContainsSecret, redactSecrets } from '@/lib/marketcheck/secrets';
+import { DISCOVER_DAY_MS, DISCOVER_MINUTE_MS } from '@/lib/public-discover/constants';
+import type { RateLimitStore } from '@/lib/public-discover/rate-limit';
+
+import { takeDurableLimits, type DurableWindow } from './durable-rate-limit';
 
 /**
  * Live primary photo for a shopper deal.
@@ -9,10 +15,20 @@ import { payloadContainsSecret, redactSecrets } from '@/lib/marketcheck/secrets'
  * The URL is not written to shopper_deals or vehicle_snapshot, and it is
  * not cached. A missing key, timeout, rate limit, or unsafe URL is
  * `photoUrl: null`. That miss does not fail the deal read.
+ *
+ * Each live lookup spends a durable per-shopper minute bucket, a per-shopper
+ * day bucket, and a global day bucket. A full bucket or a down limiter skips
+ * MarketCheck and leaves photoUrl null. The deal response still succeeds.
  */
 
 /** Open deals on a list that may call MarketCheck. Later rows stay null. */
-export const DEAL_PHOTO_LIST_CAP = 20;
+export const DEAL_PHOTO_LIST_CAP = 8;
+/** Paid listing reads for one shopper in one minute. */
+export const DEAL_PHOTO_USER_PER_MINUTE = 20;
+/** Paid listing reads for one shopper in one day. */
+export const DEAL_PHOTO_USER_PER_DAY = 100;
+/** Paid listing reads for every shopper in one day. */
+export const DEAL_PHOTO_GLOBAL_PER_DAY = 2_000;
 /** At most this many listing reads run at once on one request. */
 export const DEAL_PHOTO_LOOKUP_CONCURRENCY = 4;
 /** Bound a slow MarketCheck read so the deal response is not held open. */
@@ -33,6 +49,12 @@ export type DealPhotoLookup = (
 
 export type DealPhotoReadMode = 'list' | 'detail';
 
+/** Test double for the durable photo buckets. `'allow'` may call MarketCheck. */
+export type DealPhotoLimiter = (input: {
+  userId: string;
+  listingId: string;
+}) => Promise<'allow' | 'block'>;
+
 export type DealPhotoReadOptions = {
   lookup?: DealPhotoLookup;
   /** List reads skip closed deals and stop after DEAL_PHOTO_LIST_CAP lookups. */
@@ -40,12 +62,36 @@ export type DealPhotoReadOptions = {
   cap?: number;
   concurrency?: number;
   timeoutMs?: number;
+  /** Shopper id. Production passes this so the durable buckets run before MarketCheck. */
+  subject?: string;
+  /** Replaces takeDurableLimits. Tests use this to simulate a block or a thrown limiter. */
+  limit?: DealPhotoLimiter;
+  nowMs?: number;
+  store?: RateLimitStore;
+  env?: NodeJS.ProcessEnv;
 };
 
 type PhotoGroup = {
   listingId: string;
   vin: string | null;
 };
+
+const BUCKET_MIN = 8;
+const BUCKET_MAX = 180;
+
+function subjectKey(userId: string): string {
+  return createHash('sha256').update(userId).digest('hex');
+}
+
+/** Per-shopper minute, per-shopper day, then the global day cap. The id is hashed. */
+export function dealPhotoLimitWindows(userId: string): DurableWindow[] {
+  const user = subjectKey(userId);
+  return [
+    { bucket: `mc:photo:u:${user}:m`, windowMs: DISCOVER_MINUTE_MS, limit: DEAL_PHOTO_USER_PER_MINUTE },
+    { bucket: `mc:photo:u:${user}:d`, windowMs: DISCOVER_DAY_MS, limit: DEAL_PHOTO_USER_PER_DAY },
+    { bucket: 'mc:photo:global:d', windowMs: DISCOVER_DAY_MS, limit: DEAL_PHOTO_GLOBAL_PER_DAY },
+  ];
+}
 
 /**
  * Same live listing read saved cars use. No key, or any MarketCheck
@@ -172,7 +218,7 @@ async function attachDealPhotos<T extends DealPhotoSubject>(
   const photos = new Map<number, string | null>();
   await mapWithConcurrency(roots, concurrency, async (root) => {
     const group = groups[root];
-    photos.set(root, group ? await readGroupPhoto(group, lookup, timeoutMs) : null);
+    photos.set(root, group ? await readGroupPhoto(group, lookup, timeoutMs, options) : null);
   });
 
   return deals.map((deal, index) => {
@@ -182,11 +228,50 @@ async function attachDealPhotos<T extends DealPhotoSubject>(
   });
 }
 
+async function consumeDealPhotoAllowance(
+  options: DealPhotoReadOptions,
+  listingId: string,
+): Promise<boolean> {
+  if (options.limit) {
+    try {
+      return (await options.limit({ userId: options.subject ?? '', listingId })) === 'allow';
+    } catch (error) {
+      logPhotoFailure(listingId, error);
+      return false;
+    }
+  }
+  const subject = options.subject?.trim() ?? '';
+  if (!subject) return options.lookup != null;
+  const windows = dealPhotoLimitWindows(subject);
+  if (windows.some((window) => window.bucket.length < BUCKET_MIN || window.bucket.length > BUCKET_MAX)) {
+    logPhotoFailure(listingId, new Error('rate limit unavailable'));
+    return false;
+  }
+  try {
+    const blocked = await takeDurableLimits({
+      windows,
+      nowMs: options.nowMs ?? Date.now(),
+      store: options.store,
+      env: options.env,
+    });
+    if (blocked) {
+      logPhotoFailure(listingId, new Error('rate limited'));
+      return false;
+    }
+    return true;
+  } catch (error) {
+    logPhotoFailure(listingId, error);
+    return false;
+  }
+}
+
 async function readGroupPhoto(
   group: PhotoGroup,
   lookup: DealPhotoLookup,
   timeoutMs: number,
+  options: DealPhotoReadOptions,
 ): Promise<string | null> {
+  if (!(await consumeDealPhotoAllowance(options, group.listingId))) return null;
   let finished = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {

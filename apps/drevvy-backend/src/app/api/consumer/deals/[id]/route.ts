@@ -43,7 +43,7 @@ export async function GET(
     const loaded = await getShopperCar(auth.userId, id, deps);
     const [enriched] = await withMarketCheckContext(
       { origin: request.nextUrl.origin, subject: auth.userId },
-      () => enrichShopperDealReads([loaded], { mode: 'detail' }),
+      () => enrichShopperDealReads([loaded], { mode: 'detail', subject: auth.userId }),
     );
     const data = enriched ?? { ...loaded, photoUrl: null };
     return shopperPrivateJson({ success: true, data });
