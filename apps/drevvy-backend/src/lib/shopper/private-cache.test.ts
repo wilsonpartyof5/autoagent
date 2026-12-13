@@ -19,6 +19,7 @@ const AUTHENTICATED_SOURCES = [
   'app/api/consumer/auth/signout/route.ts',
   'lib/shopper/account-deletion.ts',
   'lib/shopper/credit-balance-handler.ts',
+  'lib/shopper/key-history.ts',
   'lib/shopper/credit-restore.ts',
   'lib/shopper/market-intel-read.ts',
 ];
@@ -36,6 +37,7 @@ test('authenticated shopper and auth routes send Cache-Control private, no-store
   const { POST: apple } = await import('@/app/api/consumer/auth/apple/route');
   const { POST: signout } = await import('@/app/api/consumer/auth/signout/route');
   const { GET: getCredits } = await import('@/app/api/consumer/credits/route');
+  const { GET: getKeyHistory } = await import('@/app/api/consumer/keys/history/route');
   const { POST: restoreCredits } = await import('@/app/api/consumer/credits/restore/route');
   const { GET: getMarketIntel } = await import('@/app/api/consumer/listings/[id]/market-intel/route');
 
@@ -48,6 +50,7 @@ test('authenticated shopper and auth routes send Cache-Control private, no-store
     apple(new NextRequest('https://shop.example/api/consumer/auth/apple', { method: 'POST' })),
     signout(new NextRequest('https://shop.example/api/consumer/auth/signout', { method: 'POST' })),
     getCredits(new NextRequest('https://shop.example/api/consumer/credits')),
+    getKeyHistory(new NextRequest('https://shop.example/api/consumer/keys/history')),
     restoreCredits(new NextRequest('https://shop.example/api/consumer/credits/restore', { method: 'POST' })),
     getMarketIntel(
       new NextRequest('https://shop.example/api/consumer/listings/mc-listing-1/market-intel'),
