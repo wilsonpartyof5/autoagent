@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 
 import { NextResponse } from 'next/server';
 
+import { evictVerifiedToken } from '@/lib/auth/verified-token-cache';
 import { ConsumerAuthError, requireConsumerAuth } from '@/lib/consumer/auth';
 import { inNetworkOpener } from '@/lib/dealer/rooftop-match';
 import { LEGAL } from '@/lib/legal-constants';
@@ -265,6 +266,7 @@ export async function deleteConsumerAccount(input: {
   fetchImpl?: typeof fetch;
 }): Promise<{ deleted: true }> {
   const { admin, userId, accessToken } = input;
+  evictVerifiedToken(accessToken);
   const removed = await admin.rpc(DELETE_CONSUMER_ACCOUNT_RPC, { p_user_id: userId });
   if (removed.error) throwRpcFailure(removed.error);
 
@@ -306,7 +308,7 @@ export async function handleConsumerProfileDelete(
   } = {},
 ): Promise<NextResponse> {
   try {
-    const requireAuth = deps.requireAuth ?? requireConsumerAuth;
+    const requireAuth = deps.requireAuth ?? ((incoming: Request) => requireConsumerAuth(incoming, { fresh: true }));
     const auth = await requireAuth(request);
     await enforceAccountDeletionLimit({
       userId: auth.userId,

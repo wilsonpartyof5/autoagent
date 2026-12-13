@@ -9,8 +9,9 @@ import {
 
 export async function withRooftopDesk(
   render: (session: DealerSession | null) => Promise<ReactNode> | ReactNode,
+  options?: { fresh?: boolean },
 ): Promise<ReactNode> {
-  const session = await requireDealerPageSession();
+  const session = await requireDealerPageSession(options);
   if (platformAdminWithoutRooftop(session)) return <AdminOnlyNotice />;
   return render(session);
 }

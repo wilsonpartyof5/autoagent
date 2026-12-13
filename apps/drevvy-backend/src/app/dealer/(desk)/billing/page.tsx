@@ -12,5 +12,5 @@ export default function DealerBillingPage() {
       profile={session ? { name: session.displayName, email: session.email } : null}
       rooftops={session?.rooftops ?? []}
     />
-  ));
+  ), { fresh: true });
 }

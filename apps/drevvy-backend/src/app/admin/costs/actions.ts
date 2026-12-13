@@ -8,7 +8,7 @@ import { requireAdmin } from '@/lib/admin/guard';
 import { insertPlatformBill, PlatformBillSaveError, safeBillError } from '@/lib/admin/platform-bills';
 
 export async function savePlatformBill(formData: FormData): Promise<void> {
-  await requireAdmin();
+  await requireAdmin({ fresh: true });
   const fields: BillFields = {
     service: field(formData, 'service'),
     month: field(formData, 'month'),

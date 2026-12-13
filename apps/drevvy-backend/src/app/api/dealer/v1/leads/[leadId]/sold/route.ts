@@ -29,5 +29,6 @@ export async function POST(
       const result = markSoldHttp(leadId);
       return NextResponse.json(result.body, { status: result.status });
     },
+    { fresh: true },
   );
 }
