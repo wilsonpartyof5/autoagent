@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 
+import { SetPasswordCard } from '@/components/dealer/set-password-card';
 import { SignOutButton } from '@/components/dealer/sign-out-button';
 import { LocalStamp } from '@/components/dealer/local-stamp';
 import { showsPlaceholderCard } from '@/lib/dealer/desk-pages';
@@ -66,6 +67,8 @@ export function SettingsPanel({
           onChange={event => setEmail(event.target.value)}
         />
       </section>
+
+      {live && profile?.email ? <SetPasswordCard email={profile.email} /> : null}
 
       <section className="g card">
         <div className="t">Notifications</div>

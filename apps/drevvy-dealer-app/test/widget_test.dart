@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets('magic-link stub opens the inbox and a chat reply', (tester) async {
+  testWidgets('code stub opens the inbox and a chat reply', (tester) async {
     tester.view.physicalSize = const Size(900, 1600);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -16,7 +16,7 @@ void main() {
 
     expect(find.text('Desk'), findsOneWidget);
     await tester.enterText(find.byKey(const Key('work-email')), 'sam@demo-rooftop.test');
-    await tester.tap(find.byKey(const Key('send-link')));
+    await tester.tap(find.byKey(const Key('send-code')));
     await tester.pumpAndSettle();
 
     expect(find.textContaining('No email was sent'), findsOneWidget);

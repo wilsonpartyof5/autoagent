@@ -1,10 +1,9 @@
 /**
- * Dealer sign-in redirect.
+ * Dealer sign-in redirect for a PKCE code that was already emailed.
  *
- * Supabase `signInWithOtp` sends the Magic Link template. With PKCE that link
- * verifies at Auth and returns `?code=` to `emailRedirectTo`, or to the Site
- * URL when no redirect is allowed. The Site URL is the marketing host, which
- * does not hold the PKCE verifier. The dealer desk host does.
+ * New sign-ins do not set `emailRedirectTo`. The code is entered on the desk.
+ * This helper still forwards a `?code=` that lands on the marketing host so
+ * an in-flight link can finish on the desk that holds the verifier.
  */
 
 export const DEALER_AUTH_CALLBACK_PATH = '/dealer/auth/callback';
@@ -74,14 +73,11 @@ export function marketingAuthCodeScript(): string {
   return `(function(){try{var host=location.hostname.toLowerCase();var path=location.pathname;if(${hosts}.indexOf(host)<0)return;if(path!=="/"&&path!=="")return;var code=new URLSearchParams(location.search).get("code");if(!code||!/^[A-Za-z0-9_-]{8,512}$/.test(code))return;location.replace(${callback}+"?code="+encodeURIComponent(code));}catch(e){}})();`;
 }
 
-/** Hosted Magic Link template. Auth sends this only after it is saved in the project. */
+/** Subjects pasted into the hosted Auth email templates. Bodies live in supabase/templates. */
 export const DEALER_MAGIC_LINK_SUBJECT = 'Your Drevvy sign-in code';
-
-export const DEALER_MAGIC_LINK_TEMPLATE = `<h2>Your Drevvy dealer sign-in code</h2>
-<p>Enter this code on the dealer desk:</p>
-<p><strong>{{ .Token }}</strong></p>
-<p>Or open this link in the same browser where you requested it:</p>
-<p><a href="{{ .ConfirmationURL }}">Open the dealer desk</a></p>`;
+export const DEALER_RECOVERY_SUBJECT = 'Your Drevvy password reset code';
+export const DEALER_REAUTHENTICATION_SUBJECT = 'Your Drevvy verification code';
+export const DEALER_SIGN_IN_CODE_SENTENCE = 'Your Drevvy sign-in code is {{ .Token }}. It expires in 1 hour. If you did not request this, ignore this email.';
 
 export function dealerOtpType(value: string | null): 'email' | 'magiclink' | null {
   if (value === 'email' || value === 'magiclink') return value;

@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url';
 import {
   DEALER_DESK_ORIGIN,
   DEALER_MAGIC_LINK_SUBJECT,
-  DEALER_MAGIC_LINK_TEMPLATE,
+  DEALER_REAUTHENTICATION_SUBJECT,
+  DEALER_RECOVERY_SUBJECT,
+  DEALER_SIGN_IN_CODE_SENTENCE,
   dealerAuthRedirectTo,
   dealerOtpType,
   marketingAuthCodeForwardUrl,
@@ -80,11 +82,34 @@ test('a marketing homepage PKCE code is forwarded to the dealer callback', () =>
   assert.equal(script.includes('www.drevvy.com/?code'), false);
 });
 
-test('hosted magic-link template carries the 6-digit token and the confirmation link', () => {
+test('hosted auth templates show the 6-digit code and no link', () => {
+  const root = join(HERE, '../../../../../');
+  const config = readFileSync(join(root, 'supabase/config.toml'), 'utf8');
+  const templates = {
+    'supabase/templates/magic_link.html': DEALER_MAGIC_LINK_SUBJECT,
+    'supabase/templates/confirmation.html': DEALER_MAGIC_LINK_SUBJECT,
+    'supabase/templates/recovery.html': DEALER_RECOVERY_SUBJECT,
+    'supabase/templates/reauthentication.html': DEALER_REAUTHENTICATION_SUBJECT,
+  };
   assert.equal(DEALER_MAGIC_LINK_SUBJECT, 'Your Drevvy sign-in code');
-  assert.match(DEALER_MAGIC_LINK_TEMPLATE, /\{\{ \.Token \}\}/);
-  assert.match(DEALER_MAGIC_LINK_TEMPLATE, /\{\{ \.ConfirmationURL \}\}/);
-  assert.equal(DEALER_MAGIC_LINK_TEMPLATE.includes('www.drevvy.com'), false);
+  assert.match(config, /otp_length = 6/);
+  assert.match(config, /otp_expiry = 3600/);
+  for (const [file, subject] of Object.entries(templates)) {
+    const html = readFileSync(join(root, file), 'utf8');
+    const escapedFile = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    assert.match(config, new RegExp(`subject = "${subject.replace(/[.]/g, '\\.')}"`));
+    assert.match(config, new RegExp(`content_path = "\\./${escapedFile}"`));
+    assert.match(html, /\{\{ \.Token \}\}/);
+    assert.match(html, /It expires in 1 hour\. If you did not request this, ignore this email\./);
+    assert.equal(html.includes('ConfirmationURL'), false);
+    assert.equal(html.includes('TokenHash'), false);
+    assert.equal(html.includes('href='), false);
+    assert.equal(html.includes('www.drevvy.com'), false);
+  }
+  const magic = readFileSync(join(root, 'supabase/templates/magic_link.html'), 'utf8');
+  const confirmation = readFileSync(join(root, 'supabase/templates/confirmation.html'), 'utf8');
+  assert.equal(magic.includes(DEALER_SIGN_IN_CODE_SENTENCE), true);
+  assert.equal(confirmation.includes(DEALER_SIGN_IN_CODE_SENTENCE), true);
   assert.equal(dealerOtpType('email'), 'email');
   assert.equal(dealerOtpType('magiclink'), 'magiclink');
   assert.equal(dealerOtpType('recovery'), null);
@@ -98,11 +123,47 @@ test('login, callback, and terms wire the session handoff', () => {
   const actions = readFileSync(join(HERE, '../../app/dealer/actions.ts'), 'utf8');
   const layout = readFileSync(join(HERE, '../../app/layout.tsx'), 'utf8');
 
-  assert.match(login, /dealerAuthRedirectTo\(window\.location\.origin\)/);
-  assert.match(login, /emailRedirectTo/);
-  assert.match(login, /redirect\/i/);
+  assert.match(login, /\/api\/dealer\/v1\/auth\/code/);
+  assert.match(login, /purpose: 'sign-in'/);
+  assert.match(login, /\/api\/dealer\/v1\/auth\/password/);
+  assert.match(login, /\/api\/dealer\/v1\/auth\/recovery/);
+  assert.match(login, /type: 'recovery'/);
   assert.match(login, /verifyOtp/);
+  assert.match(login, /updateUser/);
+  assert.match(login, /dealerSessionDestination/);
+  assert.match(login, /\/api\/dealer\/v1\/session/);
+  assert.match(login, /Resend code/);
+  assert.match(login, /Forgot password/);
+  assert.match(login, /DEALER_CODE_BUTTON/);
+  assert.match(login, /DEALER_CODE_PROMPT/);
+  assert.match(login, /DEALER_SIGN_IN_OTP_TYPES/);
+  const copy = readFileSync(join(HERE, 'auth-sign-in.ts'), 'utf8');
+  assert.match(copy, /Email me a code/);
+  assert.match(copy, /Enter the 6-digit code we emailed you\./);
+  assert.equal(login.includes('emailRedirectTo'), false);
+  const start = readFileSync(join(HERE, '../../components/dealer/start-form.tsx'), 'utf8');
+  assert.match(start, /purpose: 'signup'/);
+  assert.match(start, /DEALER_SIGNUP_OTP_TYPES/);
+  assert.equal(start.includes('emailRedirectTo'), false);
+  assert.equal(start.includes('sign-in link'), false);
   assert.equal(login.includes('www.drevvy.com'), false);
+  for (const route of ['code', 'password', 'recovery']) {
+    const source = readFileSync(join(HERE, `../../app/api/dealer/v1/auth/${route}/route.ts`), 'utf8');
+    assert.match(source, /rejectDealerInspectBypass/);
+  }
+  const sender = readFileSync(join(HERE, 'dealer-auth-send.ts'), 'utf8');
+  assert.match(sender, /shouldCreateUser: createUser/);
+  assert.match(sender, /signInWithOtp/);
+  assert.match(sender, /signInWithPassword/);
+  assert.match(sender, /resetPasswordForEmail/);
+  assert.equal(sender.includes('emailRedirectTo'), false);
+  assert.equal(sender.includes('redirectTo'), false);
+  const settings = readFileSync(join(HERE, '../../components/dealer/settings-panel.tsx'), 'utf8');
+  const setPassword = readFileSync(join(HERE, '../../components/dealer/set-password-card.tsx'), 'utf8');
+  assert.match(settings, /SetPasswordCard/);
+  assert.match(setPassword, /reauthenticate/);
+  assert.match(setPassword, /nonce: code\.trim\(\)/);
+  assert.match(setPassword, /updateUser/);
 
   assert.match(callback, /exchangeCodeForSession/);
   assert.match(callback, /verifyOtp/);

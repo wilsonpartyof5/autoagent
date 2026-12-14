@@ -24,7 +24,7 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
-  void _sendLink() {
+  void _sendCode() {
     final email = _email.text.trim();
     final looksLikeEmail = RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(email);
     if (!looksLikeEmail) {
@@ -125,9 +125,9 @@ class _LoginScreenState extends State<LoginScreen> {
                       ],
                       const SizedBox(height: 16),
                       PrimaryButton(
-                        buttonKey: Key(_sent ? 'continue-demo' : 'send-link'),
-                        label: _sent ? 'Continue to inbox' : 'Email me a link',
-                        onPressed: _sent ? _continue : _sendLink,
+                        buttonKey: Key(_sent ? 'continue-demo' : 'send-code'),
+                        label: _sent ? 'Continue to inbox' : 'Email me a code',
+                        onPressed: _sent ? _continue : _sendCode,
                       ),
                     ],
                   ),
