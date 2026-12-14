@@ -1,0 +1,51 @@
+# Local and documentation config for Drevvy auth emails.
+# Hosted production Auth is unchanged until these templates are pasted
+# into the dashboard after Security review. See docs/auth/supabase-email-templates.md.
+# This file does not set SMTP credentials or dashboard secrets.
+
+project_id = "drevvy"
+
+[auth]
+site_url = "https://www.drevvy.com"
+# Code-first sign-in does not use a redirect. Leave the dealer callback off this list.
+additional_redirect_urls = []
+enable_signup = true
+
+[auth.email]
+enable_signup = true
+double_confirm_changes = true
+enable_confirmations = true
+secure_password_change = true
+otp_length = 8
+otp_expiry = 300
+
+# Password Verification Attempt is Team and Enterprise only. Leave it commented.
+# The SQL is docs/auth/proposed/dealer_password_verification_attempt.sql and is
+# not a migration. Enabling it here does not change the hosted project.
+# [auth.hook.password_verification_attempt]
+# enabled = true
+# uri = "pg-functions://postgres/private/hook_password_verification_attempt"
+max_frequency = "1m"
+
+[auth.rate_limit]
+# Per hour. Hosted projects enforce this only with custom SMTP; do not raise it.
+email_sent = 30
+# Per 5 minutes per IP. Do not raise these.
+sign_in_sign_ups = 30
+token_verifications = 30
+
+[auth.email.template.magic_link]
+subject = "Your Drevvy sign-in code"
+content_path = "./supabase/templates/magic_link.html"
+
+[auth.email.template.confirmation]
+subject = "Your Drevvy sign-in code"
+content_path = "./supabase/templates/confirmation.html"
+
+[auth.email.template.recovery]
+subject = "Your Drevvy password reset code"
+content_path = "./supabase/templates/recovery.html"
+
+[auth.email.template.reauthentication]
+subject = "Your Drevvy verification code"
+content_path = "./supabase/templates/reauthentication.html"

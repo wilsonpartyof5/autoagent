@@ -1,4 +1,6 @@
 import { createServerClient } from '@supabase/ssr'
+
+import { withSecureAuthCookie } from '@/lib/supabase/cookie-options'
 import { NextResponse, type NextRequest } from 'next/server'
 import { adminPreviewEnabled, isAllowlistedAdmin, safeAdminNextPath } from '@/lib/admin/access'
 
@@ -136,6 +138,9 @@ export async function middleware(request: NextRequest) {
   }
 
   const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
+    cookieOptions: {
+      secure: process.env.NODE_ENV === 'production',
+    },
     cookies: {
       getAll() {
         return request.cookies.getAll()
@@ -145,7 +150,9 @@ export async function middleware(request: NextRequest) {
         response = NextResponse.next({
           request,
         })
-        cookiesToSet.forEach(({ name, value, options }) => response.cookies.set(name, value, options))
+        cookiesToSet.forEach(({ name, value, options }) =>
+          response.cookies.set(name, value, withSecureAuthCookie(options)),
+        )
         if (!request.cookies.get(SESSION_COOKIE_NAME)?.value) {
           response.cookies.set(SESSION_COOKIE_NAME, sessionId!, {
             httpOnly: true,

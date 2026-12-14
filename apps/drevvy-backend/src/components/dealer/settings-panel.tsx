@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 
+import { SetPasswordCard } from '@/components/dealer/set-password-card';
 import { SignOutButton } from '@/components/dealer/sign-out-button';
 import { LocalStamp } from '@/components/dealer/local-stamp';
 import { showsPlaceholderCard } from '@/lib/dealer/desk-pages';
@@ -13,10 +14,12 @@ export function SettingsPanel({
   billing,
   profile,
   rooftops,
+  passwordSignInEnabled = false,
 }: {
   billing: BillingSnapshot;
   profile?: { name: string; email: string } | null;
   rooftops?: Array<{ id: string; name: string }>;
+  passwordSignInEnabled?: boolean;
 }) {
   const live = billing.source === 'live';
   const accountRooftops = (rooftops ?? []).map((rooftop) => ({
@@ -66,6 +69,8 @@ export function SettingsPanel({
           onChange={event => setEmail(event.target.value)}
         />
       </section>
+
+      {live && profile?.email && passwordSignInEnabled ? <SetPasswordCard email={profile.email} /> : null}
 
       <section className="g card">
         <div className="t">Notifications</div>
