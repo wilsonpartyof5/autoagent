@@ -19,9 +19,9 @@ secure_password_change = true
 otp_length = 8
 otp_expiry = 300
 
-# Password Verification Attempt is Team and Enterprise only. Leave it commented
-# until DW applies 20261214230000_dealer_password_verification_attempt.sql and
-# turns the hook on. Enabling it here does not change the hosted project.
+# Password Verification Attempt is Team and Enterprise only. Leave it commented.
+# The SQL is docs/auth/proposed/dealer_password_verification_attempt.sql and is
+# not a migration. Enabling it here does not change the hosted project.
 # [auth.hook.password_verification_attempt]
 # enabled = true
 # uri = "pg-functions://postgres/private/hook_password_verification_attempt"

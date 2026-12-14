@@ -1,3 +1,5 @@
+-- PROPOSED, NOT APPLIED. Requires Supabase Team plan + DW approval.
+--
 -- Dealer password lockout for the Auth password_verification_attempt hook.
 --
 -- Do not apply this until DW approves it. Creating the function does not

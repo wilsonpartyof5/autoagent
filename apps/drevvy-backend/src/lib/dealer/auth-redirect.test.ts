@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -172,7 +172,11 @@ test('login, callback, and terms wire the session handoff', () => {
   const updateRoute = readFileSync(join(HERE, '../../app/api/dealer/v1/auth/password/update/route.ts'), 'utf8');
   assert.match(updateRoute, /rejectDealerInspectBypass/);
   assert.match(updateRoute, /handleDealerPasswordUpdate/);
-  const migration = readFileSync(join(HERE, '../../../../../supabase/migrations/20261214230000_dealer_password_verification_attempt.sql'), 'utf8');
+  const migrationsDir = join(HERE, '../../../../../supabase/migrations');
+  assert.equal(readdirSync(migrationsDir).includes('20261214230000_dealer_password_verification_attempt.sql'), false);
+  assert.equal(existsSync(join(migrationsDir, 'dealer_password_verification_attempt.sql')), false);
+  const migration = readFileSync(join(HERE, '../../../../../docs/auth/proposed/dealer_password_verification_attempt.sql'), 'utf8');
+  assert.match(migration, /PROPOSED, NOT APPLIED\. Requires Supabase Team plan \+ DW approval\./);
   assert.match(migration, /security definer/i);
   assert.match(migration, /set search_path = pg_catalog/);
   assert.match(migration, /grant execute on function private\.hook_password_verification_attempt\(jsonb\) to supabase_auth_admin/);

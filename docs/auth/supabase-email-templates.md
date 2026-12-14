@@ -68,13 +68,13 @@ Secure password change, when turned on, requires a fresh code only when the sess
 
 ## Password verification hook
 
-`supabase/migrations/20261214230000_dealer_password_verification_attempt.sql` adds `private.hook_password_verification_attempt`. It counts failed password checks per `user_id` and returns `decision: reject` with `should_logout_user: false` after 10 failures in 15 minutes. Do not apply the migration until DW approves it. Applying it does not enable the hook.
+DW decided codes only for now. The project is not on the Team plan, so the password-attempt hook will not be applied. The SQL is `docs/auth/proposed/dealer_password_verification_attempt.sql`. It is not under `supabase/migrations`, so a database push or the Supabase integration cannot apply it or record it as migration drift. It counts failed password checks per `user_id` and returns `decision: reject` with `should_logout_user: false` after 10 failures in 15 minutes.
 
-The Password Verification Attempt hook is listed under Auth Hooks as available on Team and Enterprise only. Free and Pro include Custom Access Token and Send Email / Send SMS hooks, not this one. If this project is on Free or Pro, the hook cannot be turned on. Keep `DREVVY_DEALER_PASSWORD_SIGN_IN` unset so the desk does not offer password sign-in. Accounts that already have a password can still be guessed through `/auth/v1/token` until the project is on Team or Enterprise and the hook is enabled.
+The Password Verification Attempt hook is listed under Auth Hooks as available on Team and Enterprise only. Free and Pro include Custom Access Token and Send Email / Send SMS hooks, not this one. Keep `DREVVY_DEALER_PASSWORD_SIGN_IN` unset so the desk does not offer password sign-in. Accounts that already have a password can still be guessed through `/auth/v1/token` until the project is on Team or Enterprise, DW approves, and someone copies that proposed file into a new migration.
 
-After DW approval, on a Team or Enterprise project:
+Do not copy the proposed SQL into `supabase/migrations` from this pull request. On a future Team or Enterprise project, after a new DW approval:
 
-1. Apply the migration.
+1. Add a new migration from `docs/auth/proposed/dealer_password_verification_attempt.sql`.
 2. Authentication → Auth Hooks → Password Verification Attempt → Postgres function `private.hook_password_verification_attempt`.
 
 The local config snippet is commented in `supabase/config.toml`. Do not enable it in the dashboard from this pull request.
