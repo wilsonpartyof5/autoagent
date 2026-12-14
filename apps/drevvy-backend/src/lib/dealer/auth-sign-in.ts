@@ -1,10 +1,11 @@
 import { dealerHomePath } from './dealer-home';
 
-export const DEALER_OTP_LENGTH = 6;
+export const DEALER_OTP_LENGTH = 8;
 export const DEALER_CODE_RESEND_SECONDS = 60;
 
 export const DEALER_CODE_BUTTON = 'Email me a code';
-export const DEALER_CODE_PROMPT = 'Enter the 6-digit code we emailed you.';
+export const DEALER_CODE_FIELD_LABEL = '8-digit code';
+export const DEALER_CODE_PROMPT = 'Enter the 8-digit code we emailed you.';
 export const DEALER_PASSWORD_REJECTED = 'Email or password is incorrect.';
 export const DEALER_AUTH_LIMITED = 'Too many attempts. Try again later.';
 export const DEALER_CODE_UNAVAILABLE = 'Drevvy could not email a sign-in code. Try again shortly.';
@@ -18,7 +19,7 @@ export const DEALER_ACCESS_UNAVAILABLE = 'Signed in, but Drevvy could not load r
 export const DEALER_SIGN_IN_OTP_TYPES = ['email'] as const;
 export const DEALER_SIGNUP_OTP_TYPES = ['email', 'signup'] as const;
 
-export function isSixDigitCode(value: string): boolean {
+export function isDealerEmailCode(value: string): boolean {
   return new RegExp(`^\\d{${DEALER_OTP_LENGTH}}$`).test(value.trim());
 }
 

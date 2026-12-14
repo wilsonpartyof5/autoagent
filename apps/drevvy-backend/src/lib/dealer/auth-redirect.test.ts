@@ -82,7 +82,7 @@ test('a marketing homepage PKCE code is forwarded to the dealer callback', () =>
   assert.equal(script.includes('www.drevvy.com/?code'), false);
 });
 
-test('hosted auth templates show the 6-digit code and no link', () => {
+test('hosted auth templates show the 8-digit code and no link', () => {
   const root = join(HERE, '../../../../../');
   const config = readFileSync(join(root, 'supabase/config.toml'), 'utf8');
   const templates = {
@@ -92,15 +92,16 @@ test('hosted auth templates show the 6-digit code and no link', () => {
     'supabase/templates/reauthentication.html': DEALER_REAUTHENTICATION_SUBJECT,
   };
   assert.equal(DEALER_MAGIC_LINK_SUBJECT, 'Your Drevvy sign-in code');
-  assert.match(config, /otp_length = 6/);
-  assert.match(config, /otp_expiry = 3600/);
+  assert.match(config, /otp_length = 8/);
+  assert.match(config, /otp_expiry = 300/);
   for (const [file, subject] of Object.entries(templates)) {
     const html = readFileSync(join(root, file), 'utf8');
     const escapedFile = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     assert.match(config, new RegExp(`subject = "${subject.replace(/[.]/g, '\\.')}"`));
     assert.match(config, new RegExp(`content_path = "\\./${escapedFile}"`));
     assert.match(html, /\{\{ \.Token \}\}/);
-    assert.match(html, /It expires in 1 hour\. If you did not request this, ignore this email\./);
+    assert.match(html, /8-digit/);
+    assert.match(html, /It expires in 5 minutes\. If you did not request this, ignore this email\./);
     assert.equal(html.includes('ConfirmationURL'), false);
     assert.equal(html.includes('TokenHash'), false);
     assert.equal(html.includes('href='), false);
@@ -129,7 +130,8 @@ test('login, callback, and terms wire the session handoff', () => {
   assert.match(login, /\/api\/dealer\/v1\/auth\/recovery/);
   assert.match(login, /type: 'recovery'/);
   assert.match(login, /verifyOtp/);
-  assert.match(login, /updateUser/);
+  assert.match(login, /\/api\/dealer\/v1\/auth\/password\/update/);
+  assert.match(login, /passwordSignInEnabled/);
   assert.match(login, /dealerSessionDestination/);
   assert.match(login, /\/api\/dealer\/v1\/session/);
   assert.match(login, /Resend code/);
@@ -139,7 +141,8 @@ test('login, callback, and terms wire the session handoff', () => {
   assert.match(login, /DEALER_SIGN_IN_OTP_TYPES/);
   const copy = readFileSync(join(HERE, 'auth-sign-in.ts'), 'utf8');
   assert.match(copy, /Email me a code/);
-  assert.match(copy, /Enter the 6-digit code we emailed you\./);
+  assert.match(copy, /Enter the 8-digit code we emailed you\./);
+  assert.equal(login.includes('updateUser'), false);
   assert.equal(login.includes('emailRedirectTo'), false);
   const start = readFileSync(join(HERE, '../../components/dealer/start-form.tsx'), 'utf8');
   assert.match(start, /purpose: 'signup'/);
@@ -155,6 +158,7 @@ test('login, callback, and terms wire the session handoff', () => {
   assert.match(sender, /shouldCreateUser: createUser/);
   assert.match(sender, /signInWithOtp/);
   assert.match(sender, /signInWithPassword/);
+  assert.match(sender, /updateUser/);
   assert.match(sender, /resetPasswordForEmail/);
   assert.equal(sender.includes('emailRedirectTo'), false);
   assert.equal(sender.includes('redirectTo'), false);
@@ -163,7 +167,21 @@ test('login, callback, and terms wire the session handoff', () => {
   assert.match(settings, /SetPasswordCard/);
   assert.match(setPassword, /reauthenticate/);
   assert.match(setPassword, /nonce: code\.trim\(\)/);
-  assert.match(setPassword, /updateUser/);
+  assert.match(setPassword, /\/api\/dealer\/v1\/auth\/password\/update/);
+  assert.match(settings, /passwordSignInEnabled/);
+  const updateRoute = readFileSync(join(HERE, '../../app/api/dealer/v1/auth/password/update/route.ts'), 'utf8');
+  assert.match(updateRoute, /rejectDealerInspectBypass/);
+  assert.match(updateRoute, /handleDealerPasswordUpdate/);
+  const migration = readFileSync(join(HERE, '../../../../../supabase/migrations/20261214230000_dealer_password_verification_attempt.sql'), 'utf8');
+  assert.match(migration, /security definer/i);
+  assert.match(migration, /set search_path = pg_catalog/);
+  assert.match(migration, /grant execute on function private\.hook_password_verification_attempt\(jsonb\) to supabase_auth_admin/);
+  assert.match(migration, /revoke all on function private\.hook_password_verification_attempt\(jsonb\) from public, anon, authenticated/);
+  assert.match(migration, /enable row level security/);
+  assert.match(migration, /should_logout_user', false/);
+  assert.match(migration, /'decision', 'reject'/);
+  assert.match(migration, /recent_failures >= 10/);
+  assert.match(migration, /interval '15 minutes'/);
 
   assert.match(callback, /exchangeCodeForSession/);
   assert.match(callback, /verifyOtp/);

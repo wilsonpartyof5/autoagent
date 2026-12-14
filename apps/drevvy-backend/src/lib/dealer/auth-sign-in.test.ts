@@ -10,10 +10,12 @@ import {
   dealerPasswordRequestMessage,
   dealerPasswordSaveMessage,
   dealerSessionDestination,
-  isSixDigitCode,
+  isDealerEmailCode,
   resendWaitSeconds,
 } from './auth-sign-in';
 import { dealerPasswordProblem } from './password-policy';
+import { dealerPasswordSignInEnabled, DEALER_PASSWORD_SIGN_IN_ENV } from './password-sign-in-flag';
+import { withSecureAuthCookie } from '@/lib/supabase/cookie-options';
 import { ONBOARDING_MESSAGES } from './onboarding-copy';
 
 test('a dealer password must be 10 to 72 characters and not a known weak choice', () => {
@@ -25,20 +27,20 @@ test('a dealer password must be 10 to 72 characters and not a known weak choice'
   assert.equal(dealerPasswordProblem('cabin-quartz-river'), null);
 });
 
-test('resend waits a minute and the code is six digits', () => {
+test('resend waits a minute and the code is eight digits', () => {
   const sentAt = 1_700_000_000_000;
   assert.equal(resendWaitSeconds(sentAt, sentAt + 5_000), 55);
   assert.equal(resendWaitSeconds(sentAt, sentAt + 60_000), 0);
   assert.equal(resendWaitSeconds(sentAt, sentAt + 90_000), 0);
-  assert.equal(isSixDigitCode('12345'), false);
-  assert.equal(isSixDigitCode('1234567'), false);
-  assert.equal(isSixDigitCode('12ab56'), false);
-  assert.equal(isSixDigitCode(' 123456 '), true);
+  assert.equal(isDealerEmailCode('1234567'), false);
+  assert.equal(isDealerEmailCode('123456789'), false);
+  assert.equal(isDealerEmailCode('12ab5678'), false);
+  assert.equal(isDealerEmailCode(' 12345678 '), true);
 });
 
 test('code and password failures stay generic', () => {
   assert.equal(DEALER_CODE_BUTTON, 'Email me a code');
-  assert.equal(DEALER_CODE_PROMPT, 'Enter the 6-digit code we emailed you.');
+  assert.equal(DEALER_CODE_PROMPT, 'Enter the 8-digit code we emailed you.');
   assert.equal(
     dealerCodeRequestMessage(429, 'rate_limited', ONBOARDING_MESSAGES.workEmail),
     'Too many attempts. Try again later.',
@@ -52,6 +54,18 @@ test('code and password failures stay generic', () => {
   assert.equal(dealerPasswordRequestMessage(500), 'Drevvy could not sign you in. Try again shortly.');
   assert.equal(dealerPasswordSaveMessage('weak_password'), DEALER_PASSWORD_WEAK);
   assert.equal(dealerPasswordSaveMessage('otp_expired').includes('@'), false);
+});
+
+test('password sign-in defaults off and production auth cookies are secure', () => {
+  assert.equal(DEALER_PASSWORD_SIGN_IN_ENV, 'DREVVY_DEALER_PASSWORD_SIGN_IN');
+  const off: NodeJS.ProcessEnv = { NODE_ENV: 'test' };
+  const wrong: NodeJS.ProcessEnv = { NODE_ENV: 'test', [DEALER_PASSWORD_SIGN_IN_ENV]: 'true' };
+  const on: NodeJS.ProcessEnv = { NODE_ENV: 'test', [DEALER_PASSWORD_SIGN_IN_ENV]: 'enabled' };
+  assert.equal(dealerPasswordSignInEnabled(off), false);
+  assert.equal(dealerPasswordSignInEnabled(wrong), false);
+  assert.equal(dealerPasswordSignInEnabled(on), true);
+  assert.equal(withSecureAuthCookie({ sameSite: 'lax' as const, secure: false }, 'development').secure, false);
+  assert.equal(withSecureAuthCookie({ sameSite: 'lax' as const }, 'production').secure, true);
 });
 
 test('code, password, and recovery sign-in use the same membership gate', () => {

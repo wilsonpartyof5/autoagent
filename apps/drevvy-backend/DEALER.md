@@ -26,7 +26,7 @@ Narrow web and the Flutter app: **Inbox** is the list. **Lead detail** is full s
 
 | Route | Screen |
 | --- | --- |
-| `/dealer/login` | Work email. Supabase emails a 6-digit code. A password is accepted on the same form. Forgot password emails a reset code. Membership is checked on `user_dealerships` and `platform_admin` after either sign-in. |
+| `/dealer/login` | Work email. Supabase emails an 8-digit code. Password sign-in stays hidden until `DREVVY_DEALER_PASSWORD_SIGN_IN=enabled`. Membership is checked on `user_dealerships` and `platform_admin` after either sign-in. |
 | `/dealer/invite/:token` | Accept invite. |
 | `/dealer/verify` | Verify work email. |
 | `/dealer/onboarding/org` | Dealer group. |
@@ -62,7 +62,7 @@ Signed-in dealers read `shopper_dealer_conversations` (first name only), `shoppe
 
 `src/lib/dealer/mock.ts` is the demo desk session and the unsigned non-prod preview (`DEALER_PREVIEW=1` or `ADMIN_PREVIEW=1`). A preview reply is visible until that server process exits.
 
-Sign-in posts to `/api/dealer/v1/auth/code`, which calls `signInWithOtp` with `shouldCreateUser: false` and no `emailRedirectTo`. The dealer enters the 6-digit code and the browser calls `verifyOtp` with type `email`. Password sign-in posts to `/api/dealer/v1/auth/password` (`signInWithPassword`). Forgot password posts to `/api/dealer/v1/auth/recovery` (`resetPasswordForEmail` with no redirect), then `verifyOtp` type `recovery` and `updateUser`. A signed-in dealer sets a password from Settings with `reauthenticate` and `updateUser` `nonce`. Each path then loads `/api/dealer/v1/session` and opens `/dealer/inbox`, `/dealer/global`, or `/dealer/start` the same way. The callback still exchanges a PKCE `code` or verifies `token_hash` for a link that was already sent. A `?code=` that lands on `https://www.drevvy.com` is forwarded to `https://admin.drevvy.com/dealer/auth/callback`. New mail does not include that link. Paste the templates in `docs/auth/supabase-email-templates.md` into the Auth dashboard. That is not a SQL migration.
+Sign-in posts to `/api/dealer/v1/auth/code`, which calls `signInWithOtp` with `shouldCreateUser: false` and no `emailRedirectTo`. The dealer enters the 8-digit code and the browser calls `verifyOtp` with type `email`. Password sign-in, forgot password, and set-password stay off unless the server env var `DREVVY_DEALER_PASSWORD_SIGN_IN` is exactly `enabled`. That flag is unset in this change. When it is on, password sign-in posts to `/api/dealer/v1/auth/password` (`signInWithPassword`). Forgot password posts to `/api/dealer/v1/auth/recovery` (`resetPasswordForEmail` with no redirect), then `verifyOtp` type `recovery`, then `/api/dealer/v1/auth/password/update` which checks the password policy and calls `updateUser`. A signed-in dealer sets a password from Settings with `reauthenticate` and that same update route (`nonce`). Each path then loads `/api/dealer/v1/session` and opens `/dealer/inbox`, `/dealer/global`, or `/dealer/start` the same way. The callback still exchanges a PKCE `code` or verifies `token_hash` for a link that was already sent. A `?code=` that lands on `https://www.drevvy.com` is forwarded to `https://admin.drevvy.com/dealer/auth/callback`. New mail does not include that link. Paste the templates in `docs/auth/supabase-email-templates.md` into the Auth dashboard. `supabase/migrations/20261214230000_dealer_password_verification_attempt.sql` is the password lockout hook. Do not apply it until DW approves.
 
 The inbox timer is a display value. It is not an SLA policy.
 

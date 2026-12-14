@@ -4,11 +4,13 @@ import { useEffect, useState, type FormEvent } from 'react';
 
 import {
   DEALER_CODE_BUTTON,
+  DEALER_CODE_FIELD_LABEL,
   DEALER_CODE_PROMPT,
   DEALER_CODE_UNAVAILABLE,
+  DEALER_OTP_LENGTH,
   DEALER_PASSWORD_SAVED_RETRY,
   dealerPasswordSaveMessage,
-  isSixDigitCode,
+  isDealerEmailCode,
   resendWaitSeconds,
 } from '@/lib/dealer/auth-sign-in';
 import { dealerPasswordProblem } from '@/lib/dealer/password-policy';
@@ -63,7 +65,7 @@ export function SetPasswordCard({ email }: { email: string }) {
 
   async function savePassword(event: FormEvent) {
     event.preventDefault();
-    if (!isSixDigitCode(code)) {
+    if (!isDealerEmailCode(code)) {
       setError(DEALER_CODE_PROMPT);
       return;
     }
@@ -79,13 +81,17 @@ export function SetPasswordCard({ email }: { email: string }) {
     setPending(true);
     setError(null);
     try {
-      const supabase = createClient();
-      const { error: saveError } = await supabase.auth.updateUser({
-        password,
-        nonce: code.trim(),
+      const saved = await fetch('/api/dealer/v1/auth/password/update', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ password, nonce: code.trim() }),
       });
-      if (saveError) {
-        setError(dealerPasswordSaveMessage(saveError.code));
+      if (!saved.ok) {
+        const savedBody = await saved.json().catch(() => null) as { error?: string; message?: string } | null;
+        setError(savedBody?.error === 'weak_password' && savedBody.message
+          ? savedBody.message
+          : dealerPasswordSaveMessage(savedBody?.error));
         return;
       }
       setSaved(true);
@@ -104,7 +110,7 @@ export function SetPasswordCard({ email }: { email: string }) {
     <section className="g card">
       <div className="t">Password</div>
       <p className="mut">
-        Set a password for this work email. We’ll email a fresh 6-digit code
+        Set a password for this work email. We’ll email a fresh 8-digit code
         before it is saved. Rooftop access stays the same.
       </p>
       <form onSubmit={sent ? savePassword : sendCode}>
@@ -112,13 +118,14 @@ export function SetPasswordCard({ email }: { email: string }) {
           <>
             <p className="mut">{DEALER_CODE_PROMPT}</p>
             <label className="lab" htmlFor="set-password-code">
-              6-digit code
+              {DEALER_CODE_FIELD_LABEL}
             </label>
             <input
               id="set-password-code"
               className="inp"
               inputMode="numeric"
               autoComplete="one-time-code"
+              maxLength={DEALER_OTP_LENGTH}
               value={code}
               onChange={event => setCode(event.target.value)}
             />

@@ -14,10 +14,12 @@ export function SettingsPanel({
   billing,
   profile,
   rooftops,
+  passwordSignInEnabled = false,
 }: {
   billing: BillingSnapshot;
   profile?: { name: string; email: string } | null;
   rooftops?: Array<{ id: string; name: string }>;
+  passwordSignInEnabled?: boolean;
 }) {
   const live = billing.source === 'live';
   const accountRooftops = (rooftops ?? []).map((rooftop) => ({
@@ -68,7 +70,7 @@ export function SettingsPanel({
         />
       </section>
 
-      {live && profile?.email ? <SetPasswordCard email={profile.email} /> : null}
+      {live && profile?.email && passwordSignInEnabled ? <SetPasswordCard email={profile.email} /> : null}
 
       <section className="g card">
         <div className="t">Notifications</div>

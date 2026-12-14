@@ -7,8 +7,10 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { ThemeToggle } from '@/components/glass/glass-theme';
 import {
   DEALER_CODE_BUTTON,
+  DEALER_CODE_FIELD_LABEL,
   DEALER_CODE_MISMATCH,
   DEALER_CODE_PROMPT,
+  DEALER_OTP_LENGTH,
   DEALER_PASSWORD_REJECTED,
   DEALER_PASSWORD_SAVED_RETRY,
   DEALER_SIGN_IN_OTP_TYPES,
@@ -16,7 +18,7 @@ import {
   dealerPasswordRequestMessage,
   dealerPasswordSaveMessage,
   dealerSessionDestination,
-  isSixDigitCode,
+  isDealerEmailCode,
   resendWaitSeconds,
 } from '@/lib/dealer/auth-sign-in';
 import { dealerPasswordProblem } from '@/lib/dealer/password-policy';
@@ -30,7 +32,7 @@ async function readErrorCode(response: Response): Promise<unknown> {
   return body?.error ?? null;
 }
 
-export function LoginForm() {
+export function LoginForm({ passwordSignInEnabled = false }: { passwordSignInEnabled?: boolean }) {
   const router = useRouter();
   const [mode, setMode] = useState<Mode>('code');
   const [email, setEmail] = useState('');
@@ -113,7 +115,7 @@ export function LoginForm() {
 
   async function verifyCode(event: FormEvent) {
     event.preventDefault();
-    if (!isSixDigitCode(code)) {
+    if (!isDealerEmailCode(code)) {
       setError(DEALER_CODE_PROMPT);
       return;
     }
@@ -140,6 +142,7 @@ export function LoginForm() {
 
   async function signInWithPassword(event: FormEvent) {
     event.preventDefault();
+    if (!passwordSignInEnabled) return;
     setPending(true);
     setError(null);
     try {
@@ -164,6 +167,7 @@ export function LoginForm() {
 
   async function sendReset(event?: FormEvent) {
     event?.preventDefault();
+    if (!passwordSignInEnabled) return;
     if (sent && resendIn > 0) return;
     setPending(true);
     setError(null);
@@ -190,7 +194,8 @@ export function LoginForm() {
 
   async function completeReset(event: FormEvent) {
     event.preventDefault();
-    if (!isSixDigitCode(code)) {
+    if (!passwordSignInEnabled) return;
+    if (!isDealerEmailCode(code)) {
       setError(DEALER_CODE_PROMPT);
       return;
     }
@@ -216,9 +221,17 @@ export function LoginForm() {
         setError(dealerPasswordSaveMessage(verifyError.code));
         return;
       }
-      const { error: saveError } = await supabase.auth.updateUser({ password });
-      if (saveError) {
-        setError(dealerPasswordSaveMessage(saveError.code));
+      const saved = await fetch('/api/dealer/v1/auth/password/update', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      if (!saved.ok) {
+        const savedBody = await saved.json().catch(() => null) as { error?: string; message?: string } | null;
+        setError(savedBody?.error === 'weak_password' && savedBody.message
+          ? savedBody.message
+          : dealerPasswordSaveMessage(savedBody?.error));
         return;
       }
       setPassword('');
@@ -253,9 +266,9 @@ export function LoginForm() {
       <form className="g card" style={{ padding: 28, marginTop: 18 }} onSubmit={submit}>
         <div className="h1">Sign in</div>
         <p className="mut" style={{ margin: '6px 0 18px' }}>
-          Use your work email. We’ll email a 6-digit code, or you can sign in
-          with a password. Rooftop members open their inbox. A platform admin
-          with no rooftop opens Global messaging.
+          {passwordSignInEnabled
+            ? 'Use your work email. We’ll email an 8-digit code, or you can sign in with a password. Rooftop members open their inbox. A platform admin with no rooftop opens Global messaging.'
+            : 'Use your work email. We’ll email an 8-digit code. Rooftop members open their inbox. A platform admin with no rooftop opens Global messaging.'}
         </p>
         <label className="lab" htmlFor="work-email">
           Work email
@@ -268,7 +281,7 @@ export function LoginForm() {
           value={email}
           onChange={event => setEmail(event.target.value)}
         />
-        {mode === 'password' ? (
+        {passwordSignInEnabled && mode === 'password' ? (
           <>
             <label className="lab" htmlFor="password">
               Password
@@ -289,13 +302,14 @@ export function LoginForm() {
               {DEALER_CODE_PROMPT}
             </p>
             <label className="lab" htmlFor="otp-code">
-              6-digit code
+              {DEALER_CODE_FIELD_LABEL}
             </label>
             <input
               id="otp-code"
               className="inp"
               inputMode="numeric"
               autoComplete="one-time-code"
+              maxLength={DEALER_OTP_LENGTH}
               value={code}
               onChange={event => setCode(event.target.value)}
             />
@@ -348,18 +362,20 @@ export function LoginForm() {
               ? (sent ? 'Set a new password' : 'Email me a reset code')
               : (sent ? 'Continue' : DEALER_CODE_BUTTON)}
         </button>
-        <p className="mut" style={{ marginTop: 12, textAlign: 'center' }}>
-          {mode === 'code' ? (
-            <button type="button" className="btn2" onClick={() => switchMode('password')}>
-              Sign in with a password
-            </button>
-          ) : (
-            <button type="button" className="btn2" onClick={() => switchMode('code')}>
-              {DEALER_CODE_BUTTON}
-            </button>
-          )}
-        </p>
-        {mode !== 'reset' ? (
+        {passwordSignInEnabled ? (
+          <p className="mut" style={{ marginTop: 12, textAlign: 'center' }}>
+            {mode === 'code' ? (
+              <button type="button" className="btn2" onClick={() => switchMode('password')}>
+                Sign in with a password
+              </button>
+            ) : (
+              <button type="button" className="btn2" onClick={() => switchMode('code')}>
+                {DEALER_CODE_BUTTON}
+              </button>
+            )}
+          </p>
+        ) : null}
+        {passwordSignInEnabled && mode !== 'reset' ? (
           <p className="mut" style={{ marginTop: 8, textAlign: 'center' }}>
             <button type="button" onClick={() => switchMode('reset')} style={{ background: 'none', border: 0, color: 'var(--acc)', cursor: 'pointer' }}>
               Forgot password

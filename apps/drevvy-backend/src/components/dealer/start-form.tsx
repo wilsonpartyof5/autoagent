@@ -11,7 +11,9 @@ import {
   DEALER_CODE_PROMPT,
   DEALER_SIGNUP_OTP_TYPES,
   dealerCodeRequestMessage,
-  isSixDigitCode,
+  DEALER_CODE_FIELD_LABEL,
+  DEALER_OTP_LENGTH,
+  isDealerEmailCode,
   resendWaitSeconds,
 } from '@/lib/dealer/auth-sign-in';
 import { ONBOARDING_MESSAGES, ONBOARDING_REDIRECT } from '@/lib/dealer/onboarding-copy';
@@ -92,7 +94,7 @@ export function StartForm() {
 
   async function verifyCode(event: FormEvent) {
     event.preventDefault();
-    if (!isSixDigitCode(code)) {
+    if (!isDealerEmailCode(code)) {
       setError(DEALER_CODE_PROMPT);
       return;
     }
@@ -145,7 +147,7 @@ export function StartForm() {
         <div className="h1">Open your dealer desk</div>
         <p className="mut" style={{ margin: '6px 0 18px' }}>
           Use a verified work email on your dealership’s website domain. Personal
-          inboxes stay closed. After the 6-digit code, the desk opens at the inbox.
+          inboxes stay closed. After the 8-digit code, the desk opens at the inbox.
         </p>
         <label className="lab" htmlFor="start-email">Work email</label>
         <input
@@ -190,12 +192,13 @@ export function StartForm() {
             <p className="mut" style={{ margin: '12px 0' }}>
               {DEALER_CODE_PROMPT}
             </p>
-            <label className="lab" htmlFor="start-code">6-digit code</label>
+            <label className="lab" htmlFor="start-code">{DEALER_CODE_FIELD_LABEL}</label>
             <input
               id="start-code"
               className="inp"
               inputMode="numeric"
               autoComplete="one-time-code"
+              maxLength={DEALER_OTP_LENGTH}
               value={code}
               onChange={(event) => setCode(event.target.value)}
             />

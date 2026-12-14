@@ -99,7 +99,7 @@ class _LoginScreenState extends State<LoginScreen> {
                       if (_sent) ...[
                         const SizedBox(height: 12),
                         Text(
-                          'No email was sent. Enter any 6-digit code to open the demo inbox.',
+                          'No email was sent. Enter any 8-digit code to open the demo inbox.',
                           style: TextStyle(color: DealerColors.mutedOf(context), height: 1.4),
                         ),
                         const SizedBox(height: 12),
@@ -109,7 +109,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           key: const Key('otp-code'),
                           controller: _code,
                           keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(hintText: '123456'),
+                          decoration: const InputDecoration(hintText: '8-digit code'),
                         ),
                       ],
                       if (_error != null) ...[

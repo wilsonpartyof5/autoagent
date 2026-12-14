@@ -45,3 +45,12 @@ export async function signInDealerWithPassword(email: string, password: string):
   const { error } = await supabase.auth.signInWithPassword({ email, password });
   return { errorCode: codeOf(error) };
 }
+
+/** Saves a password for the signed-in dealer after the server policy check. */
+export async function updateDealerPassword(password: string, nonce: string | null): Promise<DealerAuthSendResult> {
+  const supabase = await createClient();
+  const { data } = await supabase.auth.getUser();
+  if (!data.user) return { errorCode: 'session_missing' };
+  const { error } = await supabase.auth.updateUser(nonce ? { password, nonce } : { password });
+  return { errorCode: codeOf(error) };
+}

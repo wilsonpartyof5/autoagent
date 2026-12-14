@@ -77,7 +77,7 @@ export function marketingAuthCodeScript(): string {
 export const DEALER_MAGIC_LINK_SUBJECT = 'Your Drevvy sign-in code';
 export const DEALER_RECOVERY_SUBJECT = 'Your Drevvy password reset code';
 export const DEALER_REAUTHENTICATION_SUBJECT = 'Your Drevvy verification code';
-export const DEALER_SIGN_IN_CODE_SENTENCE = 'Your Drevvy sign-in code is {{ .Token }}. It expires in 1 hour. If you did not request this, ignore this email.';
+export const DEALER_SIGN_IN_CODE_SENTENCE = 'Your Drevvy 8-digit sign-in code is {{ .Token }}. It expires in 5 minutes. If you did not request this, ignore this email.';
 
 export function dealerOtpType(value: string | null): 'email' | 'magiclink' | null {
   if (value === 'email' || value === 'magiclink') return value;

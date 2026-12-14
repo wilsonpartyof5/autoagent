@@ -3,29 +3,38 @@ import test from 'node:test';
 
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 
-import { DEALER_PASSWORD_REJECTED } from './auth-sign-in';
+import { DEALER_CODE_PROMPT, DEALER_PASSWORD_REJECTED, DEALER_PASSWORD_SAVED_RETRY } from './auth-sign-in';
 import {
   DEALER_AUTH_IP_PER_QUARTER,
   DEALER_CODE_EMAIL_PER_QUARTER,
   dealerAuthLimitWindows,
+  dealerAuthRateLimitMailbox,
+  dealerAuthSameOrigin,
   dealerCodeSendStatus,
   dealerPasswordSignInStatus,
   handleDealerPasswordSignIn,
+  handleDealerPasswordUpdate,
   handleDealerRecoveryCode,
   handleDealerSignInCode,
   type DealerAuthSendResult,
 } from './dealer-auth-http';
 import { ONBOARDING_MESSAGES } from './onboarding-copy';
+import { DEALER_PASSWORD_SIGN_IN_ENV } from './password-sign-in-flag';
 
 const NOW = Date.parse('2026-12-14T18:00:00.000Z');
 const CLOSED: NodeJS.ProcessEnv = { NODE_ENV: 'production', VERCEL_ENV: 'production' };
+const PASSWORD_ON: NodeJS.ProcessEnv = { NODE_ENV: 'test', [DEALER_PASSWORD_SIGN_IN_ENV]: 'enabled' };
+const PASSWORD_ON_CLOSED: NodeJS.ProcessEnv = { ...CLOSED, [DEALER_PASSWORD_SIGN_IN_ENV]: 'enabled' };
 
-function post(path: string, body: unknown, ip = '203.0.113.20'): Request {
+function post(path: string, body: unknown, ip = '203.0.113.20', headers: Record<string, string> = {}): Request {
   return new Request(`https://admin.drevvy.com${path}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
+      origin: 'https://admin.drevvy.com',
+      'sec-fetch-site': 'same-origin',
       'x-forwarded-for': ip,
+      ...headers,
     },
     body: JSON.stringify(body),
   });
@@ -37,6 +46,10 @@ test('auth buckets hash the mailbox and fit the rate-limit key', () => {
   assert.equal(windows.every((window) => window.bucket.length >= 8 && window.bucket.length <= 180), true);
   assert.equal(windows.some((window) => window.bucket.includes('rockhill')), false);
   assert.equal(windows.some((window) => window.bucket.includes('203.0.113.20')), false);
+  assert.equal(dealerAuthRateLimitMailbox('GM+Desk@Rockhill.example'), 'gm@rockhill.example');
+  const tagged = dealerAuthLimitWindows('code', '203.0.113.20', 'gm+desk@rockhill.example');
+  assert.equal(tagged[0].bucket, windows[0].bucket);
+  assert.equal(tagged[0].bucket.includes('+'), false);
 });
 
 test('sign-in code uses shouldCreateUser false and hides a missing account', async () => {
@@ -153,6 +166,7 @@ test('password sign-in returns one generic error and does not echo the password'
   }), {
     nowMs: NOW,
     store,
+    env: PASSWORD_ON,
     signInWithPassword: async () => ({ errorCode: 'invalid_credentials' }),
   });
   const missingText = await missing.text();
@@ -170,6 +184,7 @@ test('password sign-in returns one generic error and does not echo the password'
   }, '203.0.113.51'), {
     nowMs: NOW,
     store,
+    env: PASSWORD_ON,
     signInWithPassword: async (email) => {
       assert.equal(email, 'gm@rockhill.example');
       return { errorCode: null };
@@ -189,6 +204,7 @@ test('recovery mail hides a missing account and a closed limiter does not send',
   }), {
     nowMs: NOW,
     store: new MemoryRateLimitStore(),
+    env: PASSWORD_ON,
     sendRecoveryCode: async () => ({ errorCode: 'otp_disabled' }),
   });
   const hiddenBody = await hidden.json() as { ok?: boolean };
@@ -200,7 +216,7 @@ test('recovery mail hides a missing account and a closed limiter does not send',
     email: 'gm@rockhill.example',
   }, '203.0.113.70'), {
     nowMs: NOW,
-    env: CLOSED,
+    env: PASSWORD_ON_CLOSED,
     sendRecoveryCode: async () => {
       calls += 1;
       return { errorCode: null };
@@ -208,4 +224,217 @@ test('recovery mail hides a missing account and a closed limiter does not send',
   });
   assert.equal(closed.status, 503);
   assert.equal(calls, 0);
+});
+
+test('personal inboxes get a generic response on sign-in, password, and recovery', async () => {
+  let calls = 0;
+  const send = async () => {
+    calls += 1;
+    return { errorCode: null };
+  };
+  const code = await handleDealerSignInCode(post('/api/dealer/v1/auth/code', {
+    email: 'someone@gmail.com',
+    purpose: 'sign-in',
+  }, '203.0.113.80'), {
+    nowMs: NOW,
+    store: new MemoryRateLimitStore(),
+    sendSignInCode: send,
+  });
+  const codeBody = await code.json() as { ok?: boolean; error?: string };
+  assert.equal(code.status, 200);
+  assert.equal(codeBody.ok, true);
+  assert.equal(codeBody.error, undefined);
+
+  const password = await handleDealerPasswordSignIn(post('/api/dealer/v1/auth/password', {
+    email: 'someone@gmail.com',
+    password: 'cabin-quartz-river',
+  }, '203.0.113.81'), {
+    nowMs: NOW,
+    store: new MemoryRateLimitStore(),
+    env: PASSWORD_ON,
+    signInWithPassword: send,
+  });
+  const passwordBody = await password.json() as { message?: string };
+  assert.equal(password.status, 401);
+  assert.equal(passwordBody.message, DEALER_PASSWORD_REJECTED);
+
+  const recovery = await handleDealerRecoveryCode(post('/api/dealer/v1/auth/recovery', {
+    email: 'someone@gmail.com',
+  }, '203.0.113.82'), {
+    nowMs: NOW,
+    store: new MemoryRateLimitStore(),
+    env: PASSWORD_ON,
+    sendRecoveryCode: send,
+  });
+  const recoveryBody = await recovery.json() as { ok?: boolean };
+  assert.equal(recovery.status, 200);
+  assert.equal(recoveryBody.ok, true);
+  assert.equal(calls, 0);
+});
+
+test('a plus tag shares the rate-limit bucket and stays on the auth address', async () => {
+  const store = new MemoryRateLimitStore();
+  const seen: string[] = [];
+  for (let index = 0; index < DEALER_CODE_EMAIL_PER_QUARTER; index += 1) {
+    const response = await handleDealerSignInCode(post('/api/dealer/v1/auth/code', {
+      email: 'gm@rockhill.example',
+    }, '203.0.113.83'), {
+      nowMs: NOW,
+      store,
+      sendSignInCode: async (email) => {
+        seen.push(email);
+        return { errorCode: null };
+      },
+    });
+    assert.equal(response.status, 200);
+  }
+  const tagged = await handleDealerSignInCode(post('/api/dealer/v1/auth/code', {
+    email: 'gm+desk@rockhill.example',
+  }, '203.0.113.83'), {
+    nowMs: NOW,
+    store,
+    sendSignInCode: async (email) => {
+      seen.push(email);
+      return { errorCode: null };
+    },
+  });
+  assert.equal(tagged.status, 429);
+  assert.equal(seen.includes('gm+desk@rockhill.example'), false);
+  assert.equal(seen.every((email) => email === 'gm@rockhill.example'), true);
+});
+
+test('password routes stay closed until the feature flag is enabled', async () => {
+  let calls = 0;
+  const send = async () => {
+    calls += 1;
+    return { errorCode: null };
+  };
+  const password = await handleDealerPasswordSignIn(post('/api/dealer/v1/auth/password', {
+    email: 'gm@rockhill.example',
+    password: 'cabin-quartz-river',
+  }), {
+    nowMs: NOW,
+    store: new MemoryRateLimitStore(),
+    signInWithPassword: send,
+  });
+  assert.equal(password.status, 404);
+  const recovery = await handleDealerRecoveryCode(post('/api/dealer/v1/auth/recovery', {
+    email: 'gm@rockhill.example',
+  }, '203.0.113.84'), {
+    nowMs: NOW,
+    store: new MemoryRateLimitStore(),
+    sendRecoveryCode: send,
+  });
+  assert.equal(recovery.status, 404);
+  const update = await handleDealerPasswordUpdate(post('/api/dealer/v1/auth/password/update', {
+    password: 'cabin-quartz-river',
+  }, '203.0.113.85'), {
+    nowMs: NOW,
+    updatePassword: send,
+  });
+  assert.equal(update.status, 404);
+  assert.equal(calls, 0);
+});
+
+test('password updates reject a short password on the server', async () => {
+  let calls = 0;
+  const short = await handleDealerPasswordUpdate(post('/api/dealer/v1/auth/password/update', {
+    password: 'short',
+    nonce: '12345678',
+  }), {
+    nowMs: NOW,
+    env: PASSWORD_ON,
+    sessionEmail: 'gm@rockhill.example',
+    updatePassword: async () => {
+      calls += 1;
+      return { errorCode: null };
+    },
+  });
+  const shortBody = await short.json() as { message?: string };
+  assert.equal(short.status, 400);
+  assert.equal(shortBody.message, 'Use at least 10 characters.');
+  assert.equal(calls, 0);
+
+  const saved = await handleDealerPasswordUpdate(post('/api/dealer/v1/auth/password/update', {
+    password: 'cabin-quartz-river',
+    nonce: '12345678',
+  }, '203.0.113.86'), {
+    nowMs: NOW,
+    env: PASSWORD_ON,
+    sessionEmail: 'gm@rockhill.example',
+    updatePassword: async (password, nonce) => {
+      calls += 1;
+      assert.equal(password, 'cabin-quartz-river');
+      assert.equal(nonce, '12345678');
+      return { errorCode: null };
+    },
+  });
+  assert.equal(saved.status, 200);
+  assert.equal(calls, 1);
+
+  const mismatch = await handleDealerPasswordUpdate(post('/api/dealer/v1/auth/password/update', {
+    password: 'cabin-quartz-river',
+    nonce: '12',
+  }, '203.0.113.87'), {
+    nowMs: NOW,
+    env: PASSWORD_ON,
+    updatePassword: async () => {
+      calls += 1;
+      return { errorCode: null };
+    },
+  });
+  const mismatchBody = await mismatch.json() as { message?: string };
+  assert.equal(mismatch.status, 400);
+  assert.equal(mismatchBody.message, DEALER_CODE_PROMPT);
+  assert.equal(calls, 1);
+});
+
+test('auth posts from another site are refused and responses can share a minimum time', async () => {
+  assert.equal(dealerAuthSameOrigin(post('/api/dealer/v1/auth/code', { email: 'gm@rockhill.example' })), true);
+  const cross = post('/api/dealer/v1/auth/code', { email: 'gm@rockhill.example' }, '203.0.113.88', {
+    origin: 'https://evil.example',
+    'sec-fetch-site': 'cross-site',
+  });
+  assert.equal(dealerAuthSameOrigin(cross), false);
+  let calls = 0;
+  const waits: number[] = [];
+  const refused = await handleDealerSignInCode(cross, {
+    nowMs: NOW,
+    store: new MemoryRateLimitStore(),
+    minResponseMs: 50,
+    sleep: async (ms) => {
+      waits.push(ms);
+    },
+    sendSignInCode: async () => {
+      calls += 1;
+      return { errorCode: null };
+    },
+  });
+  assert.equal(refused.status, 403);
+  assert.equal(calls, 0);
+  assert.equal(waits.length, 1);
+  assert.equal(waits[0] <= 50 && waits[0] > 0, true);
+
+  const accepted = await handleDealerSignInCode(post('/api/dealer/v1/auth/code', {
+    email: 'gm@rockhill.example',
+  }, '203.0.113.89'), {
+    nowMs: NOW,
+    store: new MemoryRateLimitStore(),
+    minResponseMs: 50,
+    sleep: async (ms) => {
+      waits.push(ms);
+    },
+    sendSignInCode: async () => ({ errorCode: 'user_not_found' }),
+  });
+  assert.equal(accepted.status, 200);
+  assert.equal(waits.length, 2);
+  const provider = await handleDealerPasswordUpdate(post('/api/dealer/v1/auth/password/update', {
+    password: 'cabin-quartz-river',
+  }, '203.0.113.90'), {
+    nowMs: NOW,
+    env: PASSWORD_ON,
+    updatePassword: async () => ({ errorCode: 'otp_expired' }),
+  });
+  const providerBody = await provider.json() as { message?: string };
+  assert.equal(providerBody.message, DEALER_PASSWORD_SAVED_RETRY);
 });
