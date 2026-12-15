@@ -6,6 +6,9 @@ export const DEALER_CODE_RESEND_SECONDS = 60;
 export const DEALER_CODE_BUTTON = 'Email me a code';
 export const DEALER_CODE_FIELD_LABEL = '8-digit code';
 export const DEALER_CODE_PROMPT = 'Enter the 8-digit code we emailed you.';
+export const DEALER_HELP_EMAIL = 'dustin@drevvy.com';
+export const DEALER_DEALERSHIP_NOT_FOUND = "We couldn't find your dealership.";
+export const DEALER_ACCESS_HELP = 'Ask your GM or owner for an invite, or set up your dealer desk. Need help? Email dustin@drevvy.com.';
 export const DEALER_PASSWORD_REJECTED = 'Email or password is incorrect.';
 export const DEALER_AUTH_LIMITED = 'Too many attempts. Try again later.';
 export const DEALER_CODE_UNAVAILABLE = 'Drevvy could not email a sign-in code. Try again shortly.';
@@ -55,6 +58,7 @@ export function dealerPasswordSaveMessage(errorCode: string | null | undefined):
 
 export function dealerCodeRequestMessage(status: number, errorCode: unknown, workEmailMessage: string): string {
   if (errorCode === 'work_email') return workEmailMessage;
+  if (errorCode === 'dealership_not_found') return `${DEALER_DEALERSHIP_NOT_FOUND} ${DEALER_ACCESS_HELP}`;
   if (errorCode === 'invalid_email') return 'Enter a work email.';
   if (status === 429) return DEALER_AUTH_LIMITED;
   return DEALER_CODE_UNAVAILABLE;

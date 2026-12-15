@@ -9,15 +9,18 @@ import type { RateLimitStore } from '@/lib/public-discover/rate-limit';
 import { DurableRateLimitUnavailable, takeDurableLimits, type DurableWindow } from '@/lib/shopper/durable-rate-limit';
 
 import {
+  DEALER_ACCESS_HELP,
   DEALER_AUTH_LIMITED,
   DEALER_CODE_PROMPT,
   DEALER_CODE_UNAVAILABLE,
+  DEALER_DEALERSHIP_NOT_FOUND,
   DEALER_PASSWORD_REJECTED,
   DEALER_PASSWORD_SAVED_RETRY,
   DEALER_PASSWORD_WEAK,
   DEALER_SIGN_IN_UNAVAILABLE,
   isDealerEmailCode,
 } from './auth-sign-in';
+import type { DealerSignInEligibility } from './sign-in-eligibility';
 import { ONBOARDING_MESSAGES } from './onboarding-copy';
 import { dealerPasswordProblem } from './password-policy';
 import { dealerPasswordSignInEnabled } from './password-sign-in-flag';
@@ -57,6 +60,11 @@ export type DealerAuthDeps = {
   minResponseMs?: number;
   sleep?: (ms: number) => Promise<void>;
   sendSignInCode?: (email: string, createUser: boolean) => Promise<DealerAuthSendResult>;
+  /**
+   * Sign-in only. Signup still creates a work-email account.
+   * Omit in tests that are not covering the membership gate.
+   */
+  lookupSignInEligibility?: (email: string) => Promise<DealerSignInEligibility>;
   signInWithPassword?: (email: string, password: string) => Promise<DealerAuthSendResult>;
   sendRecoveryCode?: (email: string) => Promise<DealerAuthSendResult>;
   updatePassword?: (password: string, nonce: string | null) => Promise<DealerAuthSendResult>;
@@ -249,6 +257,16 @@ function passwordClosed(): NextResponse {
   return json({ error: 'not_found' }, 404);
 }
 
+/** One body for a free inbox and for a work email with no rooftop. */
+function dealershipNotFound(): NextResponse {
+  return json({
+    ok: false,
+    error: 'dealership_not_found',
+    message: DEALER_DEALERSHIP_NOT_FOUND,
+    help: DEALER_ACCESS_HELP,
+  }, 404);
+}
+
 export async function handleDealerSignInCode(request: Request, deps: DealerAuthDeps): Promise<NextResponse> {
   return respond(request, deps, async () => {
     let body: unknown;
@@ -262,11 +280,23 @@ export async function handleDealerSignInCode(request: Request, deps: DealerAuthD
     const purpose = purposeFrom(body);
     const limited = await limit('code', request, email, deps);
     if (limited) return limited;
-    if (isBlockedPersonalEmail(email)) {
-      if (purpose === 'signup') {
-        return json({ error: 'work_email', message: ONBOARDING_MESSAGES.workEmail }, 400);
+    if (purpose === 'signup' && isBlockedPersonalEmail(email)) {
+      return json({ error: 'work_email', message: ONBOARDING_MESSAGES.workEmail }, 400);
+    }
+    if (purpose === 'sign-in') {
+      if (isBlockedPersonalEmail(email)) return dealershipNotFound();
+      if (deps.lookupSignInEligibility) {
+        let eligibility: DealerSignInEligibility;
+        try {
+          eligibility = await deps.lookupSignInEligibility(email);
+        } catch {
+          eligibility = 'lookup_failed';
+        }
+        if (eligibility === 'lookup_failed') {
+          return json({ error: 'unavailable', message: DEALER_SIGN_IN_UNAVAILABLE }, 503);
+        }
+        if (eligibility !== 'eligible') return dealershipNotFound();
       }
-      return json({ ok: true }, 200);
     }
     if (!deps.sendSignInCode) return json({ error: 'unavailable', message: DEALER_CODE_UNAVAILABLE }, 503);
     let result: DealerAuthSendResult;
@@ -274,6 +304,10 @@ export async function handleDealerSignInCode(request: Request, deps: DealerAuthD
       result = await deps.sendSignInCode(email, purpose === 'signup');
     } catch {
       return json({ error: 'unavailable', message: DEALER_CODE_UNAVAILABLE }, 503);
+    }
+    if (purpose === 'sign-in' && result.errorCode === 'user_not_found') return dealershipNotFound();
+    if (purpose === 'sign-in' && result.errorCode && SILENT_SEND_CODES.has(result.errorCode)) {
+      return codeFailure(503);
     }
     const status = dealerCodeSendStatus(purpose, result.errorCode);
     if (status !== 200) return codeFailure(status);

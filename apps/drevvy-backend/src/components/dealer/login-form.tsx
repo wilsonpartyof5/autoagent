@@ -10,6 +10,7 @@ import {
   DEALER_CODE_FIELD_LABEL,
   DEALER_CODE_MISMATCH,
   DEALER_CODE_PROMPT,
+  DEALER_HELP_EMAIL,
   DEALER_OTP_LENGTH,
   DEALER_PASSWORD_REJECTED,
   DEALER_PASSWORD_SAVED_RETRY,
@@ -44,6 +45,7 @@ export function LoginForm({ passwordSignInEnabled = false }: { passwordSignInEna
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [dealershipMissing, setDealershipMissing] = useState(false);
 
   useEffect(() => {
     const flag = new URLSearchParams(window.location.search).get('error');
@@ -70,6 +72,7 @@ export function LoginForm({ passwordSignInEnabled = false }: { passwordSignInEna
     setPassword('');
     setNextPassword('');
     setError(null);
+    setDealershipMissing(false);
   }
 
   async function openDesk() {
@@ -92,6 +95,7 @@ export function LoginForm({ passwordSignInEnabled = false }: { passwordSignInEna
     if (sent && resendIn > 0) return;
     setPending(true);
     setError(null);
+    setDealershipMissing(false);
     try {
       const response = await fetch('/api/dealer/v1/auth/code', {
         method: 'POST',
@@ -100,7 +104,10 @@ export function LoginForm({ passwordSignInEnabled = false }: { passwordSignInEna
         body: JSON.stringify({ email: email.trim(), purpose: 'sign-in' }),
       });
       if (!response.ok) {
-        setError(dealerCodeRequestMessage(response.status, await readErrorCode(response), ONBOARDING_MESSAGES.workEmail));
+        const errorCode = await readErrorCode(response);
+        setDealershipMissing(errorCode === 'dealership_not_found');
+        setSent(false);
+        setError(dealerCodeRequestMessage(response.status, errorCode, ONBOARDING_MESSAGES.workEmail));
         return;
       }
       setSent(true);
@@ -264,11 +271,11 @@ export function LoginForm({ passwordSignInEnabled = false }: { passwordSignInEna
         <ThemeToggle />
       </div>
       <form className="g card" style={{ padding: 28, marginTop: 18 }} onSubmit={submit}>
-        <div className="h1">Sign in</div>
+        <div className="h1">Sign in to your dealer desk</div>
         <p className="mut" style={{ margin: '6px 0 18px' }}>
           {passwordSignInEnabled
-            ? 'Use your work email. We’ll email an 8-digit code, or you can sign in with a password. Rooftop members open their inbox. A platform admin with no rooftop opens Global messaging.'
-            : 'Use your work email. We’ll email an 8-digit code. Rooftop members open their inbox. A platform admin with no rooftop opens Global messaging.'}
+            ? 'Use the work email for your dealership. We’ll email an 8-digit code, or you can sign in with a password.'
+            : 'Use the work email for your dealership. We’ll email an 8-digit code. Enter it here. There is no password.'}
         </p>
         <label className="lab" htmlFor="work-email">
           Work email
@@ -355,6 +362,13 @@ export function LoginForm({ passwordSignInEnabled = false }: { passwordSignInEna
             {error}
           </p>
         ) : null}
+        {dealershipMissing ? (
+          <p className="mut" style={{ marginTop: 8 }}>
+            <Link href="/dealer/start" style={{ color: 'var(--acc)' }}>
+              Set up your dealer desk
+            </Link>
+          </p>
+        ) : null}
         <button type="submit" className="btn" style={{ width: '100%', marginTop: 8 }} disabled={pending}>
           {mode === 'password'
             ? 'Sign in'
@@ -383,10 +397,16 @@ export function LoginForm({ passwordSignInEnabled = false }: { passwordSignInEna
           </p>
         ) : null}
         <p className="mut" style={{ marginTop: 12, textAlign: 'center' }}>
-          New rooftop?{' '}
+          New dealership?{' '}
           <Link href="/dealer/start" style={{ color: 'var(--acc)' }}>
             Set up your dealer desk
           </Link>
+        </p>
+        <p className="mut" style={{ marginTop: 8, textAlign: 'center' }}>
+          Need help?{' '}
+          <a href={`mailto:${DEALER_HELP_EMAIL}`} style={{ color: 'var(--acc)' }}>
+            {DEALER_HELP_EMAIL}
+          </a>
         </p>
         <p className="mut" style={{ marginTop: 8, textAlign: 'center' }}>
           Have an invite?{' '}

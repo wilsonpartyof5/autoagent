@@ -8,7 +8,7 @@ This is not the old SwiftUI dealer app, and it is not the deleted “dealers pay
 
 Bottom tabs: **Inbox**, **Analytics**, **Settings**. The bar is dark. A conversation opens full screen, with reply templates and the composer pinned under the thread. Outgoing bubbles and the numbers-card rule use the Halo gradient. The list does not stay beside the thread.
 
-- **Sign in.** Work email, then any 8-digit code. Nothing is emailed or checked.
+- **Sign in.** Debug builds still open a local demo inbox after any 6-digit code. Nothing is emailed. Release builds fail closed: any code leaves the dealer signed out. Live sign-in is the web desk at `/dealer/login`.
 - **Inbox.** Filters: Needs reply, All open, Closed. Each row is Buyer via Drevvy, a short reference such as #A7F2, a year/make/model/trim, a stock number, a stage, the advertised price, a snippet, and a timer.
 - **Conversation.** The thread opens with a templated Get Best Price message, then freeform chat. Reply templates fill the composer. **Share numbers** posts an informational card. It is not a binding offer. Chat stays inside Drevvy. There is no text, email, or call.
 - **Analytics.** Reply rate, median first-reply time, conversations started, conversations closed, numbers shared. Ranges: 7, 30, and 90 days. The figures are samples.

@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  DEALER_ACCESS_HELP,
   DEALER_CODE_BUTTON,
   DEALER_CODE_PROMPT,
+  DEALER_DEALERSHIP_NOT_FOUND,
+  DEALER_HELP_EMAIL,
   DEALER_PASSWORD_REJECTED,
   DEALER_PASSWORD_WEAK,
   dealerCodeRequestMessage,
@@ -50,6 +53,12 @@ test('code and password failures stay generic', () => {
     ONBOARDING_MESSAGES.workEmail,
   );
   assert.equal(dealerCodeRequestMessage(503, 'user_not_found', ONBOARDING_MESSAGES.workEmail).includes('not found'), false);
+  assert.equal(
+    dealerCodeRequestMessage(404, 'dealership_not_found', ONBOARDING_MESSAGES.workEmail),
+    `${DEALER_DEALERSHIP_NOT_FOUND} ${DEALER_ACCESS_HELP}`,
+  );
+  assert.equal(DEALER_HELP_EMAIL, 'dustin@drevvy.com');
+  assert.equal(DEALER_ACCESS_HELP.includes(DEALER_HELP_EMAIL), true);
   assert.equal(dealerPasswordRequestMessage(401), DEALER_PASSWORD_REJECTED);
   assert.equal(dealerPasswordRequestMessage(500), 'Drevvy could not sign you in. Try again shortly.');
   assert.equal(dealerPasswordSaveMessage('weak_password'), DEALER_PASSWORD_WEAK);
