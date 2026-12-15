@@ -49,6 +49,7 @@ class MemoryOnboardingRepository implements OnboardingRepository {
   aliases: OnboardingAlias[] = [];
   events: EventRow[] = [];
   verifications: Array<{ userId: string; status: string; method: string; emailDomain: string }> = [];
+  joinRequests: Array<{ userId: string; dealershipId: string; emailDomain: string }> = [];
   private seq = 1;
   private claimTails = new Map<string, Promise<void>>();
 
@@ -253,6 +254,13 @@ class MemoryOnboardingRepository implements OnboardingRepository {
       emailDomain: input.emailDomain,
     });
     return decision.status;
+  }
+
+  async requestJoin(input: { userId: string; dealershipId: string; emailDomain: string }) {
+    const existing = this.members.some((row) => row.userId === input.userId && row.dealershipId === input.dealershipId);
+    if (existing) return 'unavailable' as const;
+    this.joinRequests.push(input);
+    return 'requested' as const;
   }
 }
 
@@ -614,13 +622,14 @@ test('any existing membership blocks a second self-serve claimant', async () => 
       repo,
       ip: `203.0.113.${70 + ['owner', 'gm', 'gsm', 'salesperson', 'internet_rep'].indexOf(role)}`,
     });
-    assert.equal(response.status, 403, role);
+    assert.equal(response.status, 200, role);
     assert.equal(response.headers.get('cache-control'), 'private, no-store');
-    assert.equal(json.error, 'claimed');
-    assert.equal(json.message, ONBOARDING_MESSAGES.claimed);
+    assert.equal(json.join, 'requested');
+    assert.equal(json.verification, 'pending');
     assert.equal(JSON.stringify(json).includes('owner-1'), false);
     assert.equal(JSON.stringify(json).includes('@'), false);
     assert.equal(repo.members.some((row) => row.userId === `new-${role}`), false);
+    assert.equal(repo.joinRequests.some((row) => row.userId === `new-${role}`), true);
   }
 });
 
@@ -659,8 +668,8 @@ test('a salesperson or gsm membership is not promoted and blocks self-serve take
       repo,
       ip: `198.51.100.${80 + index}`,
     });
-    assert.equal(other.response.status, 403, role);
-    assert.equal(other.json.error, 'claimed');
+    assert.equal(other.response.status, 200, role);
+    assert.equal(other.json.join, 'requested');
     assert.equal(repo.members.some((row) => row.userId === 'new-gm'), false);
     assert.equal(repo.dealerships.length, 1);
   }
@@ -684,13 +693,13 @@ test('two concurrent first claims produce one owner and one already-claimed resp
     }),
   ]);
   const statuses = [first.response.status, second.response.status].sort((left, right) => left - right);
-  assert.deepEqual(statuses, [200, 403]);
-  const denied = first.response.status === 403 ? first : second;
-  assert.equal(denied.json.error, 'claimed');
-  assert.equal(denied.json.message, ONBOARDING_MESSAGES.claimed);
+  assert.deepEqual(statuses, [200, 200]);
+  const waiting = first.json.join === 'requested' ? first : second;
+  assert.equal(waiting.json.join, 'requested');
   assert.equal(repo.dealerships.length, 1);
   assert.equal(repo.members.filter((row) => row.role === 'owner').length, 1);
   assert.equal(repo.members.length, 1);
+  assert.equal(repo.joinRequests.length, 1);
 });
 
 test('a shared-platform host cannot be claimed from the platform mailbox', async () => {

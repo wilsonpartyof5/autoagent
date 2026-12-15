@@ -131,6 +131,11 @@ export type OnboardingRepository = {
     emailDomain: string;
     matchedDealershipId: string | null;
   }): Promise<'pending' | 'verified' | 'rejected' | 'unavailable'>;
+  requestJoin(input: {
+    userId: string;
+    dealershipId: string;
+    emailDomain: string;
+  }): Promise<'requested' | 'unavailable'>;
 };
 
 export type VerifiedOnboardingUser = {
@@ -157,12 +162,13 @@ type OnboardingFailure = {
 type OnboardingSuccess = {
   ok: true;
   status: 200;
-  redirectTo: typeof ONBOARDING_REDIRECT | '/dealer/welcome';
+  redirectTo: typeof ONBOARDING_REDIRECT | '/dealer/welcome' | '/dealer/join';
   dealershipId: string | null;
   onboardSource: 'self_serve' | 'qa' | null;
   isQa: boolean;
   role: typeof SELF_SERVE_CLAIMANT_ROLE | null;
   verification: 'verified' | 'pending' | 'rejected';
+  join?: 'requested';
 };
 
 export type OnboardingOutcome = OnboardingSuccess | OnboardingFailure;
@@ -212,6 +218,7 @@ export function publicOnboardingBody(outcome: OnboardingOutcome): Record<string,
     isQa: outcome.isQa,
     role: outcome.role,
     verification: outcome.verification,
+    join: outcome.join ?? null,
   };
 }
 
@@ -398,7 +405,7 @@ async function claimLiveDealership(
     match: emailMatchesRoot ? 'website' : 'alias',
     dealershipId,
   });
-  if (!claimed.ok) return fail(403, 'claimed', ONBOARDING_MESSAGES.claimed);
+  if (!claimed.ok) return joinOrClaimed(repository, input, root);
   const signup = verificationForSignup(emailMatchesRoot ? 'website' : 'alias', input.emailDomain);
   const recorded = await repository.recordVerification({
     userId: input.userId,
@@ -412,6 +419,40 @@ async function claimLiveDealership(
   }
   const verification = recorded === 'verified' ? 'verified' : recorded === 'rejected' ? 'rejected' : 'pending';
   return success(claimed.dealershipId, 'self_serve', false, verification);
+}
+
+async function joinOrClaimed(
+  repository: OnboardingRepository,
+  input: { userId: string; emailDomain: string; website: { canonicalUrl: string } },
+  root: string,
+): Promise<OnboardingOutcome> {
+  const again = (await repository.findWebsiteCandidates(root, input.website.canonicalUrl))
+    .filter((row) => websiteRoot(row) === root && !row.isQa && row.onboardSource !== 'qa');
+  const target = again[0];
+  if (!target) return fail(403, 'claimed', ONBOARDING_MESSAGES.claimed);
+  const members = await repository.memberships(target.id);
+  if (members.some((member) => member.userId === input.userId)) {
+    return fail(403, 'claimed', ONBOARDING_MESSAGES.claimed);
+  }
+  const requested = await repository.requestJoin({
+    userId: input.userId,
+    dealershipId: target.id,
+    emailDomain: input.emailDomain,
+  });
+  if (requested !== 'requested') {
+    return fail(503, 'verification_unavailable', 'Asking to join is not available yet. Try again after it is turned on.');
+  }
+  return {
+    ok: true,
+    status: 200,
+    redirectTo: '/dealer/join',
+    dealershipId: null,
+    onboardSource: null,
+    isQa: false,
+    role: null,
+    verification: 'pending',
+    join: 'requested',
+  };
 }
 
 async function aliasAuthorizedDealerships(

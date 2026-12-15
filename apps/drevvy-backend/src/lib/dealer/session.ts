@@ -16,6 +16,7 @@ import {
   isDemoDeskAllowed,
   openDemoDealerSession,
 } from './demo-session';
+import { userHasOpenInvite } from './team-invites-store';
 import { type VerificationState } from './verification';
 import { readDealerVerification } from './verification-store';
 import {
@@ -275,6 +276,7 @@ export type DealerAuthOptions = BearerAuthOptions & {
   memberships?: (userId: string) => Promise<DealerRooftop[]>;
   platformAdmin?: (userId: string) => Promise<boolean>;
   verification?: (userId: string) => Promise<VerificationState>;
+  openInvite?: (email: string | null | undefined) => Promise<boolean>;
 };
 
 type DealerUser = Pick<User, 'id' | 'email'>;
@@ -383,13 +385,24 @@ async function resolveLiveDealer(
     } catch {
       verification = 'unavailable';
     }
-    const waiting = dealerDeskWithoutRooftop(verification);
+    let waiting = dealerDeskWithoutRooftop(verification);
+    let invited = false;
+    if (!waiting && access.rooftops.length === 0 && !access.platformAdmin) {
+      try {
+        invited = await (options.openInvite ?? userHasOpenInvite)(user.email);
+      } catch {
+        invited = false;
+      }
+      if (invited) waiting = true;
+    }
     if (access.rooftops.length === 0 && !access.platformAdmin && !waiting) {
       return { user, session: null };
     }
     const session = sessionFromUser(user, access.rooftops, access.platformAdmin);
     if (verification === 'pending' || verification === 'verified' || verification === 'rejected') {
       session.verificationStatus = verification;
+    } else if (invited) {
+      session.verificationStatus = 'pending';
     }
     return { user, session };
   } catch (error) {

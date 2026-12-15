@@ -27,7 +27,7 @@ Narrow web and the Flutter app: **Inbox** is the list. **Lead detail** is full s
 | Route | Screen |
 | --- | --- |
 | `/dealer/login` | Work email. Supabase emails an 8-digit code when that email is on a rooftop, is a platform admin, or already has a dealership verification row. A free inbox (Gmail and the other blocked domains) or any other email with none of those gets the same “We couldn’t find your dealership” message, with a path to set up a desk and `dustin@drevvy.com`. Nothing is emailed in those cases, and the code screen does not open. Password sign-in stays hidden until `DREVVY_DEALER_PASSWORD_SIGN_IN=enabled`. |
-| `/dealer/invite/:token` | Accept invite. |
+| `/dealer/invite/:token` | Accept a copied invite link after signing in with that work email. `/dealer/invite/demo` is closed. |
 | `/dealer/verify` | Verify work email. |
 | `/dealer/onboarding/org` | Dealer group. |
 | `/dealer/onboarding/rooftops` | Add rooftops. |
@@ -40,7 +40,7 @@ Narrow web and the Flutter app: **Inbox** is the list. **Lead detail** is full s
 | `/dealer/leads/:id` | Same split on desktop. On a narrow window the thread and composer fill the screen. |
 | `/dealer/analytics` | Live reply rate, median first reply, started, closed, and itemized OTD shares for 7, 30, and 90 days. |
 | `/dealer/review` | Platform-admin list of pending dealerships. Keyset pages. Mark the video call, then approve. Approve without the call needs an override note. |
-| `/dealer/team` | Owner/GM team invites. Preview-gated demo roster. |
+| `/dealer/team` | Owner/GM creates a copyable invite link. Same-domain join requests are approved or denied here. Nothing is emailed. |
 | `/dealer/rooftops` | Preview-gated demo cards. Live rooftops come from the Owner/GM switcher. |
 | `/dealer/roles` | Salesperson / BDC / Sales Manager / Owner/GM. Preview-gated. |
 | `/dealer/billing` | Owner/GM $300 close fee. Charges from `dealer_close_fees`. Payment method still a stub. |

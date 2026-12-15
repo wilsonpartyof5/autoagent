@@ -1,6 +1,5 @@
-import { DEALER_ROLES } from '@/lib/dealer/demo-org';
+import { TeamInvites } from '@/components/dealer/team-invites';
 import {
-  demoInviteRooftops,
   deskMode,
   teamMembers,
   type DeskAccount,
@@ -18,49 +17,18 @@ function TeamView({ session }: { session: DeskAccount }) {
   const mode = deskMode(session);
   const people = teamMembers(session);
   if (mode === 'live') {
+    const manageable = (session?.rooftops ?? []).filter((rooftop) => rooftop.role === 'owner' || rooftop.role === 'gm');
     return (
       <div className="row" style={{ gridTemplateColumns: '1fr' }}>
-        <div className="g card">
-          <div className="t">Team</div>
-          <p className="mut">
-            Team invites coming soon. This list is the signed-in account only.
-          </p>
-        </div>
+        <TeamInvites rooftops={manageable} />
         <TeamTable people={people} />
       </div>
     );
   }
 
-  const inviteRooftops = demoInviteRooftops();
   return (
     <div className="row" style={{ gridTemplateColumns: '1fr' }}>
-      <p className="mut">Demo preview. Sample staff for the invite walkthrough, not this account.</p>
-      <div className="g card invite-grid">
-        <div>
-          <div className="lab">Work email</div>
-          <input className="inp" placeholder="name@dealership.example" />
-        </div>
-        <div>
-          <div className="lab">Role</div>
-          <select className="inp" defaultValue="Salesperson">
-            {DEALER_ROLES.map(role => (
-              <option key={role.id}>{role.label}</option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <div className="lab">Rooftop access</div>
-          <div>
-            {inviteRooftops.map((rooftop, index) => (
-              <span key={rooftop.id} className={`cp${index === 0 ? ' p' : ''}`}>
-                {rooftop.name}
-                {index === 0 ? ' ✓' : ''}
-              </span>
-            ))}
-          </div>
-        </div>
-        <span className="btn">Send invite</span>
-      </div>
+      <p className="mut">Demo preview. Sample staff, not this account. A live desk copies an invite link and does not send email.</p>
       <TeamTable people={people} />
     </div>
   );

@@ -32,6 +32,12 @@ export default async function DealerWelcomePage() {
           </p>
         )}
         <p className="mut" style={{ marginTop: 16 }}>
+          <Link href="/dealer/invites" style={{ color: 'var(--acc)' }}>Open an invite</Link>
+          {' '}from your team, or{' '}
+          <Link href="/dealer/join" style={{ color: 'var(--acc)' }}>ask to join</Link>
+          {' '}if your work email matches the store’s website.
+        </p>
+        <p className="mut" style={{ marginTop: 16 }}>
           Need help?{' '}
           <a href={`mailto:${DEALER_HELP_EMAIL}`} style={{ color: 'var(--acc)' }}>
             {DEALER_HELP_EMAIL}

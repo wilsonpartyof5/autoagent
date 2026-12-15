@@ -103,6 +103,18 @@ export function createDealerSignInDirectory(admin: ProfileQuery): DealerSignInDi
             hasVerification = status === 'pending' || status === 'rejected' || status === 'verified';
           }
         }
+        if (!hasMembership && platformRole !== 'platform_admin' && !hasVerification) {
+          const invites = await admin
+            .from('dealer_invites')
+            .select('id')
+            .ilike('email', literalIlike(email))
+            .limit(1);
+          if (invites.error) {
+            if (!missingVerificationRelation(invites.error.message)) throw new Error('invite_lookup_failed');
+          } else if (Array.isArray(invites.data) && invites.data.length > 0) {
+            hasVerification = true;
+          }
+        }
         matches.push({
           id: record.id,
           platformRole,
