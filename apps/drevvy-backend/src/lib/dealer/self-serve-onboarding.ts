@@ -123,6 +123,13 @@ export type OnboardingRepository = {
     ipHash: string | null;
     metadata: Record<string, string | boolean>;
   }): Promise<void>;
+  recordVerification(input: {
+    userId: string;
+    status: 'pending' | 'verified';
+    method: 'domain_match' | 'alias_match' | 'qa' | 'unmatched';
+    emailDomain: string;
+    matchedDealershipId: string | null;
+  }): Promise<'recorded' | 'unavailable'>;
 };
 
 export type VerifiedOnboardingUser = {
@@ -149,11 +156,12 @@ type OnboardingFailure = {
 type OnboardingSuccess = {
   ok: true;
   status: 200;
-  redirectTo: typeof ONBOARDING_REDIRECT;
-  dealershipId: string;
-  onboardSource: 'self_serve' | 'qa';
+  redirectTo: typeof ONBOARDING_REDIRECT | '/dealer/welcome';
+  dealershipId: string | null;
+  onboardSource: 'self_serve' | 'qa' | null;
   isQa: boolean;
-  role: typeof SELF_SERVE_CLAIMANT_ROLE;
+  role: typeof SELF_SERVE_CLAIMANT_ROLE | null;
+  verification: 'verified' | 'pending';
 };
 
 export type OnboardingOutcome = OnboardingSuccess | OnboardingFailure;
@@ -202,6 +210,7 @@ export function publicOnboardingBody(outcome: OnboardingOutcome): Record<string,
     onboardSource: outcome.onboardSource,
     isQa: outcome.isQa,
     role: outcome.role,
+    verification: outcome.verification,
   };
 }
 
@@ -318,7 +327,14 @@ async function joinQaDealership(
     ipHash,
     metadata: { onboard_source: 'qa', is_qa: true, match: 'qa' },
   });
-  return success(dealership.id, 'qa', true);
+  await repository.recordVerification({
+    userId,
+    status: 'verified',
+    method: 'qa',
+    emailDomain: 'qa.drevvy.com',
+    matchedDealershipId: dealership.id,
+  });
+  return success(dealership.id, 'qa', true, 'verified');
 }
 
 async function claimLiveDealership(
@@ -340,7 +356,17 @@ async function claimLiveDealership(
     ? websiteMatches
     : await aliasAuthorizedDealerships(repository, input.emailDomain, root, input.nowMs);
   if (!emailMatchesRoot && matches.length === 0) {
-    return fail(400, 'domain_mismatch', ONBOARDING_MESSAGES.domain);
+    const recorded = await repository.recordVerification({
+      userId: input.userId,
+      status: 'pending',
+      method: 'unmatched',
+      emailDomain: input.emailDomain,
+      matchedDealershipId: null,
+    });
+    if (recorded !== 'recorded') {
+      return fail(503, 'verification_unavailable', 'Dealer verification is not available yet. Try again after it is turned on.');
+    }
+    return pendingWelcome();
   }
   const memberships = new Map<string, OnboardingMembership[]>();
   for (const row of matches) {
@@ -368,7 +394,14 @@ async function claimLiveDealership(
     dealershipId,
   });
   if (!claimed.ok) return fail(403, 'claimed', ONBOARDING_MESSAGES.claimed);
-  return success(claimed.dealershipId, 'self_serve', false);
+  await repository.recordVerification({
+    userId: input.userId,
+    status: 'verified',
+    method: emailMatchesRoot ? 'domain_match' : 'alias_match',
+    emailDomain: input.emailDomain,
+    matchedDealershipId: claimed.dealershipId,
+  });
+  return success(claimed.dealershipId, 'self_serve', false, 'verified');
 }
 
 async function aliasAuthorizedDealerships(
@@ -409,15 +442,30 @@ function success(
   dealershipId: string,
   onboardSource: 'self_serve' | 'qa',
   isQa: boolean,
+  verification: 'verified' | 'pending',
 ): OnboardingSuccess {
   return {
     ok: true,
     status: 200,
-    redirectTo: ONBOARDING_REDIRECT,
+    redirectTo: verification === 'pending' ? '/dealer/welcome' : ONBOARDING_REDIRECT,
     dealershipId,
     onboardSource,
     isQa,
     role: SELF_SERVE_CLAIMANT_ROLE,
+    verification,
+  };
+}
+
+function pendingWelcome(): OnboardingSuccess {
+  return {
+    ok: true,
+    status: 200,
+    redirectTo: '/dealer/welcome',
+    dealershipId: null,
+    onboardSource: null,
+    isQa: false,
+    role: null,
+    verification: 'pending',
   };
 }
 

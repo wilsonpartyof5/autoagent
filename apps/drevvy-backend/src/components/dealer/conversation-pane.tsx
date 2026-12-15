@@ -31,6 +31,8 @@ const ERROR_COPY: Record<DealerDemoError, string> = {
   invalid_price: 'Enter a price in dollars, at least $1.',
   conversation_closed: 'Closed conversations stay closed.',
   forbidden: 'Only an Owner/GM on this rooftop can do that.',
+  verification_required: 'Book a quick video call to get verified, then you can message shoppers.',
+  verification_unavailable: 'Messaging is paused until dealership verification is available.',
 };
 
 export function ConversationPane({

@@ -19,6 +19,8 @@ const rail = [
 ];
 
 const globalItem = { href: '/dealer/global', label: 'Global messaging', icon: '☰' };
+const reviewItem = { href: '/dealer/review', label: 'Verify dealerships', icon: '✓' };
+const reviewPill = { href: '/dealer/review', label: 'Verify' };
 
 const pills = [
   { href: '/dealer/inbox', label: 'Inbox' },
@@ -44,6 +46,12 @@ function activeHref(pathname: string, href: string): boolean {
 }
 
 function pageMeta(pathname: string, rooftopLabel: string): { crumb: string; title: string } {
+  if (pathname.startsWith('/dealer/review')) {
+    return { crumb: 'Platform admin', title: 'Verify dealerships' };
+  }
+  if (pathname.startsWith('/dealer/welcome')) {
+    return { crumb: 'Dealer', title: 'Get verified' };
+  }
   if (pathname.startsWith('/dealer/global')) {
     const detail = pathname !== '/dealer/global';
     return { crumb: 'Platform admin', title: detail ? 'Conversation' : 'Global messaging' };
@@ -89,14 +97,14 @@ export function DealerShell({
   const onLead = pathname.startsWith('/dealer/leads');
   const adminOnly = platformAdmin && !hasRooftop;
   const railItems = adminOnly
-    ? [globalItem]
+    ? [globalItem, reviewItem]
     : platformAdmin
-      ? [rail[0], globalItem, ...rail.slice(1)]
+      ? [rail[0], globalItem, reviewItem, ...rail.slice(1)]
       : rail;
   const pillItems = adminOnly
-    ? [{ href: '/dealer/global', label: 'Global messaging' }]
+    ? [{ href: '/dealer/global', label: 'Global messaging' }, reviewPill]
     : platformAdmin
-      ? [pills[0], { href: '/dealer/global', label: 'Global messaging' }, ...pills.slice(1)]
+      ? [pills[0], { href: '/dealer/global', label: 'Global messaging' }, reviewPill, ...pills.slice(1)]
       : pills;
   const homeHref = adminOnly ? '/dealer/global' : '/dealer/inbox';
 

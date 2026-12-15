@@ -172,6 +172,36 @@ export function createSupabaseOnboardingRepository(admin?: Admin): OnboardingRep
       if (record.error === 'claimed') return { ok: false as const, error: 'claimed' as const };
       throw storeError({ code: 'claim_rejected' });
     },
+    async recordVerification(input) {
+      const existing = await db()
+        .from('dealer_verifications')
+        .select('status')
+        .eq('user_id', input.userId)
+        .maybeSingle();
+      if (existing.error) {
+        if (missingVerificationTable(existing.error.message)) return 'unavailable';
+        throw storeError(existing.error);
+      }
+      const current = text((existing.data as { status?: unknown } | null)?.status);
+      if (current === 'verified') return 'recorded';
+      if (current && input.status !== 'verified') return 'recorded';
+      const row = {
+        user_id: input.userId,
+        status: input.status,
+        method: input.method,
+        email_domain: input.emailDomain,
+        matched_dealership_id: input.matchedDealershipId,
+        updated_at: new Date().toISOString(),
+      };
+      const write = current
+        ? await db().from('dealer_verifications').update(row).eq('user_id', input.userId)
+        : await db().from('dealer_verifications').insert(row);
+      if (write.error) {
+        if (missingVerificationTable(write.error.message)) return 'unavailable';
+        throw storeError(write.error);
+      }
+      return 'recorded';
+    },
     async insertSecurityEvent(input) {
       const { error } = await db().from('security_events').insert({
         event_type: input.eventType,
@@ -266,6 +296,11 @@ function ilikeLiteral(value: string): string {
 
 function isUniqueViolation(error: { code?: string; message?: string }): boolean {
   return error.code === '23505' || /duplicate key/i.test(error.message ?? '');
+}
+
+function missingVerificationTable(message: string | undefined): boolean {
+  return /dealer_verifications/i.test(message ?? '')
+    && /does not exist|schema cache|could not find the table/i.test(message ?? '');
 }
 
 function storeError(error: { code?: string; message?: string }): Error {

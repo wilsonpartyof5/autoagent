@@ -504,7 +504,8 @@ export function isolatedStrikeLimit(): number {
 function dealerErrorStatus(error: DealerDemoError): number {
   if (error === 'not_found') return 404;
   if (error === 'conversation_closed') return 409;
-  if (error === 'forbidden') return 403;
+  if (error === 'forbidden' || error === 'verification_required') return 403;
+  if (error === 'verification_unavailable') return 503;
   return 400;
 }
 

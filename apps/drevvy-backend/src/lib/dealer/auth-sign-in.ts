@@ -40,13 +40,17 @@ export function resendWaitSeconds(sentAtMs: number, nowMs: number, cooldownSecon
  */
 export function dealerSessionDestination(
   status: number,
-  body: { platformAdmin?: unknown; rooftops?: unknown } | null,
-): '/dealer/start' | '/dealer/inbox' | '/dealer/global' | null {
+  body: { platformAdmin?: unknown; rooftops?: unknown; verificationStatus?: unknown } | null,
+): '/dealer/start' | '/dealer/inbox' | '/dealer/global' | '/dealer/welcome' | null {
   if (status === 403) return '/dealer/start';
   if (status < 200 || status >= 300) return null;
+  const verificationStatus = body?.verificationStatus;
   return dealerHomePath({
     platformAdmin: body?.platformAdmin === true,
     rooftops: Array.isArray(body?.rooftops) ? body.rooftops : [],
+    verificationStatus: verificationStatus === 'pending' || verificationStatus === 'verified' || verificationStatus === 'rejected'
+      ? verificationStatus
+      : null,
   });
 }
 

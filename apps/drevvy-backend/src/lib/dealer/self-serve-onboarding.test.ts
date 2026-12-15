@@ -47,6 +47,7 @@ class MemoryOnboardingRepository implements OnboardingRepository {
   members: OnboardingMembership[] = [];
   aliases: OnboardingAlias[] = [];
   events: EventRow[] = [];
+  verifications: Array<{ userId: string; status: string; method: string; emailDomain: string }> = [];
   private seq = 1;
   private claimTails = new Map<string, Promise<void>>();
 
@@ -223,6 +224,30 @@ class MemoryOnboardingRepository implements OnboardingRepository {
       dealershipId: input.dealershipId,
       metadata: input.metadata,
     });
+  }
+
+  async recordVerification(input: {
+    userId: string;
+    status: 'pending' | 'verified';
+    method: 'domain_match' | 'alias_match' | 'qa' | 'unmatched';
+    emailDomain: string;
+    matchedDealershipId: string | null;
+  }) {
+    const existing = this.verifications.find((row) => row.userId === input.userId);
+    if (existing?.status === 'verified') return 'recorded' as const;
+    if (existing && input.status !== 'verified') return 'recorded' as const;
+    if (existing) {
+      existing.status = input.status;
+      existing.method = input.method;
+      return 'recorded' as const;
+    }
+    this.verifications.push({
+      userId: input.userId,
+      status: input.status,
+      method: input.method,
+      emailDomain: input.emailDomain,
+    });
+    return 'recorded' as const;
   }
 }
 
@@ -411,9 +436,13 @@ test('suffix and prefix lookalikes do not claim the real rooftop domain', async 
     body: { dealershipName: 'Spoof Motors', website: 'https://evil-rockhillgmc.com' },
     ip: '203.0.113.40',
   });
-  assert.equal(mismatch.response.status, 400);
-  assert.equal(mismatch.json.error, 'domain_mismatch');
+  assert.equal(mismatch.response.status, 200);
+  assert.equal(mismatch.json.verification, 'pending');
+  assert.equal(mismatch.json.redirectTo, '/dealer/welcome');
+  assert.equal(mismatch.json.dealershipId, null);
   assert.equal(mismatch.repo.dealerships.length, 0);
+  assert.equal(mismatch.repo.members.length, 0);
+  assert.equal(mismatch.repo.verifications[0]?.status, 'pending');
 });
 
 test('a co.uk and www website matches only the registrable domain', async () => {
@@ -429,7 +458,8 @@ test('a co.uk and www website matches only the registrable domain', async () => 
     body: { dealershipName: 'Dealer UK', website: 'https://dealer.co.uk' },
     ip: '203.0.113.51',
   });
-  assert.equal(child.json.error, 'domain_mismatch');
+  assert.equal(child.json.verification, 'pending');
+  assert.equal(child.repo.members.some((row) => row.userId === 'uk-child'), false);
 });
 
 test('an approved alias can claim the rooftop and a Telnyx sending domain cannot', async () => {
@@ -488,7 +518,8 @@ test('an approved alias can claim the rooftop and a Telnyx sending domain cannot
     body: { dealershipName: 'Nope', website: 'https://rockhillgmc.com' },
     ip: '203.0.113.61',
   });
-  assert.equal(telnyx.json.error, 'domain_mismatch');
+  assert.equal(telnyx.json.verification, 'pending');
+  assert.equal(telnyx.repo.members.some((row) => row.userId === 'telnyx-user'), false);
 
   const expired = await onboard({
     current: user('expired-user', 'gm@expired-auto.com'),
@@ -496,7 +527,8 @@ test('an approved alias can claim the rooftop and a Telnyx sending domain cannot
     repo,
     ip: '203.0.113.62',
   });
-  assert.equal(expired.json.error, 'domain_mismatch');
+  assert.equal(expired.json.verification, 'pending');
+  assert.equal(expired.repo.members.some((row) => row.userId === 'expired-user'), false);
 });
 
 test('any existing membership blocks a second self-serve claimant', async () => {
