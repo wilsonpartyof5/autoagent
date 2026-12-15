@@ -100,6 +100,29 @@ test('a cross-site fetch does not refresh the dealer session, and a navigation d
     },
   });
   assert.equal(dealerSessionRefreshAllowed(same), true);
+
+  const forwarded = new NextRequest('https://admin.drevvy.com/api/dealer/v1/session', {
+    method: 'POST',
+    headers: {
+      host: 'admin.drevvy.com',
+      'x-forwarded-host': 'evil.example',
+      origin: 'https://evil.example',
+      'sec-fetch-site': 'same-origin',
+    },
+  });
+  assert.equal(dealerSessionRefreshAllowed(forwarded), false);
+  const realHost = new NextRequest('https://admin.drevvy.com/api/dealer/v1/session', {
+    method: 'POST',
+    headers: {
+      host: 'admin.drevvy.com',
+      'x-forwarded-host': 'evil.example',
+      origin: 'https://admin.drevvy.com',
+      'sec-fetch-site': 'same-origin',
+    },
+  });
+  assert.equal(dealerSessionRefreshAllowed(realHost), true);
+  const source = readFileSync(join(HERE, 'session-refresh.ts'), 'utf8');
+  assert.equal(source.includes('x-forwarded-host'), false);
 });
 
 test('refresh does nothing until supabase is configured, and dealer pages still load', async () => {

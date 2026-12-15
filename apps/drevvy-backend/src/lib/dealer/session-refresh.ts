@@ -31,7 +31,8 @@ export function dealerAuthCookieOptions(nodeEnv: string | undefined = process.en
  * Cross-site fetches must not refresh the session cookie.
  * A document navigation still may: the address bar sends Sec-Fetch-Site: none,
  * and a link from another site is a navigation. When Origin is present it
- * has to match this host.
+ * has to match the Host header and the request URL. A caller-supplied
+ * forwarded host is ignored.
  */
 export function dealerSessionRefreshAllowed(request: {
   url: string;
@@ -45,9 +46,10 @@ export function dealerSessionRefreshAllowed(request: {
     } catch {
       return false;
     }
-    const forwarded = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
-    const host = forwarded || request.headers.get('host')?.trim() || new URL(request.url).host;
-    if (originHost !== host) return false;
+    const requestHost = new URL(request.url).host;
+    const headerHost = request.headers.get('host')?.trim() ?? '';
+    if (headerHost && originHost !== headerHost) return false;
+    if (originHost !== requestHost) return false;
   }
   const site = request.headers.get('sec-fetch-site')?.trim().toLowerCase() ?? '';
   if (!site || site === 'none' || site === 'same-origin') return true;
