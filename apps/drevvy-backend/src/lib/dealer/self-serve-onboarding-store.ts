@@ -16,6 +16,7 @@ import type {
   OnboardingRepository,
   VerifiedOnboardingUser,
 } from './self-serve-onboarding';
+import { nextSelfServeVerification } from './verification';
 import { QA_CANONICAL_WEBSITE, QA_DEALERSHIP_KEY, SELF_SERVE_CLAIMANT_ROLE } from './work-email';
 
 const DEALERSHIP_COLUMNS = 'id, name, marketcheck_website_url, onboard_source, is_qa, marketcheck_dealer_id, dealer_group_id, created_by';
@@ -183,24 +184,52 @@ export function createSupabaseOnboardingRepository(admin?: Admin): OnboardingRep
         throw storeError(existing.error);
       }
       const current = text((existing.data as { status?: unknown } | null)?.status);
-      if (current === 'verified') return 'recorded';
-      if (current && input.status !== 'verified') return 'recorded';
+      const decision = nextSelfServeVerification({
+        current,
+        requested: input.status,
+        emailDomain: input.emailDomain,
+      });
+      if (decision.action === 'leave') return decision.status;
       const row = {
         user_id: input.userId,
-        status: input.status,
+        status: decision.status,
         method: input.method,
         email_domain: input.emailDomain,
         matched_dealership_id: input.matchedDealershipId,
         updated_at: new Date().toISOString(),
       };
-      const write = current
-        ? await db().from('dealer_verifications').update(row).eq('user_id', input.userId)
-        : await db().from('dealer_verifications').insert(row);
+      if (decision.action === 'insert') {
+        const inserted = await db().from('dealer_verifications').insert(row);
+        if (inserted.error) {
+          if (missingVerificationTable(inserted.error.message)) return 'unavailable';
+          if (isUniqueViolation(inserted.error)) {
+            const again = await db()
+              .from('dealer_verifications')
+              .select('status')
+              .eq('user_id', input.userId)
+              .maybeSingle();
+            if (again.error) return 'unavailable';
+            const status = text((again.data as { status?: unknown } | null)?.status);
+            if (status === 'rejected' || status === 'verified' || status === 'pending') return status;
+            return 'pending';
+          }
+          throw storeError(inserted.error);
+        }
+        return decision.status;
+      }
+      const write = await db()
+        .from('dealer_verifications')
+        .update(row)
+        .eq('user_id', input.userId)
+        .neq('status', 'rejected')
+        .select('status');
       if (write.error) {
         if (missingVerificationTable(write.error.message)) return 'unavailable';
         throw storeError(write.error);
       }
-      return 'recorded';
+      const saved = Array.isArray(write.data) ? write.data[0] as { status?: unknown } | undefined : null;
+      if (!saved) return 'rejected';
+      return decision.status;
     },
     async insertSecurityEvent(input) {
       const { error } = await db().from('security_events').insert({

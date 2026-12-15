@@ -31,6 +31,7 @@ import {
   personalEmailDomains,
   QA_DEALER_EMAIL,
 } from './work-email';
+import { messagingBlockForStatus, nextSelfServeVerification, verificationForSignup } from './verification';
 import { normalizeDealershipWebsite, registrableDomainOfWebsite } from './website-domain';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -234,20 +235,24 @@ class MemoryOnboardingRepository implements OnboardingRepository {
     matchedDealershipId: string | null;
   }) {
     const existing = this.verifications.find((row) => row.userId === input.userId);
-    if (existing?.status === 'verified') return 'recorded' as const;
-    if (existing && input.status !== 'verified') return 'recorded' as const;
+    const decision = nextSelfServeVerification({
+      current: existing?.status,
+      requested: input.status,
+      emailDomain: input.emailDomain,
+    });
+    if (decision.action === 'leave') return decision.status;
     if (existing) {
-      existing.status = input.status;
+      existing.status = decision.status;
       existing.method = input.method;
-      return 'recorded' as const;
+      return decision.status;
     }
     this.verifications.push({
       userId: input.userId,
-      status: input.status,
+      status: decision.status,
       method: input.method,
       emailDomain: input.emailDomain,
     });
-    return 'recorded' as const;
+    return decision.status;
   }
 }
 
@@ -314,6 +319,19 @@ test('personal and disposable inboxes are blocked and a body email is ignored', 
   assert.equal(isBlockedPersonalEmail('gm@notgmail.com'), false);
   assert.equal(isBlockedPersonalEmail('gm@gmail.com.evil.com'), false);
   assert.equal(isBlockedPersonalEmail('gm@foo.gmail.com'), true);
+  for (const domain of ['yahoo.co.uk', 'pm.me', 'tuta.com', 'duck.com', 'comcast.net', 'att.net', 'verizon.net', 'sbcglobal.net', 'cox.net', 'charter.net', 'bellsouth.net', 'earthlink.net']) {
+    assert.equal(isBlockedPersonalEmail(`owner@${domain}`), true, domain);
+    assert.equal(verificationForSignup('website', domain).status, 'pending', domain);
+    assert.equal(verificationForSignup('alias', domain).status, 'pending', domain);
+  }
+  assert.equal(verificationForSignup('website', 'rockhillgmc.com').status, 'verified');
+  const downgraded = nextSelfServeVerification({
+    current: null,
+    requested: 'verified',
+    emailDomain: 'comcast.net',
+  });
+  assert.equal(downgraded.action, 'insert');
+  assert.equal(downgraded.status, 'pending');
 
   for (const [index, domain] of domains.entries()) {
     const { response, json, repo } = await onboard({
@@ -378,6 +396,41 @@ test('website hosts are normalized and spoofed or non-public hosts are rejected'
   ]) {
     assert.equal(normalizeDealershipWebsite(raw), null, raw);
   }
+});
+
+test('a rejected owner who resubmits onboarding stays rejected and cannot message', async () => {
+  const repo = new MemoryOnboardingRepository();
+  repo.dealerships.push({
+    id: 'roof-rejected',
+    name: 'Rock Hill GMC',
+    websiteUrl: 'https://rockhillgmc.com',
+    onboardSource: 'self_serve',
+    isQa: false,
+    marketcheckDealerId: null,
+    dealerGroupId: null,
+    createdBy: 'owner-rejected',
+  });
+  repo.members.push({ userId: 'owner-rejected', dealershipId: 'roof-rejected', role: 'owner' });
+  repo.verifications.push({
+    userId: 'owner-rejected',
+    status: 'rejected',
+    method: 'unmatched',
+    emailDomain: 'rockhillgmc.com',
+  });
+
+  const { response, json, repo: saved } = await onboard({
+    current: user('owner-rejected', 'gm@rockhillgmc.com'),
+    body: { dealershipName: 'Rock Hill GMC', website: 'https://rockhillgmc.com' },
+    repo,
+  });
+  assert.equal(response.status, 200);
+  assert.equal(json.verification, 'rejected');
+  assert.equal(json.redirectTo, '/dealer/welcome');
+  assert.equal(saved.verifications.filter((row) => row.userId === 'owner-rejected').length, 1);
+  assert.equal(saved.verifications[0]?.status, 'rejected');
+  assert.equal(messagingBlockForStatus('rejected'), 'verification_required');
+  const store = readFileSync(join(HERE, 'self-serve-onboarding-store.ts'), 'utf8');
+  assert.match(store, /\.neq\('status', 'rejected'\)/);
 });
 
 test('an unclaimed website match opens the inbox as a self-serve owner', async () => {

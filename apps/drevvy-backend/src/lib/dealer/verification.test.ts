@@ -18,6 +18,7 @@ import {
   messagingBlockForStatus,
   pageAfter,
   pendingKeysetFilter,
+  nextSelfServeVerification,
   verificationForSignup,
 } from './verification';
 import { handleListPendingDealers, handleReviewDecision } from './verification-review';
@@ -45,6 +46,12 @@ test('only a verified dealer can message shoppers', () => {
   assert.equal(verificationForSignup('alias').method, 'alias_match');
   assert.equal(verificationForSignup('qa').method, 'qa');
   assert.equal(verificationForSignup('none').status, 'pending');
+  assert.equal(verificationForSignup('website', 'comcast.net').status, 'pending');
+  assert.equal(verificationForSignup('website', 'rockhillgmc.com').status, 'verified');
+  assert.deepEqual(nextSelfServeVerification({ current: 'rejected', requested: 'verified', emailDomain: 'rockhillgmc.com' }), {
+    action: 'leave',
+    status: 'rejected',
+  });
 });
 
 test('the booking link stays unset and falls back, and approve needs the video call or a note', () => {
@@ -70,6 +77,12 @@ test('the review list is keyset paged and a non-admin gets 403', async () => {
   assert.equal(page.items.length, 1);
   assert.equal(page.nextCursor, encodeReviewCursor(first));
   assert.deepEqual(decodeReviewCursor(page.nextCursor), first);
+  const precise = '2026-12-15T00:00:00.123456+00:00';
+  const preciseCursor = encodeReviewCursor({ createdAt: precise, userId: USER });
+  assert.equal(decodeReviewCursor(preciseCursor)?.createdAt, precise);
+  assert.notEqual(decodeReviewCursor(preciseCursor)?.createdAt, new Date(precise).toISOString());
+  assert.match(pendingKeysetFilter({ createdAt: precise, userId: USER }) ?? '', /2026-12-15T00:00:00\.123456\+00:00/);
+  assert.equal(decodeReviewCursor(encodeReviewCursor({ createdAt: '2026-12-15T00:00:00.1234567Z', userId: USER })), null);
   assert.equal(decodeReviewCursor('not-a-cursor'), null);
   const filter = pendingKeysetFilter(first);
   assert.match(filter ?? '', /created_at\.gt\."2026-12-15T00:00:00.000Z"/);

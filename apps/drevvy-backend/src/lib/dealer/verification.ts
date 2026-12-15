@@ -1,3 +1,5 @@
+import { isBlockedEmailDomain } from './work-email';
+
 /**
  * Who may message a shopper, and how an admin finishes verification.
  * The booking link is a checked-in constant. It stays null until the owner
@@ -27,6 +29,8 @@ export type VerificationState = 'pending' | 'verified' | 'rejected' | 'unknown' 
 export type VerificationMethod = 'domain_match' | 'alias_match' | 'qa' | 'grandfathered' | 'unmatched';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Full timestamp text. Date#toISOString drops microseconds and repeats keyset pages. */
+const REVIEW_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export function messagingBlockForStatus(
   status: VerificationState,
@@ -36,14 +40,40 @@ export function messagingBlockForStatus(
   return 'verification_required';
 }
 
-export function verificationForSignup(match: 'website' | 'alias' | 'qa' | 'none'): {
+export function verificationForSignup(
+  match: 'website' | 'alias' | 'qa' | 'none',
+  emailDomain?: string | null,
+): {
   status: 'verified' | 'pending';
-  method: VerificationMethod;
+  method: 'domain_match' | 'alias_match' | 'qa' | 'unmatched';
 } {
-  if (match === 'website') return { status: 'verified', method: 'domain_match' };
-  if (match === 'alias') return { status: 'verified', method: 'alias_match' };
-  if (match === 'qa') return { status: 'verified', method: 'qa' };
+  const consumer = isBlockedEmailDomain(emailDomain);
+  if (match === 'website') return { status: consumer ? 'pending' : 'verified', method: 'domain_match' };
+  if (match === 'alias') return { status: consumer ? 'pending' : 'verified', method: 'alias_match' };
+  if (match === 'qa') return { status: consumer ? 'pending' : 'verified', method: 'qa' };
   return { status: 'pending', method: 'unmatched' };
+}
+
+export type SelfServeVerificationStatus = 'pending' | 'verified' | 'rejected';
+
+/**
+ * Self-serve and invite writes. A rejection stays rejected; only the
+ * platform-admin decision path may leave it. A consumer or ISP domain is
+ * never written as verified. An existing verified row is not downgraded.
+ */
+export function nextSelfServeVerification(input: {
+  current: string | null | undefined;
+  requested: 'pending' | 'verified';
+  emailDomain?: string | null;
+}): { action: 'leave'; status: SelfServeVerificationStatus } | { action: 'insert' | 'update'; status: 'pending' | 'verified' } {
+  const requested = input.requested === 'verified' && isBlockedEmailDomain(input.emailDomain)
+    ? 'pending'
+    : input.requested;
+  if (input.current === 'rejected') return { action: 'leave', status: 'rejected' };
+  if (input.current === 'verified') return { action: 'leave', status: 'verified' };
+  if (input.current === 'pending' && requested !== 'verified') return { action: 'leave', status: 'pending' };
+  if (!input.current) return { action: 'insert', status: requested };
+  return { action: 'update', status: requested };
 }
 
 /**
@@ -99,10 +129,9 @@ export function decodeReviewCursor(raw: string | null | undefined): ReviewCursor
   if (split <= 0) return null;
   const createdAt = decoded.slice(0, split);
   const userId = decoded.slice(split + 1);
-  if (!UUID.test(userId)) return null;
-  const parsed = Date.parse(createdAt);
-  if (!Number.isFinite(parsed)) return null;
-  return { createdAt: new Date(parsed).toISOString(), userId };
+  if (!UUID.test(userId) || !REVIEW_TIMESTAMP.test(createdAt)) return null;
+  if (!Number.isFinite(Date.parse(createdAt))) return null;
+  return { createdAt, userId };
 }
 
 export function reviewLimit(raw: string | null | undefined): number {

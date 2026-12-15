@@ -24,6 +24,7 @@ import {
 } from '@/lib/public-discover/rate-limit';
 
 import { ONBOARDING_MESSAGES, ONBOARDING_REDIRECT } from './onboarding-copy';
+import { verificationForSignup } from './verification';
 import {
   isQaDrevvyWebsite,
   normalizeDealershipWebsite,
@@ -129,7 +130,7 @@ export type OnboardingRepository = {
     method: 'domain_match' | 'alias_match' | 'qa' | 'unmatched';
     emailDomain: string;
     matchedDealershipId: string | null;
-  }): Promise<'recorded' | 'unavailable'>;
+  }): Promise<'pending' | 'verified' | 'rejected' | 'unavailable'>;
 };
 
 export type VerifiedOnboardingUser = {
@@ -161,7 +162,7 @@ type OnboardingSuccess = {
   onboardSource: 'self_serve' | 'qa' | null;
   isQa: boolean;
   role: typeof SELF_SERVE_CLAIMANT_ROLE | null;
-  verification: 'verified' | 'pending';
+  verification: 'verified' | 'pending' | 'rejected';
 };
 
 export type OnboardingOutcome = OnboardingSuccess | OnboardingFailure;
@@ -327,14 +328,17 @@ async function joinQaDealership(
     ipHash,
     metadata: { onboard_source: 'qa', is_qa: true, match: 'qa' },
   });
-  await repository.recordVerification({
+  const recorded = await repository.recordVerification({
     userId,
     status: 'verified',
     method: 'qa',
     emailDomain: 'qa.drevvy.com',
     matchedDealershipId: dealership.id,
   });
-  return success(dealership.id, 'qa', true, 'verified');
+  if (recorded === 'unavailable') {
+    return fail(503, 'verification_unavailable', 'Dealer verification is not available yet. Try again after it is turned on.');
+  }
+  return success(dealership.id, 'qa', true, recorded === 'verified' ? 'verified' : recorded);
 }
 
 async function claimLiveDealership(
@@ -363,9 +367,10 @@ async function claimLiveDealership(
       emailDomain: input.emailDomain,
       matchedDealershipId: null,
     });
-    if (recorded !== 'recorded') {
+    if (recorded === 'unavailable') {
       return fail(503, 'verification_unavailable', 'Dealer verification is not available yet. Try again after it is turned on.');
     }
+    if (recorded === 'rejected') return settledWelcome('rejected');
     return pendingWelcome();
   }
   const memberships = new Map<string, OnboardingMembership[]>();
@@ -394,14 +399,19 @@ async function claimLiveDealership(
     dealershipId,
   });
   if (!claimed.ok) return fail(403, 'claimed', ONBOARDING_MESSAGES.claimed);
-  await repository.recordVerification({
+  const signup = verificationForSignup(emailMatchesRoot ? 'website' : 'alias', input.emailDomain);
+  const recorded = await repository.recordVerification({
     userId: input.userId,
-    status: 'verified',
-    method: emailMatchesRoot ? 'domain_match' : 'alias_match',
+    status: signup.status,
+    method: signup.method,
     emailDomain: input.emailDomain,
     matchedDealershipId: claimed.dealershipId,
   });
-  return success(claimed.dealershipId, 'self_serve', false, 'verified');
+  if (recorded === 'unavailable') {
+    return fail(503, 'verification_unavailable', 'Dealer verification is not available yet. Try again after it is turned on.');
+  }
+  const verification = recorded === 'verified' ? 'verified' : recorded === 'rejected' ? 'rejected' : 'pending';
+  return success(claimed.dealershipId, 'self_serve', false, verification);
 }
 
 async function aliasAuthorizedDealerships(
@@ -442,12 +452,12 @@ function success(
   dealershipId: string,
   onboardSource: 'self_serve' | 'qa',
   isQa: boolean,
-  verification: 'verified' | 'pending',
+  verification: 'verified' | 'pending' | 'rejected',
 ): OnboardingSuccess {
   return {
     ok: true,
     status: 200,
-    redirectTo: verification === 'pending' ? '/dealer/welcome' : ONBOARDING_REDIRECT,
+    redirectTo: verification === 'verified' ? ONBOARDING_REDIRECT : '/dealer/welcome',
     dealershipId,
     onboardSource,
     isQa,
@@ -457,6 +467,10 @@ function success(
 }
 
 function pendingWelcome(): OnboardingSuccess {
+  return settledWelcome('pending');
+}
+
+function settledWelcome(verification: 'pending' | 'rejected'): OnboardingSuccess {
   return {
     ok: true,
     status: 200,
@@ -465,7 +479,7 @@ function pendingWelcome(): OnboardingSuccess {
     onboardSource: null,
     isQa: false,
     role: null,
-    verification: 'pending',
+    verification,
   };
 }
 
