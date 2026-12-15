@@ -11,12 +11,50 @@ export function dealerApiPath(pathname: string): boolean {
  * Cookies the dealer session refresh writes. Secure in production.
  * SameSite=Lax and path=/ match the Supabase browser client that first
  * stores the code sign-in. httpOnly stays off so that client can read them.
+ *
+ * The desk signs in, signs out, and sets a password from the browser
+ * (`login-form`, `start-form`, `sign-out-button`, `set-password-card`)
+ * through `createBrowserClient`. That client reads and writes the auth
+ * cookies with `document.cookie`. An HttpOnly cookie is invisible to it, so
+ * the code would verify and the next page would have no session. Moving
+ * every one of those calls onto the server client is a separate auth change.
  */
 export function dealerAuthCookieOptions(nodeEnv: string | undefined = process.env.NODE_ENV) {
   return withSecureAuthCookie({
     path: '/',
     sameSite: 'lax' as const,
+    httpOnly: false,
   }, nodeEnv);
+}
+
+/**
+ * Cross-site fetches must not refresh the session cookie.
+ * A document navigation still may: the address bar sends Sec-Fetch-Site: none,
+ * and a link from another site is a navigation. When Origin is present it
+ * has to match this host.
+ */
+export function dealerSessionRefreshAllowed(request: {
+  url: string;
+  headers: { get(name: string): string | null };
+}): boolean {
+  const origin = request.headers.get('origin');
+  if (origin) {
+    let originHost: string;
+    try {
+      originHost = new URL(origin).host;
+    } catch {
+      return false;
+    }
+    const forwarded = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+    const host = forwarded || request.headers.get('host')?.trim() || new URL(request.url).host;
+    if (originHost !== host) return false;
+  }
+  const site = request.headers.get('sec-fetch-site')?.trim().toLowerCase() ?? '';
+  if (!site || site === 'none' || site === 'same-origin') return true;
+  if (site !== 'cross-site' && site !== 'same-site') return false;
+  const mode = request.headers.get('sec-fetch-mode')?.trim().toLowerCase() ?? '';
+  const dest = request.headers.get('sec-fetch-dest')?.trim().toLowerCase() ?? '';
+  return mode === 'navigate' && dest === 'document';
 }
 
 type CookieToSet = {

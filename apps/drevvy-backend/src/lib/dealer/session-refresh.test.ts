@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { NextRequest } from 'next/server';
 
 import { middleware } from '../../middleware';
-import { dealerApiPath, dealerAuthCookieOptions, refreshSupabaseSession } from './session-refresh';
+import { dealerApiPath, dealerAuthCookieOptions, dealerSessionRefreshAllowed, refreshSupabaseSession } from './session-refresh';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -44,7 +44,14 @@ test('a refreshed dealer session writes a secure cookie and keeps the desk up wh
   assert.match(setCookie, /Secure/i);
   assert.match(setCookie, /SameSite=lax/i);
   assert.equal(dealerAuthCookieOptions('production').secure, true);
+  assert.equal(dealerAuthCookieOptions('production').httpOnly, false);
   assert.equal(dealerAuthCookieOptions('development').secure, undefined);
+  assert.equal(dealerAuthCookieOptions('development').httpOnly, false);
+  const login = readFileSync(join(HERE, '../../components/dealer/login-form.tsx'), 'utf8');
+  const signOut = readFileSync(join(HERE, '../../components/dealer/sign-out-button.tsx'), 'utf8');
+  assert.match(login, /createBrowserClient|@\/lib\/supabase\/client/);
+  assert.match(login, /verifyOtp/);
+  assert.match(signOut, /auth\.signOut/);
 
   const thrown = await refreshSupabaseSession(request, {
     nodeEnv: 'production',
@@ -54,6 +61,45 @@ test('a refreshed dealer session writes a secure cookie and keeps the desk up wh
   });
   assert.equal(thrown.status, 200);
   assert.equal(thrown.headers.getSetCookie().length, 0);
+});
+
+test('a cross-site fetch does not refresh the dealer session, and a navigation does', async () => {
+  const crossSite = new NextRequest('https://admin.drevvy.com/api/dealer/v1/session', {
+    headers: {
+      host: 'admin.drevvy.com',
+      origin: 'https://evil.example',
+      'sec-fetch-site': 'cross-site',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-dest': 'empty',
+      cookie: 'sb-access-token=old',
+    },
+  });
+  assert.equal(dealerSessionRefreshAllowed(crossSite), false);
+  const blocked = await middleware(crossSite);
+  assert.equal(blocked.headers.getSetCookie().length, 0);
+
+  const linked = new NextRequest('https://admin.drevvy.com/dealer/inbox', {
+    headers: {
+      host: 'admin.drevvy.com',
+      'sec-fetch-site': 'cross-site',
+      'sec-fetch-mode': 'navigate',
+      'sec-fetch-dest': 'document',
+    },
+  });
+  assert.equal(dealerSessionRefreshAllowed(linked), true);
+  const typed = new NextRequest('https://admin.drevvy.com/dealer/inbox', {
+    headers: { host: 'admin.drevvy.com', 'sec-fetch-site': 'none' },
+  });
+  assert.equal(dealerSessionRefreshAllowed(typed), true);
+  const same = new NextRequest('https://admin.drevvy.com/api/dealer/v1/session', {
+    method: 'POST',
+    headers: {
+      host: 'admin.drevvy.com',
+      origin: 'https://admin.drevvy.com',
+      'sec-fetch-site': 'same-origin',
+    },
+  });
+  assert.equal(dealerSessionRefreshAllowed(same), true);
 });
 
 test('refresh does nothing until supabase is configured, and dealer pages still load', async () => {
