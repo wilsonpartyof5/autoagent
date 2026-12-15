@@ -173,6 +173,18 @@ export function createSupabaseOnboardingRepository(admin?: Admin): OnboardingRep
       if (record.error === 'claimed') return { ok: false as const, error: 'claimed' as const };
       throw storeError({ code: 'claim_rejected' });
     },
+    async requestJoin(input) {
+      const saved = await db().from('dealer_join_requests').insert({
+        dealership_id: input.dealershipId,
+        user_id: input.userId,
+        email_domain: input.emailDomain,
+        status: 'pending',
+      });
+      if (!saved.error) return 'requested';
+      if (saved.error.code === '23505' || /duplicate key/i.test(saved.error.message ?? '')) return 'requested';
+      if (/does not exist|schema cache|could not find the table/i.test(saved.error.message ?? '')) return 'unavailable';
+      throw storeError(saved.error);
+    },
     async recordVerification(input) {
       const existing = await db()
         .from('dealer_verifications')

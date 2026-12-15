@@ -79,7 +79,8 @@ test('live management pages do not render the fixture constants', () => {
   const settings = readFileSync(join(HERE, '../../components/dealer/settings-panel.tsx'), 'utf8');
   assert.equal(team.includes('DEMO_TEAM'), false);
   assert.equal(team.includes('DEMO_ROOFTOPS'), false);
-  assert.match(team, /Team invites coming soon/);
+  assert.match(team, /TeamInvites/);
+  assert.equal(team.includes('Send invite'), false);
   assert.equal(rooftops.includes('DEMO_ROOFTOPS'), false);
   assert.equal(rooftops.includes('DEMO_GROUP'), false);
   assert.match(rooftops, /Not connected yet/);

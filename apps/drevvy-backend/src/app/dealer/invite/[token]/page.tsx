@@ -1,9 +1,8 @@
-import type { Metadata } from 'next';
+import Link from 'next/link';
 
-import { OnboardingFrame, OnboardingNav } from '@/components/dealer/onboarding-frame';
-import { DEMO_GROUP } from '@/lib/dealer/demo-org';
+import { AcceptInviteLink } from '@/components/dealer/accept-invite-link';
 
-export const metadata: Metadata = { title: 'Accept invite' };
+export const metadata = { title: 'Accept invite' };
 
 export default async function DealerInvitePage({
   params,
@@ -11,25 +10,14 @@ export default async function DealerInvitePage({
   params: Promise<{ token: string }>;
 }) {
   const { token } = await params;
-  return (
-    <OnboardingFrame step="invite">
-      <div className="g card" style={{ padding: 28 }}>
-        <div className="crumb">URL target: /dealer/invite/{token}</div>
-        <div className="h1">You’re invited to Drevvy</div>
-        <p className="mut" style={{ margin: '8px 0 16px' }}>
-          Maya R. invited you to <b>{DEMO_GROUP.name}</b> as <b>Owner/GM</b>.
-        </p>
-        <div className="note">
-          Drevvy shoppers message you directly. Chat is for transparency and
-          answering questions — itemized out-the-door, availability, vehicle
-          details. Day-to-day is free. The $300 fee is due only when the shopper confirms a purchase. Nothing is charged now.
-        </div>
-        <OnboardingNav
-          backHref="/dealer/login"
-          nextHref="/dealer/verify"
-          nextLabel="Accept invite"
-        />
+  if (token === 'demo') {
+    return (
+      <div className="g card" style={{ padding: 28, maxWidth: 640, margin: '40px auto', width: 'min(640px, calc(100% - 32px))' }}>
+        <div className="h1">That preview invite is closed</div>
+        <p className="mut">Ask an owner or GM for an invite link, then sign in with your work email.</p>
+        <p><Link href="/dealer/login">Sign in</Link></p>
       </div>
-    </OnboardingFrame>
-  );
+    );
+  }
+  return <AcceptInviteLink token={token} />;
 }

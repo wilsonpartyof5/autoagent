@@ -1,0 +1,80 @@
+/**
+ * Real rooftop invites and same-domain join requests.
+ * Nothing is emailed from here. The owner copies a link, or the invitee
+ * signs in with a code and sees the invite in the desk.
+ * Approve on a join request is what adds the membership.
+ */
+
+import { createHash, randomBytes } from 'node:crypto';
+
+import type { DurableWindow } from '@/lib/shopper/durable-rate-limit';
+
+import { INVITE_ROLES, type InviteRole } from './team-invite-roles';
+import { isBlockedPersonalEmail, plainMailbox } from './work-email';
+
+export { INVITE_ROLES, type InviteRole };
+
+export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+
+export function inviteRole(value: unknown): InviteRole | null {
+  return INVITE_ROLES.find((role) => role === value) ?? null;
+}
+
+export function canInviteRole(role: string | null | undefined): boolean {
+  const normalized = (role ?? '').trim().toLowerCase();
+  return normalized === 'owner' || normalized === 'gm';
+}
+
+export function newInviteToken(): string {
+  return randomBytes(32).toString('base64url');
+}
+
+export function hashInviteToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+export function inviteMailbox(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const mailbox = plainMailbox(value);
+  if (!mailbox || isBlockedPersonalEmail(mailbox)) return null;
+  return mailbox;
+}
+
+export function sameMailbox(left: string | null | undefined, right: string | null | undefined): boolean {
+  const a = plainMailbox(left);
+  const b = plainMailbox(right);
+  return Boolean(a && b && a === b);
+}
+
+export function inviteLink(origin: string, token: string): string {
+  const base = origin.replace(/\/$/, '');
+  return `${base}/dealer/invite/${token}`;
+}
+
+export function inviteWindows(input: { ipHash: string; userId: string; dealershipId: string }): DurableWindow[] {
+  return [
+    { bucket: `dealer-invite:ip:${input.ipHash}`, windowMs: HOUR_MS, limit: 20 },
+    { bucket: `dealer-invite:user:${input.userId}`, windowMs: HOUR_MS, limit: 20 },
+    { bucket: `dealer-invite:roof:${input.dealershipId}`, windowMs: HOUR_MS, limit: 50 },
+  ];
+}
+
+export function joinWindows(input: { ipHash: string; userId: string; dealershipId: string }): DurableWindow[] {
+  return [
+    { bucket: `dealer-join:ip:${input.ipHash}`, windowMs: HOUR_MS, limit: 10 },
+    { bucket: `dealer-join:user:${input.userId}`, windowMs: HOUR_MS, limit: 5 },
+    { bucket: `dealer-join:roof:${input.dealershipId}`, windowMs: HOUR_MS, limit: 30 },
+  ];
+}
+
+export function acceptWindows(input: { ipHash: string; userId: string }): DurableWindow[] {
+  return [
+    { bucket: `dealer-accept:ip:${input.ipHash}`, windowMs: HOUR_MS, limit: 20 },
+    { bucket: `dealer-accept:user:${input.userId}`, windowMs: HOUR_MS, limit: 20 },
+  ];
+}
+
+export function hashRateLimitIp(ip: string): string {
+  return createHash('sha256').update(ip).digest('hex').slice(0, 32);
+}

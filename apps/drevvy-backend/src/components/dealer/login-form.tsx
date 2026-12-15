@@ -409,10 +409,7 @@ export function LoginForm({ passwordSignInEnabled = false }: { passwordSignInEna
           </a>
         </p>
         <p className="mut" style={{ marginTop: 8, textAlign: 'center' }}>
-          Have an invite?{' '}
-          <Link href="/dealer/invite/demo" style={{ color: 'var(--acc)' }}>
-            Accept invite
-          </Link>
+          Have an invite? Sign in with that work email, then open Invites.
         </p>
       </form>
     </div>
