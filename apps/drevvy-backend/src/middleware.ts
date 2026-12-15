@@ -1,5 +1,6 @@
 import { createServerClient } from '@supabase/ssr'
 
+import { dealerApiPath, dealerAuthCookieOptions, refreshSupabaseSession } from '@/lib/dealer/session-refresh'
 import { withSecureAuthCookie } from '@/lib/supabase/cookie-options'
 import { NextResponse, type NextRequest } from 'next/server'
 import { adminPreviewEnabled, isAllowlistedAdmin, safeAdminNextPath } from '@/lib/admin/access'
@@ -102,8 +103,10 @@ export async function middleware(request: NextRequest) {
     return new NextResponse(null, { status: 404 })
   }
 
-  if (dealerPath(pathname)) {
-    return NextResponse.next()
+  // Dealer pages and APIs must refresh the cookie session. Skipping this
+  // left the access token to expire after about an hour.
+  if (dealerPath(pathname) || dealerApiPath(pathname)) {
+    return refreshSupabaseSession(request)
   }
 
   let response = NextResponse.next({
@@ -138,9 +141,7 @@ export async function middleware(request: NextRequest) {
   }
 
   const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
-    cookieOptions: {
-      secure: process.env.NODE_ENV === 'production',
-    },
+    cookieOptions: dealerAuthCookieOptions(),
     cookies: {
       getAll() {
         return request.cookies.getAll()
@@ -205,5 +206,7 @@ export const config = {
     '/api/admin/:path*',
     '/dealer',
     '/dealer/:path*',
+    '/api/dealer',
+    '/api/dealer/:path*',
   ],
 }

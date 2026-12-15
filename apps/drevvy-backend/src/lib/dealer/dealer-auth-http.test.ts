@@ -3,7 +3,13 @@ import test from 'node:test';
 
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 
-import { DEALER_CODE_PROMPT, DEALER_PASSWORD_REJECTED, DEALER_PASSWORD_SAVED_RETRY } from './auth-sign-in';
+import {
+  DEALER_ACCESS_HELP,
+  DEALER_CODE_PROMPT,
+  DEALER_DEALERSHIP_NOT_FOUND,
+  DEALER_PASSWORD_REJECTED,
+  DEALER_PASSWORD_SAVED_RETRY,
+} from './auth-sign-in';
 import {
   DEALER_AUTH_IP_PER_QUARTER,
   DEALER_CODE_EMAIL_PER_QUARTER,
@@ -52,7 +58,7 @@ test('auth buckets hash the mailbox and fit the rate-limit key', () => {
   assert.equal(tagged[0].bucket.includes('+'), false);
 });
 
-test('sign-in code uses shouldCreateUser false and hides a missing account', async () => {
+test('sign-in code uses shouldCreateUser false and does not open a code screen when nothing was sent', async () => {
   const calls: Array<{ email: string; createUser: boolean }> = [];
   const store = new MemoryRateLimitStore();
   const response = await handleDealerSignInCode(post('/api/dealer/v1/auth/code', {
@@ -61,18 +67,22 @@ test('sign-in code uses shouldCreateUser false and hides a missing account', asy
   }), {
     nowMs: NOW,
     store,
+    lookupSignInEligibility: async () => 'eligible',
     sendSignInCode: async (email, createUser) => {
       calls.push({ email, createUser });
       return { errorCode: 'user_not_found' };
     },
   });
-  const body = await response.json() as { ok?: boolean; message?: string };
-  assert.equal(response.status, 200);
-  assert.equal(body.ok, true);
+  const body = await response.json() as { ok?: boolean; error?: string; message?: string };
+  assert.equal(response.status, 404);
+  assert.equal(body.ok, false);
+  assert.equal(body.error, 'dealership_not_found');
+  assert.equal(body.message, DEALER_DEALERSHIP_NOT_FOUND);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].email, 'gm@rockhill.example');
   assert.equal(calls[0].createUser, false);
   assert.equal(JSON.stringify(body).includes('user_not_found'), false);
+  assert.equal(JSON.stringify(body).includes('gm@rockhill.example'), false);
 });
 
 test('signup code creates a user and still blocks a personal inbox', async () => {
@@ -240,10 +250,12 @@ test('personal inboxes get a generic response on sign-in, password, and recovery
     store: new MemoryRateLimitStore(),
     sendSignInCode: send,
   });
-  const codeBody = await code.json() as { ok?: boolean; error?: string };
-  assert.equal(code.status, 200);
-  assert.equal(codeBody.ok, true);
-  assert.equal(codeBody.error, undefined);
+  const codeBody = await code.json() as { ok?: boolean; error?: string; message?: string; help?: string };
+  assert.equal(code.status, 404);
+  assert.equal(codeBody.ok, false);
+  assert.equal(codeBody.error, 'dealership_not_found');
+  assert.equal(codeBody.message, DEALER_DEALERSHIP_NOT_FOUND);
+  assert.equal(codeBody.help, DEALER_ACCESS_HELP);
 
   const password = await handleDealerPasswordSignIn(post('/api/dealer/v1/auth/password', {
     email: 'someone@gmail.com',
@@ -426,7 +438,7 @@ test('auth posts from another site are refused and responses can share a minimum
     },
     sendSignInCode: async () => ({ errorCode: 'user_not_found' }),
   });
-  assert.equal(accepted.status, 200);
+  assert.equal(accepted.status, 404);
   assert.equal(waits.length, 2);
   const provider = await handleDealerPasswordUpdate(post('/api/dealer/v1/auth/password/update', {
     password: 'cabin-quartz-river',
@@ -437,4 +449,106 @@ test('auth posts from another site are refused and responses can share a minimum
   });
   const providerBody = await provider.json() as { message?: string };
   assert.equal(providerBody.message, DEALER_PASSWORD_SAVED_RETRY);
+});
+
+test('free inboxes and unknown work emails share one not-found answer and do not send a code', async () => {
+  const store = new MemoryRateLimitStore();
+  let calls = 0;
+  const send = async () => {
+    calls += 1;
+    return { errorCode: null };
+  };
+  const gmail = await handleDealerSignInCode(post('/api/dealer/v1/auth/code', {
+    email: 'someone@gmail.com',
+  }, '203.0.113.91'), {
+    nowMs: NOW,
+    store,
+    minResponseMs: 40,
+    sleep: async () => undefined,
+    lookupSignInEligibility: async () => 'eligible',
+    sendSignInCode: send,
+  });
+  const unknown = await handleDealerSignInCode(post('/api/dealer/v1/auth/code', {
+    email: 'buyer@not-a-rooftop.example',
+  }, '203.0.113.92'), {
+    nowMs: NOW,
+    store: new MemoryRateLimitStore(),
+    minResponseMs: 40,
+    sleep: async () => undefined,
+    lookupSignInEligibility: async () => 'unknown_dealership',
+    sendSignInCode: send,
+  });
+  const gmailBody = await gmail.json();
+  const unknownBody = await unknown.json();
+  assert.equal(gmail.status, 404);
+  assert.equal(unknown.status, 404);
+  assert.deepEqual(gmailBody, unknownBody);
+  assert.equal(calls, 0);
+  assert.equal(JSON.stringify(gmailBody).includes('gmail.com'), false);
+  assert.equal(JSON.stringify(unknownBody).includes('not-a-rooftop'), false);
+});
+
+test('a rooftop member or platform admin still gets a sign-in code', async () => {
+  const sent: string[] = [];
+  for (const email of ['gm@rockhill.example', 'admin@drevvy.example']) {
+    const response = await handleDealerSignInCode(post('/api/dealer/v1/auth/code', { email }, '203.0.113.93'), {
+      nowMs: NOW,
+      store: new MemoryRateLimitStore(),
+      lookupSignInEligibility: async () => 'eligible',
+      sendSignInCode: async (value, createUser) => {
+        sent.push(`${value}:${createUser}`);
+        return { errorCode: null };
+      },
+    });
+    assert.equal(response.status, 200);
+  }
+  assert.deepEqual(sent, ['gm@rockhill.example:false', 'admin@drevvy.example:false']);
+});
+
+test('a failed membership lookup does not send a code or claim the dealership is missing', async () => {
+  let calls = 0;
+  const response = await handleDealerSignInCode(post('/api/dealer/v1/auth/code', {
+    email: 'gm@rockhill.example',
+  }, '203.0.113.94'), {
+    nowMs: NOW,
+    store: new MemoryRateLimitStore(),
+    lookupSignInEligibility: async () => 'lookup_failed',
+    sendSignInCode: async () => {
+      calls += 1;
+      return { errorCode: null };
+    },
+  });
+  const body = await response.json() as { error?: string };
+  assert.equal(response.status, 503);
+  assert.equal(body.error, 'unavailable');
+  assert.equal(calls, 0);
+});
+
+test('not-found sign-in still spends the rate limit and the timing floor', async () => {
+  const store = new MemoryRateLimitStore();
+  const waits: number[] = [];
+  for (let index = 0; index < DEALER_CODE_EMAIL_PER_QUARTER; index += 1) {
+    const response = await handleDealerSignInCode(post('/api/dealer/v1/auth/code', {
+      email: 'someone@gmail.com',
+    }, '203.0.113.95'), {
+      nowMs: NOW,
+      store,
+      minResponseMs: 25,
+      sleep: async (ms) => {
+        waits.push(ms);
+      },
+      sendSignInCode: async () => ({ errorCode: null }),
+    });
+    assert.equal(response.status, 404);
+  }
+  const limited = await handleDealerSignInCode(post('/api/dealer/v1/auth/code', {
+    email: 'someone@gmail.com',
+  }, '203.0.113.95'), {
+    nowMs: NOW,
+    store,
+    sendSignInCode: async () => ({ errorCode: null }),
+  });
+  assert.equal(limited.status, 429);
+  assert.equal(waits.length, DEALER_CODE_EMAIL_PER_QUARTER);
+  assert.equal(waits.every((ms) => ms > 0 && ms <= 25), true);
 });

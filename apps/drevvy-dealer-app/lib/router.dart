@@ -9,7 +9,7 @@ import 'screens/login_screen.dart';
 import 'screens/settings_screen.dart';
 import 'widgets/desk_scaffold.dart';
 
-GoRouter buildDeskRouter(DealerDesk desk) {
+GoRouter buildDeskRouter(DealerDesk desk, {bool? releaseMode}) {
   final rootKey = GlobalKey<NavigatorState>();
 
   return GoRouter(
@@ -25,7 +25,7 @@ GoRouter buildDeskRouter(DealerDesk desk) {
     routes: [
       GoRoute(
         path: '/login',
-        builder: (context, state) => const LoginScreen(),
+        builder: (context, state) => LoginScreen(releaseMode: releaseMode),
       ),
       StatefulShellRoute.indexedStack(
         builder: (context, state, navigationShell) {

@@ -11,9 +11,10 @@ void main() {
 }
 
 class DrevvyDeskApp extends StatefulWidget {
-  const DrevvyDeskApp({super.key, this.desk});
+  const DrevvyDeskApp({super.key, this.desk, this.releaseMode});
 
   final DealerDesk? desk;
+  final bool? releaseMode;
 
   @override
   State<DrevvyDeskApp> createState() => _DrevvyDeskAppState();
@@ -30,7 +31,7 @@ class _DrevvyDeskAppState extends State<DrevvyDeskApp> {
     super.initState();
     _ownsDesk = widget.desk == null;
     desk = widget.desk ?? DealerDesk();
-    router = buildDeskRouter(desk);
+    router = buildDeskRouter(desk, releaseMode: widget.releaseMode);
   }
 
   @override

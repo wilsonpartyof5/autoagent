@@ -1,11 +1,17 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../auth/stub_login.dart';
 import '../desk_scope.dart';
 import '../theme/dealer_theme.dart';
 import '../widgets/primary_button.dart';
 
 class LoginScreen extends StatefulWidget {
-  const LoginScreen({super.key});
+  const LoginScreen({super.key, this.releaseMode});
+
+  /// Null uses [kReleaseMode]. Tests pass true to prove a release build
+  /// rejects every code.
+  final bool? releaseMode;
 
   @override
   State<LoginScreen> createState() => _LoginScreenState();
@@ -24,7 +30,13 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
+  bool get _releaseMode => widget.releaseMode ?? kReleaseMode;
+
   void _sendCode() {
+    if (_releaseMode) {
+      setState(() => _error = dealerStubLoginClosedMessage);
+      return;
+    }
     final email = _email.text.trim();
     final looksLikeEmail = RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(email);
     if (!looksLikeEmail) {
@@ -38,8 +50,12 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   void _continue() {
-    if (!RegExp(r'^\d{6}$').hasMatch(_code.text.trim())) {
-      setState(() => _error = 'Enter any 6 digits. No code is checked.');
+    if (!dealerStubCodeAccepted(releaseMode: _releaseMode, code: _code.text)) {
+      setState(() {
+        _error = _releaseMode
+            ? dealerStubLoginClosedMessage
+            : 'Enter any 6 digits. No code is checked.';
+      });
       return;
     }
     DeskScope.of(context).signInDemo();
