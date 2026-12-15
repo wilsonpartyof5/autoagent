@@ -10,6 +10,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { DurableWindow } from '@/lib/shopper/durable-rate-limit';
 
 import { INVITE_ROLES, type InviteRole } from './team-invite-roles';
+import { registrableDomainOfWebsite } from './website-domain';
 import { isBlockedPersonalEmail, plainMailbox } from './work-email';
 
 export { INVITE_ROLES, type InviteRole };
@@ -45,6 +46,25 @@ export function sameMailbox(left: string | null | undefined, right: string | nul
   const a = plainMailbox(left);
   const b = plainMailbox(right);
   return Boolean(a && b && a === b);
+}
+
+const EXACT_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+/** Canonical website strings for an exact registrable-domain lookup. No leading wildcard. */
+export function exactDealershipWebsiteUrls(domain: string): readonly string[] | null {
+  const host = domain.trim().toLowerCase();
+  if (!EXACT_HOST.test(host)) return null;
+  return [`https://${host}`, `http://${host}`, `https://www.${host}`, `http://www.${host}`];
+}
+
+export function pickDealershipByDomain<T extends { id: string; website: string | null }>(
+  rows: readonly T[],
+  domain: string,
+): T | null {
+  const host = domain.trim().toLowerCase();
+  const matches = rows.filter((row) => registrableDomainOfWebsite(row.website) === host);
+  matches.sort((left, right) => left.id.localeCompare(right.id));
+  return matches[0] ?? null;
 }
 
 export function inviteLink(origin: string, token: string): string {

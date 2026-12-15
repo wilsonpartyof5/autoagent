@@ -4,8 +4,9 @@ import { privateNoStore } from '@/lib/http/private-no-store';
 import { takeDurableLimits, DurableRateLimitUnavailable, type DurableWindow } from '@/lib/shopper/durable-rate-limit';
 import { discoverClientIp } from '@/lib/public-discover/client-ip';
 
-import { emailDomain } from './work-email';
+import { emailDomain, plainMailbox } from './work-email';
 import { normalizeDealershipWebsite } from './website-domain';
+import { verificationForSignup } from './verification';
 import {
   acceptWindows,
   canInviteRole,
@@ -30,6 +31,7 @@ export type OpenInvite = {
   role: InviteRole;
   expiresAt: string;
   tokenHash: string;
+  invitedBy: string | null;
 };
 
 export type JoinRequestRow = {
@@ -60,7 +62,7 @@ export type TeamStore = {
   revokeInvite(id: string, dealershipId: string, nowIso: string): Promise<'revoked' | 'missing' | 'unavailable'>;
   findByHash(tokenHash: string, nowIso: string): Promise<OpenInvite | null | 'unavailable'>;
   listForEmail(email: string, nowIso: string): Promise<OpenInvite[] | 'unavailable'>;
-  acceptInvite(invite: OpenInvite, userId: string, nowIso: string): Promise<'accepted' | 'unavailable'>;
+  acceptInvite(invite: OpenInvite, userId: string, nowIso: string, email: string): Promise<'accepted' | 'missing' | 'unavailable'>;
   findDealershipByDomain(domain: string): Promise<{ id: string; name: string; website: string | null } | null | 'unavailable'>;
   isMember(userId: string, dealershipId: string): Promise<boolean | 'unavailable'>;
   requestJoin(row: { dealershipId: string; userId: string; emailDomain: string }): Promise<'requested' | 'duplicate' | 'unavailable'>;
@@ -71,7 +73,7 @@ export type TeamStore = {
     actorId: string;
     status: 'approved' | 'denied';
     nowIso: string;
-  }): Promise<{ userId: string; emailDomain: string } | 'missing' | 'unavailable'>;
+  }): Promise<{ userId: string; emailDomain: string } | 'missing' | 'forbidden' | 'unavailable'>;
   grantMember(userId: string, dealershipId: string, role: InviteRole): Promise<'granted' | 'already' | 'unavailable'>;
   recordVerification(input: {
     userId: string;
@@ -79,7 +81,7 @@ export type TeamStore = {
     method: 'domain_match' | 'unmatched';
     emailDomain: string;
     matchedDealershipId: string | null;
-  }): Promise<'recorded' | 'unavailable'>;
+  }): Promise<'pending' | 'verified' | 'rejected' | 'unavailable'>;
   websiteDomain(dealershipId: string): Promise<string | null | 'unavailable'>;
 };
 
@@ -137,6 +139,7 @@ export async function handleCreateInvite(request: Request, deps: TeamDeps): Prom
   const role = inviteRole(record.role);
   const dealershipId = typeof record.dealershipId === 'string' ? record.dealershipId : '';
   if (!email || !role || !dealershipId) return json({ error: 'invalid_body' }, 400);
+  if (sameMailbox(email, deps.actor.email)) return json({ error: 'self_invite' }, 400);
   if (!canInviteRole(rooftopRole(deps.actor, dealershipId))) {
     return json({ error: 'forbidden' }, 403);
   }
@@ -218,21 +221,26 @@ export async function handleAcceptInvite(request: Request, deps: TeamDeps): Prom
   const invite = await inviteFromBody(record, deps, nowIso);
   if (invite === 'unavailable') return json({ error: 'team_unavailable' }, 503);
   if (!invite || !sameMailbox(invite.email, deps.actor.email)) return json({ error: 'not_found' }, 404);
-  const accepted = await deps.store.acceptInvite(invite, deps.actor.userId, nowIso);
+  if (invite.invitedBy && invite.invitedBy === deps.actor.userId) return json({ error: 'not_found' }, 404);
+  const mailbox = plainMailbox(deps.actor.email);
+  if (!mailbox) return json({ error: 'not_found' }, 404);
+  const accepted = await deps.store.acceptInvite(invite, deps.actor.userId, nowIso, mailbox);
+  if (accepted === 'missing') return json({ error: 'not_found' }, 404);
   if (accepted === 'unavailable') return json({ error: 'team_unavailable' }, 503);
   const domain = emailDomain(deps.actor.email);
   const website = await deps.store.websiteDomain(invite.dealershipId);
-  const matched = website !== 'unavailable' && domain && website === domain;
-  await deps.store.recordVerification({
+  const matched = website !== 'unavailable' && Boolean(domain) && website === domain;
+  const signup = verificationForSignup(matched ? 'website' : 'none', domain);
+  const recorded = await deps.store.recordVerification({
     userId: deps.actor.userId,
-    status: matched ? 'verified' : 'pending',
-    method: matched ? 'domain_match' : 'unmatched',
+    status: signup.status,
+    method: signup.method === 'domain_match' ? 'domain_match' : 'unmatched',
     emailDomain: domain ?? '',
     matchedDealershipId: matched ? invite.dealershipId : null,
   });
   return json({
     ok: true,
-    redirectTo: matched ? '/dealer/inbox' : '/dealer/welcome',
+    redirectTo: recorded === 'verified' ? '/dealer/inbox' : '/dealer/welcome',
   }, 200);
 }
 
@@ -292,13 +300,15 @@ export async function handleDecideJoin(request: Request, id: string, deps: TeamD
   });
   if (saved === 'unavailable') return json({ error: 'team_unavailable' }, 503);
   if (saved === 'missing') return json({ error: 'not_found' }, 404);
+  if (saved === 'forbidden') return json({ error: 'forbidden' }, 403);
   if (decision === 'approved') {
     const granted = await deps.store.grantMember(saved.userId, dealershipId, 'salesperson');
     if (granted === 'unavailable') return json({ error: 'team_unavailable' }, 503);
+    const signup = verificationForSignup('website', saved.emailDomain);
     await deps.store.recordVerification({
       userId: saved.userId,
-      status: 'verified',
-      method: 'domain_match',
+      status: signup.status,
+      method: signup.method === 'domain_match' ? 'domain_match' : 'unmatched',
       emailDomain: saved.emailDomain,
       matchedDealershipId: dealershipId,
     });

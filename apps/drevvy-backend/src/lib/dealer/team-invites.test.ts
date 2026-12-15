@@ -15,7 +15,8 @@ import {
   type TeamDeps,
   type TeamStore,
 } from './team-invites-http';
-import { hashInviteToken } from './team-invites';
+import { exactDealershipWebsiteUrls, hashInviteToken, pickDealershipByDomain } from './team-invites';
+import { messagingBlockForStatus, nextSelfServeVerification } from './verification';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SQL = join(HERE, '../../../../../supabase/migrations/20261215133000_dealer_join_requests.sql');
@@ -141,6 +142,102 @@ test('invites and join requests are rate limited per account', async () => {
   assert.equal(store.invites.length, 1);
 });
 
+test('a rejected owner cannot invite or accept their own mailbox back to verified', async () => {
+  const store = memoryStore();
+  store.verifications.push({ userId: 'owner-1', status: 'rejected' });
+  const self = await handleCreateInvite(jsonRequest({
+    email: 'owner@rockhillgmc.com',
+    role: 'salesperson',
+    dealershipId: 'roof-1',
+  }), deps(owner, store));
+  assert.equal(self.status, 400);
+  assert.equal(store.invites.length, 0);
+
+  const token = 'self-invite-token-value-long-enough';
+  store.invites.push({
+    id: 'invite-self',
+    dealershipId: 'roof-1',
+    dealershipName: 'Rock Hill GMC',
+    email: 'owner@rockhillgmc.com',
+    role: 'salesperson',
+    expiresAt: '2026-12-22T00:00:00.000Z',
+    tokenHash: hashInviteToken(token),
+    invitedBy: 'owner-1',
+    acceptedAt: null,
+    revokedAt: null,
+  });
+  const accepted = await handleAcceptInvite(jsonRequest({ token }), deps(owner, store));
+  assert.equal(accepted.status, 404);
+  assert.equal(store.members.length, 0);
+  assert.equal(store.verifications[0]?.status, 'rejected');
+  assert.equal(messagingBlockForStatus('rejected'), 'verification_required');
+
+  store.invites[0]!.invitedBy = 'gm-2';
+  const fromSomeoneElse = await handleAcceptInvite(jsonRequest({ token }), deps(owner, store));
+  const body = await fromSomeoneElse.json() as { redirectTo?: string };
+  assert.equal(fromSomeoneElse.status, 200);
+  assert.equal(body.redirectTo, '/dealer/welcome');
+  assert.equal(store.verifications[0]?.status, 'rejected');
+  assert.equal(store.members.length, 1);
+});
+
+test('a revoke that lands first keeps the invite from adding a member', async () => {
+  const store = memoryStore();
+  const created = await handleCreateInvite(jsonRequest({
+    email: 'rep@rockhillgmc.com',
+    role: 'salesperson',
+    dealershipId: 'roof-1',
+  }), deps(owner, store));
+  const token = ((await created.json()) as { link: string }).link.split('/').pop() ?? '';
+  store.invites[0]!.revokedAt = '2026-12-15T00:00:00.000Z';
+  const accepted = await handleAcceptInvite(jsonRequest({ token }), deps({
+    userId: 'rep-1',
+    email: 'rep@rockhillgmc.com',
+    rooftops: [],
+  }, store));
+  assert.equal(accepted.status, 404);
+  assert.equal(store.members.length, 0);
+  assert.equal(store.verifications.length, 0);
+  const source = readFileSync(join(HERE, 'team-invites-store.ts'), 'utf8');
+  const claim = source.indexOf(".is('accepted_at', null)");
+  const member = source.indexOf("from('user_dealerships').insert");
+  assert.ok(claim > 0 && member > claim);
+  assert.match(source, /\.eq\('email', email\)/);
+  assert.match(source, /\.is\('revoked_at', null\)/);
+  assert.match(source, /\.gt\('expires_at', nowIso\)/);
+  assert.equal(source.includes("ilike('marketcheck_website_url'"), false);
+});
+
+test('an owner cannot approve their own join request, and domain lookup is an exact match', async () => {
+  const store = memoryStore();
+  store.joins.push({ id: 'join-self', userId: 'owner-1', emailDomain: 'rockhillgmc.com', status: 'pending' });
+  const self = await handleDecideJoin(jsonRequest({
+    action: 'approve',
+    dealershipId: 'roof-1',
+  }), 'join-self', deps(owner, store));
+  assert.equal(self.status, 403);
+  assert.equal(store.members.length, 0);
+  assert.equal(store.joins[0]?.status, 'pending');
+
+  const picked = pickDealershipByDomain([
+    { id: 'roof-b', website: 'https://notrockhillgmc.com' },
+    { id: 'roof-c', website: 'https://www.rockhillgmc.com/used' },
+    { id: 'roof-a', website: 'https://rockhillgmc.com' },
+  ], 'rockhillgmc.com');
+  assert.equal(picked?.id, 'roof-a');
+  assert.equal(pickDealershipByDomain([{ id: 'evil', website: 'https://evilrockhillgmc.com' }], 'rockhillgmc.com'), null);
+  assert.deepEqual(exactDealershipWebsiteUrls('rockhillgmc.com'), [
+    'https://rockhillgmc.com',
+    'http://rockhillgmc.com',
+    'https://www.rockhillgmc.com',
+    'http://www.rockhillgmc.com',
+  ]);
+  assert.equal(exactDealershipWebsiteUrls('rockhill%'), null);
+  const left = nextSelfServeVerification({ current: 'rejected', requested: 'verified', emailDomain: 'rockhillgmc.com' });
+  assert.equal(left.action, 'leave');
+  if (left.action === 'leave') assert.equal(left.status, 'rejected');
+});
+
 test('join requests stay locked to the service role', () => {
   const sql = readFileSync(SQL, 'utf8');
   assert.match(sql, /enable row level security/);
@@ -173,13 +270,15 @@ function deps(actor: TeamActor, store: TeamStore): TeamDeps {
   };
 }
 
+type MemoryInvite = OpenInvite & { acceptedAt: string | null; revokedAt: string | null };
+
 function memoryStore(): TeamStore & {
-  invites: OpenInvite[];
+  invites: MemoryInvite[];
   members: Array<{ userId: string; dealershipId: string; role: string }>;
   joins: Array<{ id: string; userId: string; emailDomain: string; status: string }>;
   verifications: Array<{ userId: string; status: string }>;
 } {
-  const invites: OpenInvite[] = [];
+  const invites: MemoryInvite[] = [];
   const members: Array<{ userId: string; dealershipId: string; role: string }> = [];
   const joins: Array<{ id: string; userId: string; emailDomain: string; status: string }> = [];
   const verifications: Array<{ userId: string; status: string }> = [];
@@ -194,6 +293,9 @@ function memoryStore(): TeamStore & {
         role: row.role,
         expiresAt: row.expiresAt,
         tokenHash: row.tokenHash,
+        invitedBy: row.invitedBy,
+        acceptedAt: null,
+        revokedAt: null,
       });
       return 'inserted';
     },
@@ -209,7 +311,10 @@ function memoryStore(): TeamStore & {
     async listForEmail(email) {
       return invites.filter((row) => row.email === email);
     },
-    async acceptInvite(invite, userId) {
+    async acceptInvite(invite, userId, nowIso, email) {
+      const row = invites.find((item) => item.id === invite.id);
+      if (!row || row.email !== email || row.revokedAt || row.acceptedAt || row.expiresAt <= nowIso) return 'missing';
+      row.acceptedAt = nowIso;
       members.push({ userId, dealershipId: invite.dealershipId, role: invite.role });
       return 'accepted';
     },
@@ -236,6 +341,7 @@ function memoryStore(): TeamStore & {
     async decideJoin(input) {
       const row = joins.find((item) => item.id === input.id && item.status === 'pending');
       if (!row) return 'missing';
+      if (row.userId === input.actorId) return 'forbidden';
       row.status = input.status;
       return { userId: row.userId, emailDomain: row.emailDomain };
     },
@@ -244,8 +350,19 @@ function memoryStore(): TeamStore & {
       return 'granted';
     },
     async recordVerification(input) {
-      verifications.push({ userId: input.userId, status: input.status });
-      return 'recorded';
+      const existing = verifications.find((row) => row.userId === input.userId);
+      const decision = nextSelfServeVerification({
+        current: existing?.status,
+        requested: input.status,
+        emailDomain: input.emailDomain,
+      });
+      if (decision.action === 'leave') return decision.status;
+      if (existing) {
+        existing.status = decision.status;
+        return decision.status;
+      }
+      verifications.push({ userId: input.userId, status: decision.status });
+      return decision.status;
     },
     async websiteDomain() {
       return 'rockhillgmc.com';

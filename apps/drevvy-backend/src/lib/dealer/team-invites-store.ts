@@ -1,19 +1,22 @@
 import { createAdminClient } from '@/lib/supabase/admin';
 
+import { exactDealershipWebsiteUrls, pickDealershipByDomain } from './team-invites';
 import { registrableDomainOfWebsite } from './website-domain';
-import { missingVerificationRelation } from './verification';
+import { missingVerificationRelation, nextSelfServeVerification } from './verification';
 import type { InviteRole, } from './team-invites';
 import type { JoinRequestRow, OpenInvite, TeamStore } from './team-invites-http';
 
 type QueryResult = { data: unknown; error: { message: string; code?: string } | null };
 
 type Builder = {
-  select: (columns: string) => Builder;
+  select: (columns: string) => Builder & PromiseLike<QueryResult>;
   eq: (column: string, value: string) => Builder & PromiseLike<QueryResult>;
+  neq: (column: string, value: string) => Builder;
   ilike: (column: string, value: string) => Builder;
   is: (column: string, value: null) => Builder;
   gt: (column: string, value: string) => Builder;
   in: (column: string, values: readonly string[]) => Builder;
+  order: (column: string, options: { ascending: boolean }) => Builder;
   limit: (count: number) => Promise<QueryResult>;
   insert: (row: Record<string, unknown>) => Promise<QueryResult>;
   update: (row: Record<string, unknown>) => Builder;
@@ -54,6 +57,7 @@ function inviteFrom(row: unknown): OpenInvite | null {
     role,
     expiresAt,
     tokenHash,
+    invitedBy: text(record.invited_by),
   };
 }
 
@@ -74,7 +78,7 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
     async listRooftopInvites(dealershipId, nowIso) {
       const listed = await client
         .from('dealer_invites')
-        .select('id, dealership_id, email, role, token_hash, expires_at')
+        .select('id, dealership_id, email, role, token_hash, expires_at, invited_by')
         .eq('dealership_id', dealershipId)
         .is('accepted_at', null)
         .is('revoked_at', null)
@@ -94,7 +98,7 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
     async findByHash(tokenHash, nowIso) {
       const found = await client
         .from('dealer_invites')
-        .select('id, dealership_id, email, role, token_hash, expires_at, accepted_at, revoked_at')
+        .select('id, dealership_id, email, role, token_hash, expires_at, accepted_at, revoked_at, invited_by')
         .eq('token_hash', tokenHash)
         .limit(1);
       if (found.error) return 'unavailable';
@@ -107,7 +111,7 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
     async listForEmail(email, nowIso) {
       const listed = await client
         .from('dealer_invites')
-        .select('id, dealership_id, email, role, token_hash, expires_at')
+        .select('id, dealership_id, email, role, token_hash, expires_at, invited_by')
         .ilike('email', email.replace(/[\\%_]/g, (char) => `\\${char}`))
         .is('accepted_at', null)
         .is('revoked_at', null)
@@ -119,7 +123,19 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
         return invite ? [invite] : [];
       });
     },
-    async acceptInvite(invite, userId, nowIso) {
+    async acceptInvite(invite, userId, nowIso, email) {
+      const claimed = await client
+        .from('dealer_invites')
+        .update({ accepted_at: nowIso })
+        .eq('id', invite.id)
+        .eq('email', email)
+        .is('revoked_at', null)
+        .is('accepted_at', null)
+        .gt('expires_at', nowIso)
+        .select('id');
+      if (claimed.error) return 'unavailable';
+      const won = Array.isArray(claimed.data) ? claimed.data[0] : null;
+      if (!won) return 'missing';
       const member = await client.from('user_dealerships').insert({
         user_id: userId,
         dealership_id: invite.dealershipId,
@@ -128,28 +144,26 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
       if (member.error && member.error.code !== '23505' && !/duplicate key/i.test(member.error.message)) {
         return 'unavailable';
       }
-      const saved = await client.from('dealer_invites').update({ accepted_at: nowIso }).eq('id', invite.id);
-      if (saved.error) return 'unavailable';
       return 'accepted';
     },
     async findDealershipByDomain(domain) {
+      const urls = exactDealershipWebsiteUrls(domain);
+      if (!urls) return null;
       const listed = await client
         .from('dealerships')
         .select('id, name, marketcheck_website_url')
-        .ilike('marketcheck_website_url', `%${domain.replace(/[\\%_]/g, (char) => `\\${char}`)}%`)
+        .in('marketcheck_website_url', urls)
+        .order('id', { ascending: true })
         .limit(20);
       if (listed.error) return 'unavailable';
-      const rows = Array.isArray(listed.data) ? listed.data : [];
-      for (const row of rows) {
-        if (!row || typeof row !== 'object') continue;
+      const rows = (Array.isArray(listed.data) ? listed.data : []).flatMap((row) => {
+        if (!row || typeof row !== 'object') return [];
         const record = row as { id?: unknown; name?: unknown; marketcheck_website_url?: unknown };
-        const website = text(record.marketcheck_website_url);
-        if (registrableDomainOfWebsite(website) !== domain) continue;
         const id = text(record.id);
-        if (!id) continue;
-        return { id, name: text(record.name) ?? 'Dealership', website };
-      }
-      return null;
+        if (!id) return [];
+        return [{ id, name: text(record.name) ?? 'Dealership', website: text(record.marketcheck_website_url) }];
+      });
+      return pickDealershipByDomain(rows, domain);
     },
     async isMember(userId, dealershipId) {
       const found = await client
@@ -205,6 +219,7 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
       const userId = text(row.user_id);
       const emailDomain = text(row.email_domain);
       if (!userId || !emailDomain) return 'missing';
+      if (userId === input.actorId) return 'forbidden';
       const saved = await client.from('dealer_join_requests').update({
         status: input.status,
         decided_by: input.actorId,
@@ -231,21 +246,29 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
       const current = Array.isArray(existing.data)
         ? text((existing.data[0] as { status?: unknown } | undefined)?.status)
         : null;
-      if (current === 'verified') return 'recorded';
-      if (current && input.status !== 'verified') return 'recorded';
+      const decision = nextSelfServeVerification({
+        current,
+        requested: input.status,
+        emailDomain: input.emailDomain,
+      });
+      if (decision.action === 'leave') return decision.status;
       const row = {
         user_id: input.userId,
-        status: input.status,
+        status: decision.status,
         method: input.method,
         email_domain: input.emailDomain,
         matched_dealership_id: input.matchedDealershipId,
         updated_at: new Date().toISOString(),
       };
-      const write = current
-        ? await client.from('dealer_verifications').update(row).eq('user_id', input.userId)
-        : await client.from('dealer_verifications').insert(row);
+      const write = decision.action === 'insert'
+        ? await client.from('dealer_verifications').insert(row)
+        : await client.from('dealer_verifications').update(row).eq('user_id', input.userId).neq('status', 'rejected').select('status');
       if (write.error) return 'unavailable';
-      return 'recorded';
+      if (decision.action === 'update') {
+        const saved = Array.isArray(write.data) ? write.data[0] : null;
+        if (!saved) return 'rejected';
+      }
+      return decision.status;
     },
     async websiteDomain(dealershipId) {
       const found = await client
