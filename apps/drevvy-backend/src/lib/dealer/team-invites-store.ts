@@ -24,7 +24,10 @@ type Builder = {
   delete: () => Builder;
 };
 
-type TeamDb = { from: (table: string) => Builder };
+type TeamDb = {
+  from: (table: string) => Builder;
+  rpc: (fn: string, args: Record<string, unknown>) => Promise<QueryResult>;
+};
 
 function db(): TeamDb {
   return createAdminClient() as unknown as TeamDb;
@@ -38,25 +41,21 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null;
 }
 
-const AUTH_PAGE_SIZE = 200;
-const AUTH_PAGE_CAP = 5;
-
 export type AuthUserRecord = { id: string; email: string | null };
 
 export type AuthDirectory = {
   emailForUser(userId: string): Promise<string | null | 'unavailable'>;
   usersWithMailbox(email: string): Promise<AuthUserRecord[] | 'unavailable' | 'truncated'>;
+  emailsForUsers(userIds: readonly string[]): Promise<AuthUserRecord[] | 'unavailable'>;
 };
 
 type AuthDirectoryOptions = {
-  fetchImpl?: typeof fetch;
-  url?: string | null;
-  serviceKey?: string | null;
   getUserById?: (userId: string) => Promise<{ email: string | null } | null | 'unavailable'>;
+  usersForMailbox?: (email: string) => Promise<AuthUserRecord[] | 'unavailable' | 'truncated'>;
+  emailsForUsers?: (userIds: readonly string[]) => Promise<AuthUserRecord[] | 'unavailable'>;
 };
 
 export function createAuthDirectory(options: AuthDirectoryOptions = {}): AuthDirectory {
-  const fetchImpl = options.fetchImpl ?? fetch;
   return {
     async emailForUser(userId) {
       if (options.getUserById) {
@@ -76,75 +75,43 @@ export function createAuthDirectory(options: AuthDirectoryOptions = {}): AuthDir
     async usersWithMailbox(email) {
       const key = mailboxKey(email);
       if (!key) return [];
-      const url = options.url === undefined ? process.env.NEXT_PUBLIC_SUPABASE_URL : options.url;
-      const serviceKey = options.serviceKey === undefined ? process.env.SUPABASE_SERVICE_ROLE_KEY : options.serviceKey;
-      if (!url || !serviceKey) return 'unavailable';
-      const at = key.lastIndexOf('@');
-      const local = key.slice(0, at);
-      const found = new Map<string, AuthUserRecord>();
-      for (const filter of [key, `${local}+`]) {
-        const page = await listAuthUsers(fetchImpl, url, serviceKey, filter);
-        if (page === 'unavailable' || page === 'truncated') return page;
-        for (const user of page) {
-          if (mailboxKey(user.email) === key) found.set(user.id, user);
-        }
+      if (options.usersForMailbox) return options.usersForMailbox(key);
+      try {
+        const admin = createAdminClient();
+        const found = await admin.rpc('dealer_auth_users_for_mailbox', { p_email: key });
+        if (found.error) return 'unavailable';
+        return usersFromMailboxRpc(found.data);
+      } catch {
+        return 'unavailable';
       }
-      return [...found.values()];
+    },
+    async emailsForUsers(userIds) {
+      if (userIds.length === 0) return [];
+      if (options.emailsForUsers) return options.emailsForUsers(userIds);
+      try {
+        const admin = createAdminClient();
+        const found = await admin.rpc('dealer_auth_emails_for_ids', { p_ids: [...userIds] });
+        if (found.error) return 'unavailable';
+        const parsed = usersFromEmailRpc(found.data);
+        return parsed ?? 'unavailable';
+      } catch {
+        return 'unavailable';
+      }
     },
   };
 }
 
-async function listAuthUsers(
-  fetchImpl: typeof fetch,
-  url: string,
-  serviceKey: string,
-  filter: string,
-): Promise<AuthUserRecord[] | 'unavailable' | 'truncated'> {
-  const collected: AuthUserRecord[] = [];
-  for (let page = 1; page <= AUTH_PAGE_CAP; page += 1) {
-    let response: Response;
-    try {
-      const endpoint = new URL('/auth/v1/admin/users', url);
-      endpoint.searchParams.set('page', String(page));
-      endpoint.searchParams.set('per_page', String(AUTH_PAGE_SIZE));
-      endpoint.searchParams.set('filter', filter);
-      response = await fetchImpl(endpoint, {
-        headers: {
-          apikey: serviceKey,
-          authorization: `Bearer ${serviceKey}`,
-        },
-      });
-    } catch {
-      return 'unavailable';
-    }
-    if (!response.ok) return 'unavailable';
-    let body: unknown;
-    try {
-      body = await response.json();
-    } catch {
-      return 'unavailable';
-    }
-    const users = authUsersFrom(body);
-    if (!users) return 'unavailable';
-    collected.push(...users);
-    const totalHeader = response.headers.get('x-total-count');
-    const total = totalHeader === null ? null : Number(totalHeader);
-    if (totalHeader !== null && !Number.isFinite(total)) return 'unavailable';
-    if (users.length < AUTH_PAGE_SIZE) return collected;
-    if (total !== null && collected.length >= total) return collected;
-  }
-  return 'truncated';
+function usersFromMailboxRpc(data: unknown): AuthUserRecord[] | 'truncated' | 'unavailable' {
+  if (!data || typeof data !== 'object') return 'unavailable';
+  const record = data as { users?: unknown; truncated?: unknown };
+  if (record.truncated === true) return 'truncated';
+  return usersFromEmailRpc(record.users) ?? 'unavailable';
 }
 
-function authUsersFrom(body: unknown): AuthUserRecord[] | null {
-  const list = Array.isArray(body)
-    ? body
-    : body && typeof body === 'object' && Array.isArray((body as { users?: unknown }).users)
-      ? (body as { users: unknown[] }).users
-      : null;
-  if (!list) return null;
+function usersFromEmailRpc(data: unknown): AuthUserRecord[] | null {
+  if (!Array.isArray(data)) return null;
   const records: AuthUserRecord[] = [];
-  for (const row of list) {
+  for (const row of data) {
     if (!row || typeof row !== 'object') continue;
     const record = row as { id?: unknown; email?: unknown };
     if (typeof record.id !== 'string') continue;
@@ -200,6 +167,7 @@ export function createTeamStore(client: TeamDb = db(), auth: AuthDirectory = cre
         .is('accepted_at', null)
         .is('revoked_at', null)
         .gt('expires_at', nowIso)
+        .order('expires_at', { ascending: true })
         .limit(100);
       if (listed.error) return missingTeamTable(listed.error.message) ? 'unavailable' : 'unavailable';
       return (Array.isArray(listed.data) ? listed.data : []).flatMap((row) => {
@@ -233,6 +201,7 @@ export function createTeamStore(client: TeamDb = db(), auth: AuthDirectory = cre
         .is('accepted_at', null)
         .is('revoked_at', null)
         .gt('expires_at', nowIso)
+        .order('expires_at', { ascending: true })
         .limit(20);
       if (listed.error) return missingTeamTable(listed.error.message) ? 'unavailable' : 'unavailable';
       return (Array.isArray(listed.data) ? listed.data : []).flatMap((row) => {
@@ -241,56 +210,16 @@ export function createTeamStore(client: TeamDb = db(), auth: AuthDirectory = cre
       });
     },
     async acceptInvite(invite, userId, nowIso, email) {
-      const claimed = await client
-        .from('dealer_invites')
-        .update({ accepted_at: nowIso })
-        .eq('id', invite.id)
-        .eq('email', email)
-        .is('revoked_at', null)
-        .is('accepted_at', null)
-        .gt('expires_at', nowIso)
-        .select('id');
-      if (claimed.error) return 'unavailable';
-      const won = Array.isArray(claimed.data) ? claimed.data[0] : null;
-      if (!won) return 'missing';
-      const member = await client.from('user_dealerships').insert({
-        user_id: userId,
-        dealership_id: invite.dealershipId,
-        role: invite.role,
+      const saved = await client.rpc('accept_dealer_invite', {
+        p_invite_id: invite.id,
+        p_user_id: userId,
+        p_email: email,
+        p_now: nowIso,
       });
-      const duplicate = Boolean(
-        member.error && (member.error.code === '23505' || /duplicate key/i.test(member.error.message)),
-      );
-      if (member.error && !duplicate) {
-        const released = await client
-          .from('dealer_invites')
-          .update({ accepted_at: null })
-          .eq('id', invite.id)
-          .eq('accepted_at', nowIso)
-          .select('id');
-        if (released.error) return 'unavailable';
-        return 'unavailable';
-      }
-      // The claim and the membership insert are separate statements. Re-read the
-      // invite and remove a membership this call inserted if the invite was
-      // revoked in between. A crash between those writes still needs a transaction.
-      const current = await client
-        .from('dealer_invites')
-        .select('id, revoked_at')
-        .eq('id', invite.id)
-        .limit(1);
-      if (current.error || !Array.isArray(current.data)) return 'unavailable';
-      const row = current.data[0] as { revoked_at?: unknown } | undefined;
-      if (row && !text(row.revoked_at)) return 'accepted';
-      if (!duplicate) {
-        const removed = await client
-          .from('user_dealerships')
-          .delete()
-          .eq('user_id', userId)
-          .eq('dealership_id', invite.dealershipId);
-        if (removed.error) return 'unavailable';
-      }
-      return 'missing';
+      if (saved.error) return 'unavailable';
+      const status = text(saved.data);
+      if (status === 'accepted' || status === 'missing') return status;
+      return 'unavailable';
     },
     async findDealershipByDomain(domain) {
       const urls = exactDealershipWebsiteUrls(domain);
@@ -338,6 +267,8 @@ export function createTeamStore(client: TeamDb = db(), auth: AuthDirectory = cre
         .select('id, dealership_id, user_id, email_domain, created_at')
         .eq('dealership_id', dealershipId)
         .eq('status', 'pending')
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
         .limit(100);
       if (listed.error) return 'unavailable';
       const rows = (Array.isArray(listed.data) ? listed.data : []).flatMap((row) => {
@@ -422,10 +353,18 @@ export function createTeamStore(client: TeamDb = db(), auth: AuthDirectory = cre
     async rejectedMailbox(email) {
       const key = mailboxKey(email);
       if (!key) return false;
+      const stamped = await client
+        .from('dealer_verifications')
+        .select('user_id')
+        .eq('mailbox_key', key)
+        .eq('status', 'rejected')
+        .limit(1);
+      if (stamped.error) return 'unavailable';
+      if (Array.isArray(stamped.data) && stamped.data.length > 0) return true;
       const users = await auth.usersWithMailbox(key);
       if (users === 'unavailable') return 'unavailable';
       if (users === 'truncated') return true;
-      const ids = users.map((user) => user.id);
+      const ids = users.filter((user) => mailboxKey(user.email) === key).map((user) => user.id);
       if (ids.length === 0) return false;
       const rejected = await client
         .from('dealer_verifications')
@@ -450,12 +389,11 @@ export function createTeamStore(client: TeamDb = db(), auth: AuthDirectory = cre
 }
 
 async function withEmails(auth: AuthDirectory, rows: JoinRequestRow[]): Promise<JoinRequestRow[]> {
-  const next: JoinRequestRow[] = [];
-  for (const row of rows) {
-    const email = await auth.emailForUser(row.userId);
-    next.push({ ...row, email: email && email !== 'unavailable' ? email : null });
-  }
-  return next;
+  if (rows.length === 0) return rows;
+  const listed = await auth.emailsForUsers(rows.map((row) => row.userId));
+  if (listed === 'unavailable') return rows.map((row) => ({ ...row, email: null }));
+  const emails = new Map(listed.map((user) => [user.id, user.email]));
+  return rows.map((row) => ({ ...row, email: emails.get(row.userId) ?? null }));
 }
 
 export async function userHasOpenInvite(email: string | null | undefined): Promise<boolean> {

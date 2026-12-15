@@ -139,6 +139,38 @@ test('the review list is keyset paged and a non-admin gets 403', async () => {
   }
 });
 
+test('rejection stores the plus-stripped mailbox and does not reject without it', async () => {
+  const db = memoryReviewDb();
+  const rejected = await handleReviewDecision(new Request('https://admin.drevvy.com/api/dealer/v1/verification/review/user', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'reject', note: 'Not this rooftop.' }),
+  }), USER, {
+    identify: async () => ({ userId: ADMIN, email: 'admin@drevvy.com' }),
+    db: db.db,
+    now: () => '2026-12-15T02:00:00.000Z',
+    mailboxKeyForUser: async () => 'owner@rockhillgmc.com',
+  });
+  assert.equal(rejected.status, 200);
+  const row = db.rows.find((item) => item.user_id === USER);
+  assert.equal(row?.status, 'rejected');
+  assert.equal(row?.mailbox_key, 'owner@rockhillgmc.com');
+
+  const closed = memoryReviewDb();
+  const blocked = await handleReviewDecision(new Request('https://admin.drevvy.com/api/dealer/v1/verification/review/user', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'reject' }),
+  }), USER, {
+    identify: async () => ({ userId: ADMIN, email: 'admin@drevvy.com' }),
+    db: closed.db,
+    now: () => '2026-12-15T02:00:00.000Z',
+    mailboxKeyForUser: async () => 'unavailable',
+  });
+  assert.equal(blocked.status, 503);
+  assert.equal(closed.rows.find((item) => item.user_id === USER)?.status, 'pending');
+  const review = readFileSync(join(HERE, 'verification-review.ts'), 'utf8');
+  assert.match(review, /mailboxKey\(found\.data\.user\?\.email\)/);
+});
+
 test('verification migration locks the tables down and backfills current members', () => {
   const sql = readFileSync(MIGRATION, 'utf8');
   assert.match(sql, /enable row level security/);
@@ -166,7 +198,11 @@ function unusedDb(): VerificationDb {
   return { from: () => { throw new Error('should not read'); } } as unknown as VerificationDb;
 }
 
-function memoryReviewDb(): { db: VerificationDb; events: EventRow[] } {
+function memoryReviewDb(): {
+  db: VerificationDb;
+  events: EventRow[];
+  rows: Array<{ user_id: string; status: string; mailbox_key: string | null }>;
+} {
   const rows = [
     dbRow(USER, '2026-12-15T00:00:00.000Z', false),
     dbRow(ADMIN, '2026-12-15T00:00:01.000Z', false),
@@ -215,6 +251,7 @@ function memoryReviewDb(): { db: VerificationDb; events: EventRow[] } {
               const row = rows.find((item) => item.user_id === value);
               if (row && patch.video_call_done === true) row.video_call_done = true;
               if (row && typeof patch.status === 'string') row.status = patch.status;
+              if (row && typeof patch.mailbox_key === 'string') row.mailbox_key = patch.mailbox_key;
               return Promise.resolve({ data: null, error: null });
             },
           };
@@ -222,7 +259,7 @@ function memoryReviewDb(): { db: VerificationDb; events: EventRow[] } {
       };
     },
   };
-  return { db: db as unknown as VerificationDb, events };
+  return { db: db as unknown as VerificationDb, events, rows };
 }
 
 function dbRow(userId: string, createdAt: string, videoCallDone: boolean) {
@@ -237,6 +274,7 @@ function dbRow(userId: string, createdAt: string, videoCallDone: boolean) {
     approved_by: null,
     approved_at: null,
     approval_note: null,
+    mailbox_key: null as string | null,
     created_at: createdAt,
   };
 }

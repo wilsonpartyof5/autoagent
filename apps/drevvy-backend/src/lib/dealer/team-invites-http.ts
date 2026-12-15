@@ -10,6 +10,7 @@ import { verificationForSignup } from './verification';
 import {
   acceptWindows,
   canInviteRole,
+  decideJoinWindows,
   hashInviteToken,
   hashRateLimitIp,
   inviteLink,
@@ -85,7 +86,7 @@ export type TeamStore = {
   }): Promise<'pending' | 'verified' | 'rejected' | 'unavailable'>;
   websiteDomain(dealershipId: string): Promise<string | null | 'unavailable'>;
   emailForUser(userId: string): Promise<string | null | 'unavailable'>;
-  /** True when any auth user with this +tag-stripped mailbox is rejected. */
+  /** True when this plus-stripped mailbox is rejected, including a stored key whose auth email later changed. */
   rejectedMailbox(email: string): Promise<boolean | 'unavailable'>;
 };
 
@@ -301,6 +302,12 @@ export async function handleDecideJoin(request: Request, id: string, deps: TeamD
   const decision = action.action === 'approve' ? 'approved' : action.action === 'deny' ? 'denied' : null;
   if (!decision || !dealershipId) return json({ error: 'invalid_body' }, 400);
   if (!canInviteRole(rooftopRole(deps.actor, dealershipId))) return json({ error: 'forbidden' }, 403);
+  const blocked = await gate(deps, decideJoinWindows({
+    ipHash: deps.ipHash ?? 'unknown',
+    userId: deps.actor.userId,
+    dealershipId,
+  }));
+  if (blocked) return blocked;
   const nowIso = new Date(deps.nowMs ?? Date.now()).toISOString();
   const saved = await deps.store.decideJoin({
     id,
