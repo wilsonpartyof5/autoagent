@@ -261,6 +261,21 @@ export function plainMailbox(value: string | null | undefined): string | null {
   return `${local}@${domain}`;
 }
 
+/**
+ * Identity comparison only. Drops a +tag the way the auth rate-limit key does.
+ * The address stored and sent to Auth keeps the tag.
+ */
+export function mailboxKey(value: string | null | undefined): string | null {
+  const email = plainMailbox(value);
+  if (!email) return null;
+  const at = email.lastIndexOf('@');
+  const local = email.slice(0, at);
+  const plus = local.indexOf('+');
+  const bare = plus >= 0 ? local.slice(0, plus) : local;
+  if (!bare) return null;
+  return `${bare}@${email.slice(at + 1)}`;
+}
+
 export function emailDomain(value: string | null | undefined): string | null {
   const email = plainMailbox(value);
   if (!email) return null;

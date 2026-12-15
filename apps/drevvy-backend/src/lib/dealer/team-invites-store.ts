@@ -1,6 +1,7 @@
 import { createAdminClient } from '@/lib/supabase/admin';
 
 import { exactDealershipWebsiteUrls, pickDealershipByDomain } from './team-invites';
+import { mailboxKey } from './work-email';
 import { registrableDomainOfWebsite } from './website-domain';
 import { missingVerificationRelation, nextSelfServeVerification } from './verification';
 import type { InviteRole, } from './team-invites';
@@ -34,6 +35,24 @@ function missingTeamTable(message: string | undefined): boolean {
 
 function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function ilikeLiteral(value: string): string {
+  return value.replace(/[\\%_]/g, (char) => `\\${char}`);
+}
+
+function profileIds(exact: unknown, tagged: unknown, key: string): string[] {
+  const ids = new Set<string>();
+  for (const batch of [exact, tagged]) {
+    if (!Array.isArray(batch)) continue;
+    for (const row of batch) {
+      if (!row || typeof row !== 'object') continue;
+      const record = row as { id?: unknown; email?: unknown };
+      if (typeof record.id !== 'string' || mailboxKey(typeof record.email === 'string' ? record.email : null) !== key) continue;
+      ids.add(record.id);
+    }
+  }
+  return [...ids];
 }
 
 function inviteFrom(row: unknown): OpenInvite | null {
@@ -142,6 +161,7 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
         role: invite.role,
       });
       if (member.error && member.error.code !== '23505' && !/duplicate key/i.test(member.error.message)) {
+        await client.from('dealer_invites').update({ accepted_at: null }).eq('id', invite.id).eq('accepted_at', nowIso);
         return 'unavailable';
       }
       return 'accepted';
@@ -269,6 +289,34 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
         if (!saved) return 'rejected';
       }
       return decision.status;
+    },
+    async emailForUser(userId) {
+      const found = await client.from('profiles').select('id, email').eq('id', userId).limit(1);
+      if (found.error) return 'unavailable';
+      const row = Array.isArray(found.data) ? found.data[0] as { email?: unknown } | undefined : undefined;
+      return text(row?.email);
+    },
+    async rejectedMailbox(email) {
+      const key = mailboxKey(email);
+      if (!key) return false;
+      const at = key.lastIndexOf('@');
+      const local = ilikeLiteral(key.slice(0, at));
+      const domain = ilikeLiteral(key.slice(at + 1));
+      const exact = await client.from('profiles').select('id, email').ilike('email', ilikeLiteral(key)).limit(20);
+      if (exact.error) return 'unavailable';
+      const tagged = await client.from('profiles').select('id, email').ilike('email', `${local}+%@${domain}`).limit(50);
+      if (tagged.error) return 'unavailable';
+      const ids = profileIds(exact.data, tagged.data, key);
+      if (tagged.data && Array.isArray(tagged.data) && tagged.data.length >= 50) return true;
+      if (ids.length === 0) return false;
+      const rejected = await client
+        .from('dealer_verifications')
+        .select('user_id')
+        .in('user_id', ids)
+        .eq('status', 'rejected')
+        .limit(1);
+      if (rejected.error) return 'unavailable';
+      return Array.isArray(rejected.data) && rejected.data.length > 0;
     },
     async websiteDomain(dealershipId) {
       const found = await client

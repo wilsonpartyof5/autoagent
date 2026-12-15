@@ -11,7 +11,7 @@ import type { DurableWindow } from '@/lib/shopper/durable-rate-limit';
 
 import { INVITE_ROLES, type InviteRole } from './team-invite-roles';
 import { registrableDomainOfWebsite } from './website-domain';
-import { isBlockedPersonalEmail, plainMailbox } from './work-email';
+import { isBlockedPersonalEmail, mailboxKey, plainMailbox } from './work-email';
 
 export { INVITE_ROLES, type InviteRole };
 
@@ -45,6 +45,13 @@ export function inviteMailbox(value: unknown): string | null {
 export function sameMailbox(left: string | null | undefined, right: string | null | undefined): boolean {
   const a = plainMailbox(left);
   const b = plainMailbox(right);
+  return Boolean(a && b && a === b);
+}
+
+/** Same person, including a +tag on either address. The stored address keeps the tag. */
+export function samePerson(left: string | null | undefined, right: string | null | undefined): boolean {
+  const a = mailboxKey(left);
+  const b = mailboxKey(right);
   return Boolean(a && b && a === b);
 }
 
