@@ -6,12 +6,15 @@
 
 import { createAdminClient } from '@/lib/supabase/admin';
 
+import { missingVerificationRelation } from './verification';
+
 export type DealerSignInEligibility = 'eligible' | 'unknown_dealership' | 'lookup_failed';
 
 export type DealerProfileMatch = {
   id: string;
   platformRole: string | null;
   hasMembership: boolean;
+  hasVerification?: boolean;
 };
 
 export type DealerSignInDirectory = {
@@ -44,7 +47,9 @@ export async function dealerSignInEligibility(
 ): Promise<DealerSignInEligibility> {
   try {
     const rows = await directory.findByEmail(email);
-    const eligible = rows.some((row) => row.platformRole === 'platform_admin' || row.hasMembership);
+    const eligible = rows.some((row) => (
+      row.platformRole === 'platform_admin' || row.hasMembership || row.hasVerification === true
+    ));
     return eligible ? 'eligible' : 'unknown_dealership';
   } catch {
     return 'lookup_failed';
@@ -78,10 +83,31 @@ export function createDealerSignInDirectory(admin: ProfileQuery): DealerSignInDi
           .eq('user_id', record.id)
           .limit(1);
         if (memberships.error) throw new Error('membership_lookup_failed');
+        const hasMembership = Array.isArray(memberships.data) && memberships.data.length > 0;
+        const platformRole = typeof record.platform_role === 'string' ? record.platform_role : null;
+        let hasVerification = false;
+        if (!hasMembership && platformRole !== 'platform_admin') {
+          const verification = await admin
+            .from('dealer_verifications')
+            .select('status')
+            .eq('user_id', record.id)
+            .limit(1);
+          if (verification.error) {
+            if (!missingVerificationRelation(verification.error.message)) {
+              throw new Error('verification_lookup_failed');
+            }
+          } else {
+            const status = Array.isArray(verification.data)
+              ? (verification.data[0] as { status?: unknown } | undefined)?.status
+              : null;
+            hasVerification = status === 'pending' || status === 'rejected' || status === 'verified';
+          }
+        }
         matches.push({
           id: record.id,
-          platformRole: typeof record.platform_role === 'string' ? record.platform_role : null,
-          hasMembership: Array.isArray(memberships.data) && memberships.data.length > 0,
+          platformRole,
+          hasMembership,
+          hasVerification,
         });
       }
       return matches;

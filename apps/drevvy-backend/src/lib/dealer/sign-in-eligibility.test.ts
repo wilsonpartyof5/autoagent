@@ -25,12 +25,16 @@ test('a membership or platform admin can receive a code, and a miss stays unknow
       if (email === 'shopper@rockhill.example') {
         return [{ id: 'user-3', platformRole: null, hasMembership: false }];
       }
+      if (email === 'pending@rockhill.example') {
+        return [{ id: 'user-4', platformRole: null, hasMembership: false, hasVerification: true }];
+      }
       return [];
     },
   };
   assert.equal(await dealerSignInEligibility('gm@rockhill.example', directory), 'eligible');
   assert.equal(await dealerSignInEligibility('admin@drevvy.example', directory), 'eligible');
   assert.equal(await dealerSignInEligibility('shopper@rockhill.example', directory), 'unknown_dealership');
+  assert.equal(await dealerSignInEligibility('pending@rockhill.example', directory), 'eligible');
   assert.equal(await dealerSignInEligibility('nobody@rockhill.example', directory), 'unknown_dealership');
 });
 

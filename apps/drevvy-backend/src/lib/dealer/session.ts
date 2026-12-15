@@ -16,6 +16,8 @@ import {
   isDemoDeskAllowed,
   openDemoDealerSession,
 } from './demo-session';
+import { type VerificationState } from './verification';
+import { readDealerVerification } from './verification-store';
 import {
   CANONICAL_DEALER_ROLES,
   highestDealerRole as highestCanonicalDealerRole,
@@ -49,6 +51,8 @@ export type DealerSession = {
    * Independent of rooftop membership. Demo sessions are never platform admins.
    */
   platformAdmin: boolean;
+  /** Absent when the verification table is not available yet. */
+  verificationStatus?: 'pending' | 'verified' | 'rejected';
 };
 
 export class DealerAuthError extends Error {
@@ -212,6 +216,11 @@ export function sessionFromUser(
   };
 }
 
+/** A pending or rejected dealer can open the desk without a rooftop. They still cannot message. */
+export function dealerDeskWithoutRooftop(verification: VerificationState): boolean {
+  return verification === 'pending' || verification === 'rejected';
+}
+
 /** Live platform admin with no user_dealerships row. Rooftop pages stay closed. */
 export function platformAdminWithoutRooftop(session: DealerSession | null): boolean {
   return session?.source === 'live' && session.platformAdmin === true && session.rooftops.length === 0;
@@ -265,6 +274,7 @@ export function pageSessionDecision(
 export type DealerAuthOptions = BearerAuthOptions & {
   memberships?: (userId: string) => Promise<DealerRooftop[]>;
   platformAdmin?: (userId: string) => Promise<boolean>;
+  verification?: (userId: string) => Promise<VerificationState>;
 };
 
 type DealerUser = Pick<User, 'id' | 'email'>;
@@ -367,13 +377,21 @@ async function resolveLiveDealer(
       memberships: options.memberships ?? ((id) => loadDealerMemberships(id)),
       platformAdmin: options.platformAdmin ?? ((id) => userIsPlatformAdmin(id)),
     });
-    if (access.rooftops.length === 0 && !access.platformAdmin) {
+    let verification: VerificationState = 'unknown';
+    try {
+      verification = await (options.verification ?? readDealerVerification)(user.id);
+    } catch {
+      verification = 'unavailable';
+    }
+    const waiting = dealerDeskWithoutRooftop(verification);
+    if (access.rooftops.length === 0 && !access.platformAdmin && !waiting) {
       return { user, session: null };
     }
-    return {
-      user,
-      session: sessionFromUser(user, access.rooftops, access.platformAdmin),
-    };
+    const session = sessionFromUser(user, access.rooftops, access.platformAdmin);
+    if (verification === 'pending' || verification === 'verified' || verification === 'rejected') {
+      session.verificationStatus = verification;
+    }
+    return { user, session };
   } catch (error) {
     if (error instanceof DealerAuthError) throw error;
     console.error(JSON.stringify({
@@ -491,5 +509,6 @@ export function publicDealerSession(session: DealerSession) {
     })),
     canSwitchAllRooftops: session.canSwitchAllRooftops,
     platformAdmin: session.platformAdmin === true,
+    verificationStatus: session.verificationStatus ?? null,
   };
 }

@@ -24,6 +24,8 @@ import {
   validCents,
 } from './format';
 import type { DealerSession } from './session';
+import { messagingBlockForStatus } from './verification';
+import { readDealerVerification } from './verification-store';
 import { ownerGmOnRooftop, sessionRooftopIds } from './session';
 import type {
   AnalyticsRange,
@@ -954,6 +956,12 @@ export function resetLiveReplyKeysForTests(): void {
   liveReplyKeys.clear();
 }
 
+export async function blockUnverifiedDealerMessage(userId: string): Promise<DealerDemoError | null> {
+  const status = await readDealerVerification(userId);
+  const block = messagingBlockForStatus(status);
+  return block;
+}
+
 export async function postLiveMessage(
   session: DealerSession,
   dealId: string,
@@ -961,6 +969,8 @@ export async function postLiveMessage(
   now = new Date(),
   idempotencyKey?: string | null,
 ): Promise<DealerResult<ConversationDetail>> {
+  const blocked = await blockUnverifiedDealerMessage(session.userId);
+  if (blocked) return fail(blocked);
   const text = body.trim();
   if (!text) return fail('empty_message');
   if (text.length > MESSAGE_LIMIT) return fail('message_too_long');
@@ -1009,6 +1019,8 @@ export async function shareLiveNumbers(
   if (input.lines && (lineTotal == null || (input.writtenOtdCents != null && input.writtenOtdCents !== lineTotal))) {
     return fail('invalid_price');
   }
+  const blocked = await blockUnverifiedDealerMessage(session.userId);
+  if (blocked) return fail(blocked);
   const writtenOtdCents = lineTotal ?? input.writtenOtdCents;
   return mutateLive(session, dealId, now, async (supabase, conversation) => {
     if (!isOpenStage(conversation.stage)) return fail('conversation_closed');

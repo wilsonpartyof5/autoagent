@@ -82,6 +82,11 @@ test('code, password, and recovery sign-in use the same membership gate', () => 
   assert.equal(dealerSessionDestination(200, { platformAdmin: false, rooftops: [{ id: 'roof' }] }), '/dealer/inbox');
   assert.equal(dealerSessionDestination(200, { platformAdmin: true, rooftops: [] }), '/dealer/global');
   assert.equal(dealerSessionDestination(200, { platformAdmin: true, rooftops: [{ id: 'roof' }] }), '/dealer/inbox');
+  assert.equal(dealerSessionDestination(200, {
+    platformAdmin: false,
+    rooftops: [],
+    verificationStatus: 'pending',
+  }), '/dealer/welcome');
   assert.equal(dealerSessionDestination(401, null), null);
   assert.equal(dealerSessionDestination(500, { platformAdmin: true, rooftops: [] }), null);
 });

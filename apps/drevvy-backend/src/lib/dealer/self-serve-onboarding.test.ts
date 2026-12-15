@@ -31,6 +31,7 @@ import {
   personalEmailDomains,
   QA_DEALER_EMAIL,
 } from './work-email';
+import { messagingBlockForStatus, nextSelfServeVerification, verificationForSignup } from './verification';
 import { normalizeDealershipWebsite, registrableDomainOfWebsite } from './website-domain';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -47,6 +48,7 @@ class MemoryOnboardingRepository implements OnboardingRepository {
   members: OnboardingMembership[] = [];
   aliases: OnboardingAlias[] = [];
   events: EventRow[] = [];
+  verifications: Array<{ userId: string; status: string; method: string; emailDomain: string }> = [];
   private seq = 1;
   private claimTails = new Map<string, Promise<void>>();
 
@@ -224,6 +226,34 @@ class MemoryOnboardingRepository implements OnboardingRepository {
       metadata: input.metadata,
     });
   }
+
+  async recordVerification(input: {
+    userId: string;
+    status: 'pending' | 'verified';
+    method: 'domain_match' | 'alias_match' | 'qa' | 'unmatched';
+    emailDomain: string;
+    matchedDealershipId: string | null;
+  }) {
+    const existing = this.verifications.find((row) => row.userId === input.userId);
+    const decision = nextSelfServeVerification({
+      current: existing?.status,
+      requested: input.status,
+      emailDomain: input.emailDomain,
+    });
+    if (decision.action === 'leave') return decision.status;
+    if (existing) {
+      existing.status = decision.status;
+      existing.method = input.method;
+      return decision.status;
+    }
+    this.verifications.push({
+      userId: input.userId,
+      status: decision.status,
+      method: input.method,
+      emailDomain: input.emailDomain,
+    });
+    return decision.status;
+  }
 }
 
 function user(id: string, email: string, confirmed = '2026-12-13T16:00:00.000Z'): VerifiedOnboardingUser {
@@ -289,6 +319,19 @@ test('personal and disposable inboxes are blocked and a body email is ignored', 
   assert.equal(isBlockedPersonalEmail('gm@notgmail.com'), false);
   assert.equal(isBlockedPersonalEmail('gm@gmail.com.evil.com'), false);
   assert.equal(isBlockedPersonalEmail('gm@foo.gmail.com'), true);
+  for (const domain of ['yahoo.co.uk', 'pm.me', 'tuta.com', 'duck.com', 'comcast.net', 'att.net', 'verizon.net', 'sbcglobal.net', 'cox.net', 'charter.net', 'bellsouth.net', 'earthlink.net']) {
+    assert.equal(isBlockedPersonalEmail(`owner@${domain}`), true, domain);
+    assert.equal(verificationForSignup('website', domain).status, 'pending', domain);
+    assert.equal(verificationForSignup('alias', domain).status, 'pending', domain);
+  }
+  assert.equal(verificationForSignup('website', 'rockhillgmc.com').status, 'verified');
+  const downgraded = nextSelfServeVerification({
+    current: null,
+    requested: 'verified',
+    emailDomain: 'comcast.net',
+  });
+  assert.equal(downgraded.action, 'insert');
+  assert.equal(downgraded.status, 'pending');
 
   for (const [index, domain] of domains.entries()) {
     const { response, json, repo } = await onboard({
@@ -355,6 +398,41 @@ test('website hosts are normalized and spoofed or non-public hosts are rejected'
   }
 });
 
+test('a rejected owner who resubmits onboarding stays rejected and cannot message', async () => {
+  const repo = new MemoryOnboardingRepository();
+  repo.dealerships.push({
+    id: 'roof-rejected',
+    name: 'Rock Hill GMC',
+    websiteUrl: 'https://rockhillgmc.com',
+    onboardSource: 'self_serve',
+    isQa: false,
+    marketcheckDealerId: null,
+    dealerGroupId: null,
+    createdBy: 'owner-rejected',
+  });
+  repo.members.push({ userId: 'owner-rejected', dealershipId: 'roof-rejected', role: 'owner' });
+  repo.verifications.push({
+    userId: 'owner-rejected',
+    status: 'rejected',
+    method: 'unmatched',
+    emailDomain: 'rockhillgmc.com',
+  });
+
+  const { response, json, repo: saved } = await onboard({
+    current: user('owner-rejected', 'gm@rockhillgmc.com'),
+    body: { dealershipName: 'Rock Hill GMC', website: 'https://rockhillgmc.com' },
+    repo,
+  });
+  assert.equal(response.status, 200);
+  assert.equal(json.verification, 'rejected');
+  assert.equal(json.redirectTo, '/dealer/welcome');
+  assert.equal(saved.verifications.filter((row) => row.userId === 'owner-rejected').length, 1);
+  assert.equal(saved.verifications[0]?.status, 'rejected');
+  assert.equal(messagingBlockForStatus('rejected'), 'verification_required');
+  const store = readFileSync(join(HERE, 'self-serve-onboarding-store.ts'), 'utf8');
+  assert.match(store, /\.neq\('status', 'rejected'\)/);
+});
+
 test('an unclaimed website match opens the inbox as a self-serve owner', async () => {
   const { response, json, repo } = await onboard({
     current: user('user-gm', 'gm@rockhillgmc.com'),
@@ -411,9 +489,13 @@ test('suffix and prefix lookalikes do not claim the real rooftop domain', async 
     body: { dealershipName: 'Spoof Motors', website: 'https://evil-rockhillgmc.com' },
     ip: '203.0.113.40',
   });
-  assert.equal(mismatch.response.status, 400);
-  assert.equal(mismatch.json.error, 'domain_mismatch');
+  assert.equal(mismatch.response.status, 200);
+  assert.equal(mismatch.json.verification, 'pending');
+  assert.equal(mismatch.json.redirectTo, '/dealer/welcome');
+  assert.equal(mismatch.json.dealershipId, null);
   assert.equal(mismatch.repo.dealerships.length, 0);
+  assert.equal(mismatch.repo.members.length, 0);
+  assert.equal(mismatch.repo.verifications[0]?.status, 'pending');
 });
 
 test('a co.uk and www website matches only the registrable domain', async () => {
@@ -429,7 +511,8 @@ test('a co.uk and www website matches only the registrable domain', async () => 
     body: { dealershipName: 'Dealer UK', website: 'https://dealer.co.uk' },
     ip: '203.0.113.51',
   });
-  assert.equal(child.json.error, 'domain_mismatch');
+  assert.equal(child.json.verification, 'pending');
+  assert.equal(child.repo.members.some((row) => row.userId === 'uk-child'), false);
 });
 
 test('an approved alias can claim the rooftop and a Telnyx sending domain cannot', async () => {
@@ -488,7 +571,8 @@ test('an approved alias can claim the rooftop and a Telnyx sending domain cannot
     body: { dealershipName: 'Nope', website: 'https://rockhillgmc.com' },
     ip: '203.0.113.61',
   });
-  assert.equal(telnyx.json.error, 'domain_mismatch');
+  assert.equal(telnyx.json.verification, 'pending');
+  assert.equal(telnyx.repo.members.some((row) => row.userId === 'telnyx-user'), false);
 
   const expired = await onboard({
     current: user('expired-user', 'gm@expired-auto.com'),
@@ -496,7 +580,8 @@ test('an approved alias can claim the rooftop and a Telnyx sending domain cannot
     repo,
     ip: '203.0.113.62',
   });
-  assert.equal(expired.json.error, 'domain_mismatch');
+  assert.equal(expired.json.verification, 'pending');
+  assert.equal(expired.repo.members.some((row) => row.userId === 'expired-user'), false);
 });
 
 test('any existing membership blocks a second self-serve claimant', async () => {
