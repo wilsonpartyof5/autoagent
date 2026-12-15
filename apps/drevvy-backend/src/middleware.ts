@@ -1,6 +1,6 @@
 import { createServerClient } from '@supabase/ssr'
 
-import { dealerApiPath, dealerAuthCookieOptions, refreshSupabaseSession } from '@/lib/dealer/session-refresh'
+import { dealerApiPath, dealerAuthCookieOptions, dealerSessionRefreshAllowed, refreshSupabaseSession } from '@/lib/dealer/session-refresh'
 import { withSecureAuthCookie } from '@/lib/supabase/cookie-options'
 import { NextResponse, type NextRequest } from 'next/server'
 import { adminPreviewEnabled, isAllowlistedAdmin, safeAdminNextPath } from '@/lib/admin/access'
@@ -104,8 +104,12 @@ export async function middleware(request: NextRequest) {
   }
 
   // Dealer pages and APIs must refresh the cookie session. Skipping this
-  // left the access token to expire after about an hour.
+  // left the access token to expire after about an hour. A cross-site fetch
+  // does not get a new cookie; a document navigation still does.
   if (dealerPath(pathname) || dealerApiPath(pathname)) {
+    if (!dealerSessionRefreshAllowed(request)) {
+      return NextResponse.next({ request: { headers: request.headers } })
+    }
     return refreshSupabaseSession(request)
   }
 
