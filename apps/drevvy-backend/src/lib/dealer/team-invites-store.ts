@@ -21,6 +21,7 @@ type Builder = {
   limit: (count: number) => Promise<QueryResult>;
   insert: (row: Record<string, unknown>) => Promise<QueryResult>;
   update: (row: Record<string, unknown>) => Builder;
+  delete: () => Builder;
 };
 
 type TeamDb = { from: (table: string) => Builder };
@@ -37,22 +38,119 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null;
 }
 
-function ilikeLiteral(value: string): string {
-  return value.replace(/[\\%_]/g, (char) => `\\${char}`);
+const AUTH_PAGE_SIZE = 200;
+const AUTH_PAGE_CAP = 5;
+
+export type AuthUserRecord = { id: string; email: string | null };
+
+export type AuthDirectory = {
+  emailForUser(userId: string): Promise<string | null | 'unavailable'>;
+  usersWithMailbox(email: string): Promise<AuthUserRecord[] | 'unavailable' | 'truncated'>;
+};
+
+type AuthDirectoryOptions = {
+  fetchImpl?: typeof fetch;
+  url?: string | null;
+  serviceKey?: string | null;
+  getUserById?: (userId: string) => Promise<{ email: string | null } | null | 'unavailable'>;
+};
+
+export function createAuthDirectory(options: AuthDirectoryOptions = {}): AuthDirectory {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  return {
+    async emailForUser(userId) {
+      if (options.getUserById) {
+        const found = await options.getUserById(userId);
+        if (found === 'unavailable') return 'unavailable';
+        return text(found?.email);
+      }
+      try {
+        const admin = createAdminClient();
+        const found = await admin.auth.admin.getUserById(userId);
+        if (found.error) return 'unavailable';
+        return text(found.data.user?.email);
+      } catch {
+        return 'unavailable';
+      }
+    },
+    async usersWithMailbox(email) {
+      const key = mailboxKey(email);
+      if (!key) return [];
+      const url = options.url === undefined ? process.env.NEXT_PUBLIC_SUPABASE_URL : options.url;
+      const serviceKey = options.serviceKey === undefined ? process.env.SUPABASE_SERVICE_ROLE_KEY : options.serviceKey;
+      if (!url || !serviceKey) return 'unavailable';
+      const at = key.lastIndexOf('@');
+      const local = key.slice(0, at);
+      const found = new Map<string, AuthUserRecord>();
+      for (const filter of [key, `${local}+`]) {
+        const page = await listAuthUsers(fetchImpl, url, serviceKey, filter);
+        if (page === 'unavailable' || page === 'truncated') return page;
+        for (const user of page) {
+          if (mailboxKey(user.email) === key) found.set(user.id, user);
+        }
+      }
+      return [...found.values()];
+    },
+  };
 }
 
-function profileIds(exact: unknown, tagged: unknown, key: string): string[] {
-  const ids = new Set<string>();
-  for (const batch of [exact, tagged]) {
-    if (!Array.isArray(batch)) continue;
-    for (const row of batch) {
-      if (!row || typeof row !== 'object') continue;
-      const record = row as { id?: unknown; email?: unknown };
-      if (typeof record.id !== 'string' || mailboxKey(typeof record.email === 'string' ? record.email : null) !== key) continue;
-      ids.add(record.id);
+async function listAuthUsers(
+  fetchImpl: typeof fetch,
+  url: string,
+  serviceKey: string,
+  filter: string,
+): Promise<AuthUserRecord[] | 'unavailable' | 'truncated'> {
+  const collected: AuthUserRecord[] = [];
+  for (let page = 1; page <= AUTH_PAGE_CAP; page += 1) {
+    let response: Response;
+    try {
+      const endpoint = new URL('/auth/v1/admin/users', url);
+      endpoint.searchParams.set('page', String(page));
+      endpoint.searchParams.set('per_page', String(AUTH_PAGE_SIZE));
+      endpoint.searchParams.set('filter', filter);
+      response = await fetchImpl(endpoint, {
+        headers: {
+          apikey: serviceKey,
+          authorization: `Bearer ${serviceKey}`,
+        },
+      });
+    } catch {
+      return 'unavailable';
     }
+    if (!response.ok) return 'unavailable';
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      return 'unavailable';
+    }
+    const users = authUsersFrom(body);
+    if (!users) return 'unavailable';
+    collected.push(...users);
+    const totalHeader = response.headers.get('x-total-count');
+    const total = totalHeader === null ? null : Number(totalHeader);
+    if (totalHeader !== null && !Number.isFinite(total)) return 'unavailable';
+    if (users.length < AUTH_PAGE_SIZE) return collected;
+    if (total !== null && collected.length >= total) return collected;
   }
-  return [...ids];
+  return 'truncated';
+}
+
+function authUsersFrom(body: unknown): AuthUserRecord[] | null {
+  const list = Array.isArray(body)
+    ? body
+    : body && typeof body === 'object' && Array.isArray((body as { users?: unknown }).users)
+      ? (body as { users: unknown[] }).users
+      : null;
+  if (!list) return null;
+  const records: AuthUserRecord[] = [];
+  for (const row of list) {
+    if (!row || typeof row !== 'object') continue;
+    const record = row as { id?: unknown; email?: unknown };
+    if (typeof record.id !== 'string') continue;
+    records.push({ id: record.id, email: typeof record.email === 'string' ? record.email : null });
+  }
+  return records;
 }
 
 function inviteFrom(row: unknown): OpenInvite | null {
@@ -80,7 +178,7 @@ function inviteFrom(row: unknown): OpenInvite | null {
   };
 }
 
-export function createTeamStore(client: TeamDb = db()): TeamStore {
+export function createTeamStore(client: TeamDb = db(), auth: AuthDirectory = createAuthDirectory()): TeamStore {
   return {
     async insertInvite(row) {
       const saved = await client.from('dealer_invites').insert({
@@ -160,11 +258,39 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
         dealership_id: invite.dealershipId,
         role: invite.role,
       });
-      if (member.error && member.error.code !== '23505' && !/duplicate key/i.test(member.error.message)) {
-        await client.from('dealer_invites').update({ accepted_at: null }).eq('id', invite.id).eq('accepted_at', nowIso);
+      const duplicate = Boolean(
+        member.error && (member.error.code === '23505' || /duplicate key/i.test(member.error.message)),
+      );
+      if (member.error && !duplicate) {
+        const released = await client
+          .from('dealer_invites')
+          .update({ accepted_at: null })
+          .eq('id', invite.id)
+          .eq('accepted_at', nowIso)
+          .select('id');
+        if (released.error) return 'unavailable';
         return 'unavailable';
       }
-      return 'accepted';
+      // The claim and the membership insert are separate statements. Re-read the
+      // invite and remove a membership this call inserted if the invite was
+      // revoked in between. A crash between those writes still needs a transaction.
+      const current = await client
+        .from('dealer_invites')
+        .select('id, revoked_at')
+        .eq('id', invite.id)
+        .limit(1);
+      if (current.error || !Array.isArray(current.data)) return 'unavailable';
+      const row = current.data[0] as { revoked_at?: unknown } | undefined;
+      if (row && !text(row.revoked_at)) return 'accepted';
+      if (!duplicate) {
+        const removed = await client
+          .from('user_dealerships')
+          .delete()
+          .eq('user_id', userId)
+          .eq('dealership_id', invite.dealershipId);
+        if (removed.error) return 'unavailable';
+      }
+      return 'missing';
     },
     async findDealershipByDomain(domain) {
       const urls = exactDealershipWebsiteUrls(domain);
@@ -224,7 +350,7 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
         if (!id || !userId || !emailDomain || !createdAt) return [];
         return [{ id, dealershipId, userId, email: null, emailDomain, createdAt }];
       });
-      return withEmails(client, rows);
+      return withEmails(auth, rows);
     },
     async decideJoin(input) {
       const current = await client
@@ -291,23 +417,15 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
       return decision.status;
     },
     async emailForUser(userId) {
-      const found = await client.from('profiles').select('id, email').eq('id', userId).limit(1);
-      if (found.error) return 'unavailable';
-      const row = Array.isArray(found.data) ? found.data[0] as { email?: unknown } | undefined : undefined;
-      return text(row?.email);
+      return auth.emailForUser(userId);
     },
     async rejectedMailbox(email) {
       const key = mailboxKey(email);
       if (!key) return false;
-      const at = key.lastIndexOf('@');
-      const local = ilikeLiteral(key.slice(0, at));
-      const domain = ilikeLiteral(key.slice(at + 1));
-      const exact = await client.from('profiles').select('id, email').ilike('email', ilikeLiteral(key)).limit(20);
-      if (exact.error) return 'unavailable';
-      const tagged = await client.from('profiles').select('id, email').ilike('email', `${local}+%@${domain}`).limit(50);
-      if (tagged.error) return 'unavailable';
-      const ids = profileIds(exact.data, tagged.data, key);
-      if (tagged.data && Array.isArray(tagged.data) && tagged.data.length >= 50) return true;
+      const users = await auth.usersWithMailbox(key);
+      if (users === 'unavailable') return 'unavailable';
+      if (users === 'truncated') return true;
+      const ids = users.map((user) => user.id);
       if (ids.length === 0) return false;
       const rejected = await client
         .from('dealer_verifications')
@@ -331,17 +449,13 @@ export function createTeamStore(client: TeamDb = db()): TeamStore {
   };
 }
 
-async function withEmails(client: TeamDb, rows: JoinRequestRow[]): Promise<JoinRequestRow[] | 'unavailable'> {
-  if (rows.length === 0) return rows;
-  const listed = await client.from('profiles').select('id, email').in('id', rows.map((row) => row.userId)).limit(100);
-  if (listed.error || !Array.isArray(listed.data)) return rows;
-  const emails = new Map<string, string>();
-  for (const row of listed.data) {
-    if (!row || typeof row !== 'object') continue;
-    const record = row as { id?: unknown; email?: unknown };
-    if (typeof record.id === 'string' && typeof record.email === 'string') emails.set(record.id, record.email);
+async function withEmails(auth: AuthDirectory, rows: JoinRequestRow[]): Promise<JoinRequestRow[]> {
+  const next: JoinRequestRow[] = [];
+  for (const row of rows) {
+    const email = await auth.emailForUser(row.userId);
+    next.push({ ...row, email: email && email !== 'unavailable' ? email : null });
   }
-  return rows.map((row) => ({ ...row, email: emails.get(row.userId) ?? null }));
+  return next;
 }
 
 export async function userHasOpenInvite(email: string | null | undefined): Promise<boolean> {

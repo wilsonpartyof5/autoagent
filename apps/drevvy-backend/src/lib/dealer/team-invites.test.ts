@@ -16,7 +16,7 @@ import {
   type TeamStore,
 } from './team-invites-http';
 import { exactDealershipWebsiteUrls, hashInviteToken, pickDealershipByDomain, samePerson } from './team-invites';
-import { createTeamStore } from './team-invites-store';
+import { createAuthDirectory, createTeamStore } from './team-invites-store';
 import { messagingBlockForStatus, nextSelfServeVerification } from './verification';
 import { mailboxKey } from './work-email';
 
@@ -189,7 +189,7 @@ test('a plus tag of a rejected owner cannot invite or accept their way back to v
   assert.equal(samePerson('owner@rockhillgmc.com', 'gm@rockhillgmc.com'), false);
 
   const store = memoryStore();
-  store.profiles.push({ id: 'owner-1', email: 'owner@rockhillgmc.com' });
+  store.authUsers.push({ id: 'owner-1', email: 'owner@rockhillgmc.com' });
   store.verifications.push({ userId: 'owner-1', status: 'rejected' });
   const self = await handleCreateInvite(jsonRequest({
     email: 'owner+desk@rockhillgmc.com',
@@ -218,7 +218,7 @@ test('a plus tag of a rejected owner cannot invite or accept their way back to v
   assert.equal(store.members.length, 0);
   assert.equal(store.verifications.find((row) => row.userId === 'owner-2'), undefined);
 
-  store.profiles.push({ id: 'gm-2', email: 'gm@rockhillgmc.com' });
+  store.authUsers.push({ id: 'gm-2', email: 'gm@rockhillgmc.com' });
   store.invites[0]!.invitedBy = 'gm-2';
   const fromGm = await handleAcceptInvite(jsonRequest({ token }), deps(alias, store));
   const body = await fromGm.json() as { redirectTo?: string };
@@ -230,16 +230,127 @@ test('a plus tag of a rejected owner cannot invite or accept their way back to v
   assert.equal(messagingBlockForStatus('rejected'), 'verification_required');
 });
 
+test('rewriting profiles.email does not clear a rejected auth mailbox', async () => {
+  const store = memoryStore();
+  store.profiles.push({ id: 'owner-1', email: 'renamed@elsewhere.com' });
+  store.authUsers.push({ id: 'owner-1', email: 'owner@rockhillgmc.com' });
+  store.verifications.push({ userId: 'owner-1', status: 'rejected' });
+  store.authUsers.push({ id: 'owner-2', email: 'owner+desk@rockhillgmc.com' });
+  store.profiles.push({ id: 'owner-2', email: 'someoneelse@elsewhere.com' });
+  store.authUsers.push({ id: 'gm-2', email: 'gm@rockhillgmc.com' });
+  assert.equal(await store.emailForUser('owner-1'), 'owner@rockhillgmc.com');
+  assert.equal(await store.emailForUser('owner-2'), 'owner+desk@rockhillgmc.com');
+
+  store.joins.push({ id: 'join-alias', userId: 'owner-2', emailDomain: 'rockhillgmc.com', status: 'pending' });
+  const approved = await handleDecideJoin(jsonRequest({
+    action: 'approve',
+    dealershipId: 'roof-1',
+  }), 'join-alias', deps(owner, store));
+  assert.equal(approved.status, 200);
+  assert.equal(store.verifications.find((row) => row.userId === 'owner-1')?.status, 'rejected');
+  assert.equal(store.verifications.find((row) => row.userId === 'owner-2')?.status, 'pending');
+  assert.equal(messagingBlockForStatus('pending'), 'verification_required');
+
+  const token = 'tamper-invite-token-value-long-enough';
+  store.invites.push({
+    id: 'invite-tamper',
+    dealershipId: 'roof-1',
+    dealershipName: 'Rock Hill GMC',
+    email: 'owner+desk@rockhillgmc.com',
+    role: 'salesperson',
+    expiresAt: '2026-12-22T00:00:00.000Z',
+    tokenHash: hashInviteToken(token),
+    invitedBy: 'gm-2',
+    acceptedAt: null,
+    revokedAt: null,
+  });
+  const alias: TeamActor = { userId: 'owner-2', email: 'owner+desk@rockhillgmc.com', rooftops: [] };
+  const accepted = await handleAcceptInvite(jsonRequest({ token }), deps(alias, store));
+  const body = await accepted.json() as { redirectTo?: string };
+  assert.equal(accepted.status, 200);
+  assert.equal(body.redirectTo, '/dealer/welcome');
+  assert.equal(store.verifications.find((row) => row.userId === 'owner-2')?.status, 'pending');
+  assert.equal(store.verifications.find((row) => row.userId === 'owner-1')?.status, 'rejected');
+
+  const source = readFileSync(join(HERE, 'team-invites-store.ts'), 'utf8');
+  assert.equal(source.includes("from('profiles')"), false);
+  assert.match(source, /getUserById/);
+  assert.match(source, /\/auth\/v1\/admin\/users/);
+});
+
+test('the rejected mailbox scan reads auth.users and fails closed when the scan is cut short', async () => {
+  const seen: string[] = [];
+  const auth = createAuthDirectory({
+    url: 'https://example.test',
+    serviceKey: 'service-role-test',
+    getUserById: async (userId) => (
+      userId === 'owner-1' ? { email: 'owner@rockhillgmc.com' } : { email: 'owner+desk@rockhillgmc.com' }
+    ),
+    fetchImpl: async (input) => {
+      const filter = new URL(String(input)).searchParams.get('filter');
+      seen.push(filter ?? '');
+      const users = filter === 'owner@rockhillgmc.com'
+        ? [{ id: 'owner-1', email: 'owner@rockhillgmc.com' }]
+        : [{ id: 'owner-2', email: 'owner+desk@rockhillgmc.com' }];
+      return new Response(JSON.stringify({ users }), { headers: { 'x-total-count': '1' } });
+    },
+  });
+  assert.equal(await auth.emailForUser('owner-1'), 'owner@rockhillgmc.com');
+  const client = {
+    from(table: string) {
+      if (table === 'profiles') throw new Error('profiles.email is not an identity source');
+      const builder = {
+        select() { return builder; },
+        eq() { return builder; },
+        in(column: string, values: readonly string[]) {
+          assert.equal(column, 'user_id');
+          assert.deepEqual([...values].sort(), ['owner-1', 'owner-2']);
+          return builder;
+        },
+        limit() {
+          return Promise.resolve({ data: [{ user_id: 'owner-1' }], error: null });
+        },
+      };
+      return builder;
+    },
+  };
+  const held = await createTeamStore(client as never, auth).rejectedMailbox('owner+desk@rockhillgmc.com');
+  assert.equal(held, true);
+  assert.deepEqual(seen, ['owner@rockhillgmc.com', 'owner+']);
+
+  const truncated = createAuthDirectory({
+    url: 'https://example.test',
+    serviceKey: 'service-role-test',
+    fetchImpl: async () => new Response(JSON.stringify({
+      users: Array.from({ length: 200 }, (_, index) => ({ id: `user-${index}`, email: `other${index}@example.com` })),
+    }), { headers: { 'x-total-count': '5000' } }),
+  });
+  assert.equal(await truncated.usersWithMailbox('owner+desk@rockhillgmc.com'), 'truncated');
+  const closed = {
+    from() {
+      const builder = {
+        select() { return builder; },
+        eq() { return builder; },
+        in() { return builder; },
+        limit() { return Promise.resolve({ data: [], error: null }); },
+      };
+      return builder;
+    },
+  };
+  assert.equal(await createTeamStore(closed as never, truncated).rejectedMailbox('owner+desk@rockhillgmc.com'), true);
+});
+
 test('a failed membership insert clears the invite claim so it can be retried', async () => {
   const calls: string[] = [];
   let membershipError: { message: string; code?: string } | null = { message: 'membership down', code: 'XX000' };
+  let releaseError: { message: string } | null = null;
   const client = {
     from(table: string) {
       const state = { op: '' };
       const builder = {
         select() {
           calls.push(`${table}:${state.op}:select`);
-          return Promise.resolve({ data: state.op === 'claim' ? [{ id: 'invite-1' }] : [], error: null });
+          return builder;
         },
         eq() { return builder; },
         neq() { return builder; },
@@ -248,7 +359,17 @@ test('a failed membership insert clears the invite claim so it can be retried', 
         gt() { return builder; },
         in() { return builder; },
         order() { return builder; },
-        limit() { return Promise.resolve({ data: [], error: null }); },
+        delete() {
+          state.op = 'delete';
+          calls.push(`${table}:delete`);
+          return builder;
+        },
+        limit() {
+          return Promise.resolve({
+            data: table === 'dealer_invites' ? [{ id: 'invite-1', revoked_at: null }] : [],
+            error: null,
+          });
+        },
         update(row: Record<string, unknown>) {
           state.op = row.accepted_at === null ? 'release' : 'claim';
           calls.push(`${table}:${state.op}`);
@@ -257,6 +378,17 @@ test('a failed membership insert clears the invite claim so it can be retried', 
         insert() {
           calls.push(`${table}:insert`);
           return Promise.resolve({ data: null, error: membershipError });
+        },
+        then(resolve: (value: { data: unknown; error: { message: string } | null }) => void) {
+          if (state.op === 'release') {
+            resolve({ data: releaseError ? [] : [{ id: 'invite-1' }], error: releaseError });
+            return;
+          }
+          if (state.op === 'claim') {
+            resolve({ data: [{ id: 'invite-1' }], error: null });
+            return;
+          }
+          resolve({ data: [], error: null });
         },
       };
       return builder;
@@ -275,17 +407,118 @@ test('a failed membership insert clears the invite claim so it can be retried', 
   };
   const failed = await store.acceptInvite(invite, 'rep-1', '2026-12-15T00:00:00.000Z', 'rep@rockhillgmc.com');
   assert.equal(failed, 'unavailable');
-  assert.deepEqual(calls, ['dealer_invites:claim', 'dealer_invites:claim:select', 'user_dealerships:insert', 'dealer_invites:release']);
+  assert.deepEqual(calls, [
+    'dealer_invites:claim',
+    'dealer_invites:claim:select',
+    'user_dealerships:insert',
+    'dealer_invites:release',
+    'dealer_invites:release:select',
+  ]);
+
+  calls.length = 0;
+  membershipError = { message: 'membership down', code: 'XX000' };
+  releaseError = { message: 'release failed' };
+  const releaseFailed = await store.acceptInvite(invite, 'rep-1', '2026-12-15T00:00:00.000Z', 'rep@rockhillgmc.com');
+  assert.equal(releaseFailed, 'unavailable');
+  assert.equal(calls.includes('dealer_invites:release:select'), true);
+  assert.equal(calls.includes('user_dealerships:delete'), false);
 
   calls.length = 0;
   membershipError = { message: 'duplicate key value violates unique constraint', code: '23505' };
+  releaseError = null;
   const duplicate = await store.acceptInvite(invite, 'rep-1', '2026-12-15T00:00:00.000Z', 'rep@rockhillgmc.com');
   assert.equal(duplicate, 'accepted');
   assert.equal(calls.includes('dealer_invites:release'), false);
+  assert.equal(calls.includes('user_dealerships:delete'), false);
   const source = readFileSync(join(HERE, 'team-invites-store.ts'), 'utf8');
   const insertAt = source.indexOf("from('user_dealerships').insert");
   const releaseAt = source.indexOf('accepted_at: null');
   assert.ok(insertAt > 0 && releaseAt > insertAt);
+  assert.match(source, /if \(released\.error\) return 'unavailable'/);
+});
+
+test('a revoke between the claim and the membership insert removes the new member', async () => {
+  const calls: string[] = [];
+  let deleteError: { message: string } | null = null;
+  let recheckError: { message: string } | null = null;
+  const client = {
+    from(table: string) {
+      const state = { op: '' };
+      const builder = {
+        select() {
+          calls.push(`${table}:${state.op || 'read'}:select`);
+          return builder;
+        },
+        eq() { return builder; },
+        is() { return builder; },
+        gt() { return builder; },
+        delete() {
+          state.op = 'delete';
+          calls.push(`${table}:delete`);
+          return builder;
+        },
+        limit() {
+          calls.push(`${table}:recheck`);
+          if (recheckError) return Promise.resolve({ data: null, error: recheckError });
+          return Promise.resolve({
+            data: [{ id: 'invite-1', revoked_at: '2026-12-15T00:00:01.000Z' }],
+            error: null,
+          });
+        },
+        update(row: Record<string, unknown>) {
+          state.op = row.accepted_at === null ? 'release' : 'claim';
+          calls.push(`${table}:${state.op}`);
+          return builder;
+        },
+        insert() {
+          calls.push(`${table}:insert`);
+          return Promise.resolve({ data: null, error: null });
+        },
+        then(resolve: (value: { data: unknown; error: { message: string } | null }) => void) {
+          if (state.op === 'delete') {
+            resolve({ data: null, error: deleteError });
+            return;
+          }
+          if (state.op === 'claim') {
+            resolve({ data: [{ id: 'invite-1' }], error: null });
+            return;
+          }
+          resolve({ data: null, error: null });
+        },
+      };
+      return builder;
+    },
+  };
+  const store = createTeamStore(client as never);
+  const invite = {
+    id: 'invite-1',
+    dealershipId: 'roof-1',
+    dealershipName: null,
+    email: 'rep@rockhillgmc.com',
+    role: 'salesperson' as const,
+    expiresAt: '2026-12-22T00:00:00.000Z',
+    tokenHash: 'hash',
+    invitedBy: 'gm-2',
+  };
+  const revoked = await store.acceptInvite(invite, 'rep-1', '2026-12-15T00:00:00.000Z', 'rep@rockhillgmc.com');
+  assert.equal(revoked, 'missing');
+  const insertAt = calls.indexOf('user_dealerships:insert');
+  const recheckAt = calls.indexOf('dealer_invites:recheck');
+  const deleteAt = calls.indexOf('user_dealerships:delete');
+  assert.ok(insertAt >= 0 && recheckAt > insertAt && deleteAt > recheckAt);
+
+  calls.length = 0;
+  deleteError = { message: 'delete failed' };
+  const stuck = await store.acceptInvite(invite, 'rep-1', '2026-12-15T00:00:00.000Z', 'rep@rockhillgmc.com');
+  assert.equal(stuck, 'unavailable');
+  assert.equal(calls.includes('user_dealerships:delete'), true);
+
+  calls.length = 0;
+  deleteError = null;
+  recheckError = { message: 'recheck failed' };
+  const unreadable = await store.acceptInvite(invite, 'rep-1', '2026-12-15T00:00:00.000Z', 'rep@rockhillgmc.com');
+  assert.equal(unreadable, 'unavailable');
+  assert.equal(calls.includes('user_dealerships:delete'), false);
 });
 
 test('a revoke that lands first keeps the invite from adding a member', async () => {
@@ -385,12 +618,14 @@ function memoryStore(): TeamStore & {
   joins: Array<{ id: string; userId: string; emailDomain: string; status: string }>;
   verifications: Array<{ userId: string; status: string }>;
   profiles: Array<{ id: string; email: string }>;
+  authUsers: Array<{ id: string; email: string }>;
 } {
   const invites: MemoryInvite[] = [];
   const members: Array<{ userId: string; dealershipId: string; role: string }> = [];
   const joins: Array<{ id: string; userId: string; emailDomain: string; status: string }> = [];
   const verifications: Array<{ userId: string; status: string }> = [];
   const profiles: Array<{ id: string; email: string }> = [];
+  const authUsers: Array<{ id: string; email: string }> = [];
   let sequence = 0;
   const store: TeamStore = {
     async insertInvite(row) {
@@ -477,14 +712,14 @@ function memoryStore(): TeamStore & {
       return 'rockhillgmc.com';
     },
     async emailForUser(userId) {
-      return profiles.find((row) => row.id === userId)?.email ?? null;
+      return authUsers.find((row) => row.id === userId)?.email ?? null;
     },
     async rejectedMailbox(email) {
       const key = mailboxKey(email);
       if (!key) return false;
-      const ids = profiles.filter((row) => mailboxKey(row.email) === key).map((row) => row.id);
+      const ids = authUsers.filter((row) => mailboxKey(row.email) === key).map((row) => row.id);
       return verifications.some((row) => ids.includes(row.userId) && row.status === 'rejected');
     },
   };
-  return Object.assign(store, { invites, members, joins, verifications, profiles });
+  return Object.assign(store, { invites, members, joins, verifications, profiles, authUsers });
 }
