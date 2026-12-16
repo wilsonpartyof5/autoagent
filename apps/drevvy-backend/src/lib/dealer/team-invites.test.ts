@@ -513,9 +513,12 @@ test('the scale migration locks lookup and accept to the service role', () => {
   assert.match(sql, /revoke all on function public\.dealer_auth_users_for_mailbox\(text\) from public, anon, authenticated/);
   assert.match(sql, /grant execute on function public\.accept_dealer_invite\(uuid, uuid, text, timestamptz\) to service_role/);
   assert.match(sql, /revoke all on function public\.dealer_verifications_stamp_mailbox_key\(\) from public, anon, authenticated/);
-  assert.match(sql, /old\.status is distinct from 'rejected'/);
+  assert.match(sql, /new\.mailbox_key is null/);
+  assert.equal(sql.includes("old.status is distinct from 'rejected'"), false);
   assert.match(sql, /dealer_verifications_rejected_mailbox_idx/);
-  assert.match(sql, /insufficient_privilege/);
+  assert.equal(sql.includes('insufficient_privilege'), false);
+  assert.match(sql, /to_regclass\('auth\.users_dealer_mailbox_key_idx'\) is null/);
+  assert.match(sql, /raise exception 'users_dealer_mailbox_key_idx is required'/);
   const verification = readFileSync(join(HERE, '../../../../../supabase/migrations/20261215120000_dealer_verification.sql'), 'utf8');
   const joins = readFileSync(join(HERE, '../../../../../supabase/migrations/20261215133000_dealer_join_requests.sql'), 'utf8');
   const vdp = readFileSync(join(HERE, '../../../../../supabase/migrations/20261110120000_drevvy_vdp_matches_rls.sql'), 'utf8');

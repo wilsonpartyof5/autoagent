@@ -150,6 +150,11 @@ export type OnboardingDeps = {
   rateLimitStore?: RateLimitStore;
   nowMs?: number;
   env?: NodeJS.ProcessEnv;
+  /**
+   * True when this plus-stripped mailbox is already rejected.
+   * `unavailable` and a thrown error both fail closed: no owner row and no verified write.
+   */
+  rejectedMailbox: (email: string) => Promise<boolean | 'unavailable'>;
 };
 
 type OnboardingFailure = {
@@ -271,7 +276,7 @@ export async function runDealerOnboarding(request: Request, deps: OnboardingDeps
     if (isQaDrevvyEmail(email)) {
       const parsed = qaBodySchema.safeParse(payload);
       if (!parsed.success) return fail(400, 'invalid_body', ONBOARDING_MESSAGES.invalid);
-      return await joinQaDealership(deps.repository, user.id, ipHash);
+      return await joinQaDealership(deps.repository, user.id, ipHash, email, deps.rejectedMailbox);
     }
     if (isBlockedPersonalEmail(email)) {
       return fail(400, 'personal_email', ONBOARDING_MESSAGES.workEmail);
@@ -287,11 +292,13 @@ export async function runDealerOnboarding(request: Request, deps: OnboardingDeps
     }
     return await claimLiveDealership(deps.repository, {
       userId: user.id,
+      email,
       emailDomain: domain,
       name: parsed.data.dealershipName.trim(),
       website,
       ipHash,
       nowMs,
+      rejectedMailbox: deps.rejectedMailbox,
     });
   } catch {
     return fail(503, 'unavailable', ONBOARDING_MESSAGES.unavailable);
@@ -302,7 +309,11 @@ async function joinQaDealership(
   repository: OnboardingRepository,
   userId: string,
   ipHash: string,
+  email: string,
+  rejectedMailbox: OnboardingDeps['rejectedMailbox'],
 ): Promise<OnboardingOutcome> {
+  const held = await rejectedMailboxHold(rejectedMailbox, email);
+  if (held) return held;
   let dealership = await repository.findQaDealership();
   if (dealership && (!dealership.isQa || dealership.onboardSource !== 'qa')) {
     return fail(503, 'unavailable', ONBOARDING_MESSAGES.unavailable);
@@ -352,11 +363,13 @@ async function claimLiveDealership(
   repository: OnboardingRepository,
   input: {
     userId: string;
+    email: string;
     emailDomain: string;
     name: string;
     website: DealershipWebsite;
     ipHash: string;
     nowMs: number;
+    rejectedMailbox: OnboardingDeps['rejectedMailbox'];
   },
 ): Promise<OnboardingOutcome> {
   const root = input.website.registrableDomain;
@@ -396,6 +409,8 @@ async function claimLiveDealership(
     .sort((left, right) => left.id.localeCompare(right.id))[0];
   const dealershipId = alreadyOwner?.id ?? staffed?.id ?? open?.id ?? null;
 
+  const held = await rejectedMailboxHold(input.rejectedMailbox, input.email);
+  if (held) return held;
   const claimed = await repository.claimSelfServe({
     userId: input.userId,
     websiteRoot: root,
@@ -505,6 +520,20 @@ function success(
     role: SELF_SERVE_CLAIMANT_ROLE,
     verification,
   };
+}
+
+async function rejectedMailboxHold(
+  rejectedMailbox: OnboardingDeps['rejectedMailbox'],
+  email: string,
+): Promise<OnboardingOutcome | null> {
+  try {
+    const held = await rejectedMailbox(email);
+    if (held === 'unavailable') return fail(503, 'unavailable', ONBOARDING_MESSAGES.unavailable);
+    if (held) return settledWelcome('rejected');
+    return null;
+  } catch {
+    return fail(503, 'unavailable', ONBOARDING_MESSAGES.unavailable);
+  }
 }
 
 function pendingWelcome(): OnboardingSuccess {

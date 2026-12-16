@@ -32,16 +32,20 @@ as $$
   end
 $$;
 
--- The migration role on Supabase can index auth.users. If this environment
--- cannot, the lookup below still reads auth.users with the same expression.
+-- The lookup reads auth.users through this expression index. Creating it
+-- is part of the migration transaction. If this role cannot create it, the
+-- migration fails and the lookup is not left scanning auth.users.
 -- A mirror table was not added: a trigger on auth.users needs the same
 -- ownership as the index, and an unsynced copy would miss a sibling mailbox.
+create index if not exists users_dealer_mailbox_key_idx
+  on auth.users (public.dealer_mailbox_key(email));
+
 do $idx$
 begin
-  execute 'create index if not exists users_dealer_mailbox_key_idx on auth.users (public.dealer_mailbox_key(email))';
-exception
-  when insufficient_privilege then
-    raise notice 'users_dealer_mailbox_key_idx skipped; dealer_auth_users_for_mailbox still reads auth.users';
+  if to_regclass('auth.users_dealer_mailbox_key_idx') is null then
+    raise exception 'users_dealer_mailbox_key_idx is required'
+      using errcode = 'P0001';
+  end if;
 end
 $idx$;
 
@@ -55,6 +59,10 @@ declare
   v_key text;
   v_users jsonb;
 begin
+  if to_regclass('auth.users_dealer_mailbox_key_idx') is null then
+    raise exception 'users_dealer_mailbox_key_idx is required'
+      using errcode = 'P0001';
+  end if;
   v_key := public.dealer_mailbox_key(p_email);
   if v_key is null then
     return jsonb_build_object('users', '[]'::jsonb, 'truncated', false);
@@ -161,13 +169,7 @@ as $fn$
 declare
   v_email text;
 begin
-  if new.status = 'rejected'
-     and (
-       tg_op = 'INSERT'
-       or old.status is distinct from 'rejected'
-       or new.mailbox_key is null
-     )
-  then
+  if new.status = 'rejected' and new.mailbox_key is null then
     select u.email
       into v_email
       from auth.users as u

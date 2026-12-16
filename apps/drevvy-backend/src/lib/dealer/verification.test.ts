@@ -155,6 +155,18 @@ test('rejection stores the plus-stripped mailbox and does not reject without it'
   assert.equal(row?.status, 'rejected');
   assert.equal(row?.mailbox_key, 'owner@rockhillgmc.com');
 
+  const again = await handleReviewDecision(new Request('https://admin.drevvy.com/api/dealer/v1/verification/review/user', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'reject', note: 'Email changed after the first rejection.' }),
+  }), USER, {
+    identify: async () => ({ userId: ADMIN, email: 'admin@drevvy.com' }),
+    db: db.db,
+    now: () => '2026-12-15T03:00:00.000Z',
+    mailboxKeyForUser: async () => 'newowner@rockhillgmc.com',
+  });
+  assert.equal(again.status, 200);
+  assert.equal(db.rows.find((item) => item.user_id === USER)?.mailbox_key, 'owner@rockhillgmc.com');
+
   const closed = memoryReviewDb();
   const blocked = await handleReviewDecision(new Request('https://admin.drevvy.com/api/dealer/v1/verification/review/user', {
     method: 'POST',
