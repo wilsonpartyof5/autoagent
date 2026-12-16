@@ -1,3 +1,5 @@
+import Link from 'next/link';
+
 import { DEALER_ROLES } from '@/lib/dealer/demo-org';
 import { deskMode, roleLabel } from '@/lib/dealer/desk-pages';
 
@@ -11,9 +13,14 @@ export default function DealerRolesPage() {
     return (
       <div className="row" style={{ gridTemplateColumns: '1fr' }}>
         <p className="mut">
-          {live && session
-            ? `Your role on this account is ${roleLabel(session.role)}. Team invites are not connected yet, so other people are not listed here.`
-            : 'Demo preview. This is the role guide for the invite walkthrough, not a live staff list.'}
+          {live && session ? (
+            <>
+              Your role on this account is {roleLabel(session.role)}. Coworkers are listed on the{' '}
+              <Link href="/dealer/team">Team page</Link>. An owner or GM creates invite links there.
+            </>
+          ) : (
+            'Demo preview. This is the role guide for the invite walkthrough, not a live staff list.'
+          )}
         </p>
         <div className="row pair">
           {DEALER_ROLES.map(role => (

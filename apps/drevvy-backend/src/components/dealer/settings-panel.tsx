@@ -5,7 +5,11 @@ import { useState } from 'react';
 import { SetPasswordCard } from '@/components/dealer/set-password-card';
 import { SignOutButton } from '@/components/dealer/sign-out-button';
 import { LocalStamp } from '@/components/dealer/local-stamp';
-import { showsPlaceholderCard } from '@/lib/dealer/desk-pages';
+import {
+  LIVE_SETTINGS_NAME,
+  LIVE_SETTINGS_NOTIFICATIONS,
+  showsPlaceholderCard,
+} from '@/lib/dealer/desk-pages';
 import { CLOSE_FEE_COPY, formatMoney } from '@/lib/dealer/format';
 import { DEMO_ROOFTOPS } from '@/lib/dealer/demo-org';
 import type { BillingSnapshot } from '@/lib/dealer/types';
@@ -46,7 +50,7 @@ export function SettingsPanel({
         <div className="t">Profile</div>
         <p className="mut">
           {live
-            ? 'Signed in with your work email. Name is for this page only.'
+            ? LIVE_SETTINGS_NAME
             : 'Demo preview. These fields stay on this page.'}
         </p>
         <label className="lab" htmlFor="profile-name">
@@ -56,6 +60,7 @@ export function SettingsPanel({
           id="profile-name"
           className="inp"
           value={name}
+          readOnly={live}
           onChange={event => setName(event.target.value)}
         />
         <label className="lab" htmlFor="profile-email">
@@ -77,11 +82,18 @@ export function SettingsPanel({
         <label className="chk">
           <input
             type="checkbox"
-            checked={alerts}
+            checked={live ? false : alerts}
+            disabled={live}
+            aria-describedby={live ? 'notification-gap' : undefined}
             onChange={event => setAlerts(event.target.checked)}
           />
           <div>Push + email when a shopper replies</div>
         </label>
+        {live ? (
+          <p id="notification-gap" className="mut">
+            {LIVE_SETTINGS_NOTIFICATIONS}
+          </p>
+        ) : null}
       </section>
 
       <section className="g card">
