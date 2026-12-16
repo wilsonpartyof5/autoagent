@@ -95,6 +95,14 @@ export function joinWindows(input: { ipHash: string; userId: string; dealershipI
   ];
 }
 
+export function decideJoinWindows(input: { ipHash: string; userId: string; dealershipId: string }): DurableWindow[] {
+  return [
+    { bucket: `dealer-join-decide:ip:${input.ipHash}`, windowMs: HOUR_MS, limit: 30 },
+    { bucket: `dealer-join-decide:user:${input.userId}`, windowMs: HOUR_MS, limit: 30 },
+    { bucket: `dealer-join-decide:roof:${input.dealershipId}`, windowMs: HOUR_MS, limit: 60 },
+  ];
+}
+
 export function acceptWindows(input: { ipHash: string; userId: string }): DurableWindow[] {
   return [
     { bucket: `dealer-accept:ip:${input.ipHash}`, windowMs: HOUR_MS, limit: 20 },

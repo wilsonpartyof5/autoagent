@@ -192,6 +192,7 @@ export async function decideVerification(
     action: 'approved' | 'approved_override' | 'rejected';
     note: string | null;
     now: string;
+    mailboxKey?: string | null;
   },
 ): Promise<'updated' | 'missing' | 'unavailable'> {
   const current = await readVerificationState(input.userId, db);
@@ -206,9 +207,24 @@ export async function decideVerification(
     patch.approved_at = input.now;
     patch.approval_note = input.note;
   } else {
+    const keyed = await db
+      .from('dealer_verifications')
+      .select('mailbox_key')
+      .eq('user_id', input.userId)
+      .maybeSingle();
+    if (keyed.error) return 'unavailable';
+    const currentKey = text(
+      keyed.data && typeof keyed.data === 'object'
+        ? (keyed.data as { mailbox_key?: unknown }).mailbox_key
+        : null,
+    );
     patch.rejected_by = input.actorId;
     patch.rejected_at = input.now;
     patch.approval_note = input.note;
+    if (!currentKey) {
+      if (!input.mailboxKey) return 'unavailable';
+      patch.mailbox_key = input.mailboxKey;
+    }
   }
   const saved = await db.from('dealer_verifications').update(patch).eq('user_id', input.userId);
   if (saved.error) return 'unavailable';

@@ -12,6 +12,7 @@ import {
   decodeReviewCursor,
   reviewLimit,
 } from './verification';
+import { mailboxKey } from './work-email';
 import {
   decideVerification,
   listPendingVerifications,
@@ -28,6 +29,12 @@ export type ReviewDeps = {
   identify: () => Promise<ReviewAdmin | NextResponse>;
   db: VerificationDb;
   now?: () => string;
+  mailboxKeyForUser?: (userId: string) => Promise<string | null | 'unavailable'>;
+  /**
+   * True when this plus-stripped mailbox is already rejected.
+   * Approve fails closed when this is missing, true, or unavailable.
+   */
+  rejectedMailbox?: (email: string) => Promise<boolean | 'unavailable'>;
 };
 
 function json(body: Record<string, unknown>, status: number): NextResponse {
@@ -123,6 +130,12 @@ export async function handleReviewDecision(
             : DEALER_OVERRIDE_NOTE_REQUIRED;
           return json({ error: decision.error, message }, decision.error === 'video_call_required' ? 409 : 400);
         }
+        const mailbox = await mailboxKeyFor(deps, userId);
+        if (mailbox === 'unavailable' || !mailbox || !deps.rejectedMailbox) {
+          return json({ error: 'verification_unavailable' }, 503);
+        }
+        const held = await deps.rejectedMailbox(mailbox);
+        if (held === 'unavailable' || held) return json({ error: 'verification_unavailable' }, 503);
         const saved = await decideVerification(deps.db, {
           userId,
           actorId: admin.userId,
@@ -135,6 +148,8 @@ export async function handleReviewDecision(
         if (saved === 'unavailable') return json({ error: 'verification_unavailable' }, 503);
         return json({ ok: true, status: 'verified', action: decision.action, approvedBy: admin.userId, approvedAt: now }, 200);
       }
+      const key = await mailboxKeyFor(deps, userId);
+      if (key === 'unavailable' || !key) return json({ error: 'verification_unavailable' }, 503);
       const saved = await decideVerification(deps.db, {
         userId,
         actorId: admin.userId,
@@ -142,6 +157,7 @@ export async function handleReviewDecision(
         action: 'rejected',
         note: note?.trim() ? note.trim().slice(0, 500) : null,
         now,
+        mailboxKey: key,
       });
       if (saved === 'missing') return json({ error: 'not_found' }, 404);
       if (saved === 'unavailable') return json({ error: 'verification_unavailable' }, 503);
@@ -150,6 +166,18 @@ export async function handleReviewDecision(
     return json({ error: 'invalid_body' }, 400);
   } catch {
     return json({ error: 'verification_unavailable' }, 503);
+  }
+}
+
+async function mailboxKeyFor(deps: ReviewDeps, userId: string): Promise<string | null | 'unavailable'> {
+  if (deps.mailboxKeyForUser) return deps.mailboxKeyForUser(userId);
+  try {
+    const admin = createAdminClient();
+    const found = await admin.auth.admin.getUserById(userId);
+    if (found.error) return 'unavailable';
+    return mailboxKey(found.data.user?.email);
+  } catch {
+    return 'unavailable';
   }
 }
 

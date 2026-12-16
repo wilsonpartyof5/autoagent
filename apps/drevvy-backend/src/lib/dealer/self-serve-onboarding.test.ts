@@ -285,6 +285,7 @@ async function onboard(input: {
   repo?: MemoryOnboardingRepository;
   ip?: string;
   store?: MemoryRateLimitStore;
+  rejectedMailbox?: (email: string) => Promise<boolean | 'unavailable'>;
 }) {
   const repo = input.repo ?? new MemoryOnboardingRepository();
   const response = await handleDealerOnboarding(
@@ -294,6 +295,7 @@ async function onboard(input: {
       repository: repo,
       rateLimitStore: input.store ?? new MemoryRateLimitStore(),
       nowMs: Date.parse('2026-12-13T16:00:00.000Z'),
+      rejectedMailbox: input.rejectedMailbox ?? (async () => false),
     },
   );
   const json = await response.json() as Record<string, unknown>;
@@ -439,6 +441,121 @@ test('a rejected owner who resubmits onboarding stays rejected and cannot messag
   assert.equal(messagingBlockForStatus('rejected'), 'verification_required');
   const store = readFileSync(join(HERE, 'self-serve-onboarding-store.ts'), 'utf8');
   assert.match(store, /\.neq\('status', 'rejected'\)/);
+});
+
+test('a rejected mailbox cannot claim or verify through a plus-tag or the QA path', async () => {
+  const rejected = async (email: string) => email.toLowerCase().includes('owner') || email.toLowerCase().includes('qa-dealer');
+  const empty = new MemoryOnboardingRepository();
+  empty.dealerships.push({
+    id: 'roof-open',
+    name: 'Rock Hill GMC',
+    websiteUrl: 'https://rockhillgmc.com',
+    onboardSource: null,
+    isQa: false,
+    marketcheckDealerId: null,
+    dealerGroupId: null,
+    createdBy: null,
+  });
+  const plusTag = await onboard({
+    current: user('owner-plus', 'owner+desk@rockhillgmc.com'),
+    body: { dealershipName: 'Rock Hill GMC', website: 'https://rockhillgmc.com' },
+    repo: empty,
+    ip: '203.0.113.70',
+    rejectedMailbox: rejected,
+  });
+  assert.equal(plusTag.response.status, 200);
+  assert.equal(plusTag.json.verification, 'rejected');
+  assert.equal(plusTag.json.redirectTo, '/dealer/welcome');
+  assert.equal(plusTag.json.role, null);
+  assert.equal(empty.members.length, 0);
+  assert.equal(empty.verifications.some((row) => row.status === 'verified'), false);
+
+  const fresh = await onboard({
+    current: user('owner-new', 'owner+new@rockhillgmc.com'),
+    body: { dealershipName: 'Rock Hill GMC', website: 'https://rockhillgmc.com' },
+    ip: '203.0.113.71',
+    rejectedMailbox: rejected,
+  });
+  assert.equal(fresh.json.verification, 'rejected');
+  assert.equal(fresh.repo.dealerships.length, 0);
+  assert.equal(fresh.repo.members.length, 0);
+  assert.equal(fresh.repo.verifications.some((row) => row.status === 'verified'), false);
+
+  const qa = await onboard({
+    current: user('qa-held', QA_DEALER_EMAIL),
+    body: {},
+    ip: '203.0.113.72',
+    rejectedMailbox: rejected,
+  });
+  assert.equal(qa.json.verification, 'rejected');
+  assert.equal(qa.repo.dealerships.length, 0);
+  assert.equal(qa.repo.members.length, 0);
+  assert.equal(qa.repo.verifications.some((row) => row.status === 'verified'), false);
+
+  const down = await onboard({
+    current: user('owner-down', 'owner@rockhillgmc.com'),
+    body: { dealershipName: 'Rock Hill GMC', website: 'https://rockhillgmc.com' },
+    ip: '203.0.113.73',
+    rejectedMailbox: async () => 'unavailable',
+  });
+  assert.equal(down.response.status, 503);
+  assert.equal(down.repo.members.length, 0);
+  assert.equal(down.repo.verifications.length, 0);
+
+  const qaDown = await onboard({
+    current: user('qa-down', QA_DEALER_EMAIL),
+    body: {},
+    ip: '203.0.113.74',
+    rejectedMailbox: async () => {
+      throw new Error('lookup failed');
+    },
+  });
+  assert.equal(qaDown.response.status, 503);
+  assert.equal(qaDown.repo.members.length, 0);
+  assert.equal(qaDown.repo.verifications.some((row) => row.status === 'verified'), false);
+
+  const handler = readFileSync(join(HERE, 'self-serve-onboarding.ts'), 'utf8');
+  const route = readFileSync(join(HERE, '../../app/api/dealer/v1/onboarding/route.ts'), 'utf8');
+  assert.ok(handler.indexOf('rejectedMailboxHold') < handler.indexOf('repository.grantOwner'));
+  assert.ok(handler.indexOf('rejectedMailboxHold') < handler.indexOf('repository.claimSelfServe'));
+  assert.match(route, /rejectedMailbox: \(email\) => team\.rejectedMailbox\(email\)/);
+});
+
+test('an unmatched plus-tag of a rejected mailbox inserts no verification row', async () => {
+  const held = await onboard({
+    current: user('owner-plus', 'owner+desk@othergm.com'),
+    body: { dealershipName: 'Other Motors', website: 'https://rockhillgmc.com' },
+    ip: '203.0.113.75',
+    rejectedMailbox: async () => true,
+  });
+  assert.equal(held.response.status, 200);
+  assert.equal(held.json.verification, 'rejected');
+  assert.equal(held.repo.verifications.length, 0);
+  assert.equal(held.repo.members.length, 0);
+  assert.equal(held.repo.dealerships.length, 0);
+
+  const down = await onboard({
+    current: user('owner-down', 'owner+desk@othergm.com'),
+    body: { dealershipName: 'Other Motors', website: 'https://rockhillgmc.com' },
+    ip: '203.0.113.76',
+    rejectedMailbox: async () => 'unavailable',
+  });
+  assert.equal(down.response.status, 503);
+  assert.equal(down.repo.verifications.length, 0);
+
+  const thrown = await onboard({
+    current: user('owner-throw', 'owner+desk@othergm.com'),
+    body: { dealershipName: 'Other Motors', website: 'https://rockhillgmc.com' },
+    ip: '203.0.113.77',
+    rejectedMailbox: async () => {
+      throw new Error('lookup failed');
+    },
+  });
+  assert.equal(thrown.response.status, 503);
+  assert.equal(thrown.repo.verifications.length, 0);
+  const handler = readFileSync(join(HERE, 'self-serve-onboarding.ts'), 'utf8');
+  const unmatched = handler.indexOf("method: 'unmatched'");
+  assert.ok(handler.lastIndexOf('rejectedMailboxHold', unmatched) < unmatched);
 });
 
 test('an unclaimed website match opens the inbox as a self-serve owner', async () => {
