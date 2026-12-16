@@ -7,10 +7,12 @@ import { requireShopperAuth } from '@/lib/shopper/session';
 /**
  * DELETE /api/consumer/ask-chats/[id]
  *
- * Shopper session required. Sets deleted_at and modified_at to now.
+ * Shopper session required. Sets deleted_at and modified_at to server time.
  * The row stays so another device can learn about the delete.
- * A missing row is stored as a tombstone.
- * Returns { success: true, data: { id } }.
+ * A later PUT cannot clear that tombstone.
+ * A missing row is stored as a tombstone unless the account is already at 500 chats.
+ * Deletes are rate limited per shopper.
+ * Returns { success: true, data: { id } } with Cache-Control: private, no-store.
  */
 
 export const dynamic = 'force-dynamic';
