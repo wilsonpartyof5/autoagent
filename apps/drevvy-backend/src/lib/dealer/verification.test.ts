@@ -122,6 +122,8 @@ test('the review list is keyset paged and a non-admin gets 403', async () => {
     identify: async () => ({ userId: ADMIN, email: 'admin@drevvy.com' }),
     db: db.db,
     now: () => '2026-12-15T01:00:00.000Z',
+    mailboxKeyForUser: async () => 'gm@rockhillgmc.com',
+    rejectedMailbox: async () => false,
   });
   const approvedBody = await approved.json() as { action?: string; approvedBy?: string };
   assert.equal(approved.status, 200);
@@ -179,6 +181,38 @@ test('rejection stores the plus-stripped mailbox and does not reject without it'
   });
   assert.equal(blocked.status, 503);
   assert.equal(closed.rows.find((item) => item.user_id === USER)?.status, 'pending');
+
+  const held = memoryReviewDb();
+  held.rows.find((item) => item.user_id === USER)!.video_call_done = true;
+  const refused = await handleReviewDecision(new Request('https://admin.drevvy.com/api/dealer/v1/verification/review/user', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'approve' }),
+  }), USER, {
+    identify: async () => ({ userId: ADMIN, email: 'admin@drevvy.com' }),
+    db: held.db,
+    now: () => '2026-12-15T04:00:00.000Z',
+    mailboxKeyForUser: async () => 'owner+desk@rockhillgmc.com',
+    rejectedMailbox: async () => true,
+  });
+  assert.equal(refused.status, 503);
+  assert.equal(held.rows.find((item) => item.user_id === USER)?.status, 'pending');
+
+  const down = memoryReviewDb();
+  down.rows.find((item) => item.user_id === USER)!.video_call_done = true;
+  const unavailable = await handleReviewDecision(new Request('https://admin.drevvy.com/api/dealer/v1/verification/review/user', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'approve' }),
+  }), USER, {
+    identify: async () => ({ userId: ADMIN, email: 'admin@drevvy.com' }),
+    db: down.db,
+    now: () => '2026-12-15T04:00:00.000Z',
+    mailboxKeyForUser: async () => 'owner@rockhillgmc.com',
+    rejectedMailbox: async () => 'unavailable',
+  });
+  assert.equal(unavailable.status, 503);
+  assert.equal(down.rows.find((item) => item.user_id === USER)?.status, 'pending');
+  const reviewRoute = readFileSync(join(HERE, '../../app/api/dealer/v1/verification/review/[userId]/route.ts'), 'utf8');
+  assert.match(reviewRoute, /rejectedMailbox: \(email\) => team\.rejectedMailbox\(email\)/);
   const review = readFileSync(join(HERE, 'verification-review.ts'), 'utf8');
   assert.match(review, /mailboxKey\(found\.data\.user\?\.email\)/);
 });
@@ -213,7 +247,7 @@ function unusedDb(): VerificationDb {
 function memoryReviewDb(): {
   db: VerificationDb;
   events: EventRow[];
-  rows: Array<{ user_id: string; status: string; mailbox_key: string | null }>;
+  rows: Array<{ user_id: string; status: string; mailbox_key: string | null; video_call_done: boolean }>;
 } {
   const rows = [
     dbRow(USER, '2026-12-15T00:00:00.000Z', false),

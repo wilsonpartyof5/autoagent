@@ -380,6 +380,8 @@ async function claimLiveDealership(
     ? websiteMatches
     : await aliasAuthorizedDealerships(repository, input.emailDomain, root, input.nowMs);
   if (!emailMatchesRoot && matches.length === 0) {
+    const held = await rejectedMailboxHold(input.rejectedMailbox, input.email);
+    if (held) return held;
     const recorded = await repository.recordVerification({
       userId: input.userId,
       status: 'pending',

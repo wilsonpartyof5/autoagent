@@ -521,6 +521,43 @@ test('a rejected mailbox cannot claim or verify through a plus-tag or the QA pat
   assert.match(route, /rejectedMailbox: \(email\) => team\.rejectedMailbox\(email\)/);
 });
 
+test('an unmatched plus-tag of a rejected mailbox inserts no verification row', async () => {
+  const held = await onboard({
+    current: user('owner-plus', 'owner+desk@othergm.com'),
+    body: { dealershipName: 'Other Motors', website: 'https://rockhillgmc.com' },
+    ip: '203.0.113.75',
+    rejectedMailbox: async () => true,
+  });
+  assert.equal(held.response.status, 200);
+  assert.equal(held.json.verification, 'rejected');
+  assert.equal(held.repo.verifications.length, 0);
+  assert.equal(held.repo.members.length, 0);
+  assert.equal(held.repo.dealerships.length, 0);
+
+  const down = await onboard({
+    current: user('owner-down', 'owner+desk@othergm.com'),
+    body: { dealershipName: 'Other Motors', website: 'https://rockhillgmc.com' },
+    ip: '203.0.113.76',
+    rejectedMailbox: async () => 'unavailable',
+  });
+  assert.equal(down.response.status, 503);
+  assert.equal(down.repo.verifications.length, 0);
+
+  const thrown = await onboard({
+    current: user('owner-throw', 'owner+desk@othergm.com'),
+    body: { dealershipName: 'Other Motors', website: 'https://rockhillgmc.com' },
+    ip: '203.0.113.77',
+    rejectedMailbox: async () => {
+      throw new Error('lookup failed');
+    },
+  });
+  assert.equal(thrown.response.status, 503);
+  assert.equal(thrown.repo.verifications.length, 0);
+  const handler = readFileSync(join(HERE, 'self-serve-onboarding.ts'), 'utf8');
+  const unmatched = handler.indexOf("method: 'unmatched'");
+  assert.ok(handler.lastIndexOf('rejectedMailboxHold', unmatched) < unmatched);
+});
+
 test('an unclaimed website match opens the inbox as a self-serve owner', async () => {
   const { response, json, repo } = await onboard({
     current: user('user-gm', 'gm@rockhillgmc.com'),

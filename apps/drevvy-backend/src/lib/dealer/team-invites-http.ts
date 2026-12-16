@@ -323,8 +323,8 @@ export async function handleDecideJoin(request: Request, id: string, deps: TeamD
     const granted = await deps.store.grantMember(saved.userId, dealershipId, 'salesperson');
     if (granted === 'unavailable') return json({ error: 'team_unavailable' }, 503);
     const requester = await deps.store.emailForUser(saved.userId);
-    if (requester === 'unavailable') return json({ error: 'team_unavailable' }, 503);
-    const held = requester ? await deps.store.rejectedMailbox(requester) : false;
+    if (requester === 'unavailable' || !requester) return json({ error: 'team_unavailable' }, 503);
+    const held = await deps.store.rejectedMailbox(requester);
     if (held === 'unavailable') return json({ error: 'team_unavailable' }, 503);
     const signup = verificationForSignup('website', saved.emailDomain);
     await deps.store.recordVerification({

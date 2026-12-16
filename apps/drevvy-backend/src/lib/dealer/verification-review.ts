@@ -30,6 +30,11 @@ export type ReviewDeps = {
   db: VerificationDb;
   now?: () => string;
   mailboxKeyForUser?: (userId: string) => Promise<string | null | 'unavailable'>;
+  /**
+   * True when this plus-stripped mailbox is already rejected.
+   * Approve fails closed when this is missing, true, or unavailable.
+   */
+  rejectedMailbox?: (email: string) => Promise<boolean | 'unavailable'>;
 };
 
 function json(body: Record<string, unknown>, status: number): NextResponse {
@@ -125,6 +130,12 @@ export async function handleReviewDecision(
             : DEALER_OVERRIDE_NOTE_REQUIRED;
           return json({ error: decision.error, message }, decision.error === 'video_call_required' ? 409 : 400);
         }
+        const mailbox = await mailboxKeyFor(deps, userId);
+        if (mailbox === 'unavailable' || !mailbox || !deps.rejectedMailbox) {
+          return json({ error: 'verification_unavailable' }, 503);
+        }
+        const held = await deps.rejectedMailbox(mailbox);
+        if (held === 'unavailable' || held) return json({ error: 'verification_unavailable' }, 503);
         const saved = await decideVerification(deps.db, {
           userId,
           actorId: admin.userId,

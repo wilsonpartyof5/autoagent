@@ -111,6 +111,7 @@ test('a same-domain coworker can ask to join and only an owner can approve', asy
   assert.equal(denied.status, 403);
   assert.equal(store.members.length, 0);
 
+  store.authUsers.push({ id: 'rep-2', email: 'new@rockhillgmc.com' });
   const approved = await handleDecideJoin(jsonRequest({
     action: 'approve',
     dealershipId: 'roof-1',
@@ -473,6 +474,18 @@ test('a stored rejection key blocks a plus tag after the auth email changes', as
   assert.equal(store.verifications.find((row) => row.userId === 'owner-2')?.status, 'pending');
   assert.equal(messagingBlockForStatus('pending'), 'verification_required');
   assert.equal(store.members.length, 1);
+});
+
+test('join approval fails closed when the requester email is missing', async () => {
+  const store = memoryStore();
+  store.joins.push({ id: 'join-missing', userId: 'rep-missing', emailDomain: 'rockhillgmc.com', status: 'pending' });
+  const approved = await handleDecideJoin(jsonRequest({
+    action: 'approve',
+    dealershipId: 'roof-1',
+  }), 'join-missing', deps(owner, store));
+  assert.equal(approved.status, 503);
+  assert.equal(store.verifications.length, 0);
+  assert.equal(store.verifications.some((row) => row.status === 'verified'), false);
 });
 
 test('join approval is limited per actor and per rooftop', async () => {

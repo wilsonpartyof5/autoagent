@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 
 import { rejectDealerInspectBypass } from '@/lib/dealer/inspect-isolation';
+import { createTeamStore } from '@/lib/dealer/team-invites-store';
 import { handleReviewDecision, identifyReviewAdmin } from '@/lib/dealer/verification-review';
 import type { VerificationDb } from '@/lib/dealer/verification-store';
 import { privateNoStore } from '@/lib/http/private-no-store';
@@ -26,8 +27,10 @@ export async function POST(
       { status: 503 },
     ));
   }
+  const team = createTeamStore();
   return handleReviewDecision(request, userId, {
     identify: async () => admin,
     db,
+    rejectedMailbox: (email) => team.rejectedMailbox(email),
   });
 }
