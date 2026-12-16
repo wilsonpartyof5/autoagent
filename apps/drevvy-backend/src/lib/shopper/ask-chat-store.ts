@@ -1,6 +1,12 @@
 import { createAdminClient } from '@/lib/supabase/admin';
 
-import { askChatColumns, type AskChatRepository, type AskChatRow } from './ask-chats';
+import {
+  ASK_CHAT_PAGE_MAX,
+  askChatColumns,
+  askChatKeysetOrFilter,
+  type AskChatRepository,
+  type AskChatRow,
+} from './ask-chats';
 import { ShopperDealError } from './deals';
 
 const COLUMNS = 'user_id, chat_id, title, conversation_id, previous_filters, messages, updated_at, modified_at, deleted_at';
@@ -19,15 +25,32 @@ type AskChatTableRow = {
 
 export function supabaseAskChatRepository(): AskChatRepository {
   return {
-    async list(userId) {
+    async list(userId, query) {
       const admin = createAdminClient();
-      const { data, error } = await admin
+      // One page stays at 101 rows, under PostgREST's 1000-row ceiling.
+      // The next older page is a separate request with the cursor.
+      const limit = Math.min(query.limit, ASK_CHAT_PAGE_MAX + 1);
+      let request = admin
         .from('shopper_ask_chats')
         .select(COLUMNS)
-        .eq('user_id', userId)
-        .order('modified_at', { ascending: false });
+        .eq('user_id', userId);
+      if (query.cursor) request = request.or(askChatKeysetOrFilter(query.cursor));
+      const { data, error } = await request
+        .order('modified_at', { ascending: false })
+        .order('chat_id', { ascending: true })
+        .limit(limit);
       if (error) throw storageError(error.message);
       return (data ?? []).map((row) => toRow(row as AskChatTableRow));
+    },
+
+    async count(userId) {
+      const admin = createAdminClient();
+      const { count, error } = await admin
+        .from('shopper_ask_chats')
+        .select('chat_id', { count: 'exact', head: true })
+        .eq('user_id', userId);
+      if (error || count == null) throw storageError(error?.message ?? 'missing count');
+      return count;
     },
 
     async find(userId, chatId) {
@@ -79,6 +102,16 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 function storageError(message: string): ShopperDealError {
+  if (message.includes('shopper ask chat cap reached')) {
+    return new ShopperDealError(
+      'This account already has the maximum number of chats.',
+      409,
+      'ask_chat_cap',
+    );
+  }
+  if (message.includes('deleted shopper ask chat cannot be restored')) {
+    return new ShopperDealError('This chat was deleted.', 409, 'ask_chat_deleted');
+  }
   console.error(JSON.stringify({ event: 'ask_chat_storage_failed', message }));
   return new ShopperDealError('Drevvy could not save these chats.', 500, 'storage_failed');
 }
