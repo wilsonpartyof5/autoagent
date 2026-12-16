@@ -10,7 +10,6 @@ import {
   DEALER_CODE_FIELD_LABEL,
   DEALER_CODE_MISMATCH,
   DEALER_CODE_PROMPT,
-  DEALER_HELP_EMAIL,
   DEALER_OTP_LENGTH,
   DEALER_PASSWORD_REJECTED,
   DEALER_PASSWORD_SAVED_RETRY,
@@ -404,8 +403,8 @@ export function LoginForm({ passwordSignInEnabled = false }: { passwordSignInEna
         </p>
         <p className="mut" style={{ marginTop: 8, textAlign: 'center' }}>
           Need help?{' '}
-          <a href={`mailto:${DEALER_HELP_EMAIL}`} style={{ color: 'var(--acc)' }}>
-            {DEALER_HELP_EMAIL}
+          <a href="mailto:support@drevvy.com" style={{ color: 'var(--acc)' }}>
+            support@drevvy.com
           </a>
         </p>
         <p className="mut" style={{ marginTop: 8, textAlign: 'center' }}>
