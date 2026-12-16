@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
 
 import {
   DEALER_ACCESS_HELP,
@@ -89,4 +94,14 @@ test('code, password, and recovery sign-in use the same membership gate', () => 
   }), '/dealer/welcome');
   assert.equal(dealerSessionDestination(401, null), null);
   assert.equal(dealerSessionDestination(500, { platformAdmin: true, rooftops: [] }), null);
+});
+
+test('the dealer login help line addresses support@drevvy.com', () => {
+  const login = readFileSync(join(HERE, '../../components/dealer/login-form.tsx'), 'utf8');
+  const helpLine = login.slice(login.indexOf('Need help?'));
+  assert.match(helpLine, /Need help\?/);
+  assert.match(helpLine, /href="mailto:support@drevvy\.com"/);
+  assert.match(helpLine, />\s*support@drevvy\.com\s*</);
+  assert.equal(helpLine.includes('dustin@drevvy.com'), false);
+  assert.equal(helpLine.includes('DEALER_HELP_EMAIL'), false);
 });
