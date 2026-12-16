@@ -16,7 +16,7 @@ import {
   isDemoDeskAllowed,
   openDemoDealerSession,
 } from './demo-session';
-import { userHasOpenInvite } from './team-invites-store';
+import { recordDealerMailbox, userHasOpenInvite } from './team-invites-store';
 import { type VerificationState } from './verification';
 import { readDealerVerification } from './verification-store';
 import {
@@ -372,6 +372,11 @@ async function resolveLiveDealer(
   try {
     user = await userFromRequest(request, options);
     if (!user) return { user: null, session: null };
+    try {
+      await recordDealerMailbox(user.id);
+    } catch {
+      // The next request records it. Mailbox checks fail closed on their own.
+    }
     if (!options.memberships && (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY)) {
       throw new DealerAuthError('Dealer desk is not configured.', 503, 'service_unavailable');
     }

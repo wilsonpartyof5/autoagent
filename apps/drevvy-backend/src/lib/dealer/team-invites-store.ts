@@ -1,5 +1,31 @@
 import { createAdminClient } from '@/lib/supabase/admin';
 
+const recordedUntil = new Map<string, number>();
+const RECORD_TTL_MS = 60 * 60 * 1000;
+
+/** Upserts the owned mailbox index. No-ops when the desk is not configured. */
+export async function recordDealerMailbox(userId: string, nowMs = Date.now()): Promise<void> {
+  if (!userId) return;
+  const until = recordedUntil.get(userId);
+  if (until !== undefined && until > nowMs) return;
+  if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) return;
+  if (recordedUntil.size > 20_000) {
+    const now = nowMs;
+    for (const [id, expires] of recordedUntil) {
+      if (expires <= now) recordedUntil.delete(id);
+    }
+    if (recordedUntil.size > 20_000) recordedUntil.clear();
+  }
+  recordedUntil.set(userId, nowMs + RECORD_TTL_MS);
+  try {
+    const admin = createAdminClient();
+    const saved = await admin.rpc('dealer_record_mailbox', { p_user_id: userId });
+    if (saved.error) recordedUntil.delete(userId);
+  } catch {
+    recordedUntil.delete(userId);
+  }
+}
+
 import { exactDealershipWebsiteUrls, pickDealershipByDomain } from './team-invites';
 import { mailboxKey } from './work-email';
 import { registrableDomainOfWebsite } from './website-domain';

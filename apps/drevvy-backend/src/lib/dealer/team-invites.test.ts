@@ -16,7 +16,7 @@ import {
   type TeamStore,
 } from './team-invites-http';
 import { decideJoinWindows, exactDealershipWebsiteUrls, hashInviteToken, pickDealershipByDomain, samePerson } from './team-invites';
-import { createAuthDirectory, createTeamStore } from './team-invites-store';
+import { createAuthDirectory, createTeamStore, recordDealerMailbox } from './team-invites-store';
 import { messagingBlockForStatus, nextSelfServeVerification } from './verification';
 import { mailboxKey } from './work-email';
 
@@ -516,22 +516,60 @@ test('join approval is limited per actor and per rooftop', async () => {
   assert.equal(store.verifications.length, 0);
 });
 
-test('the scale migration locks lookup and accept to the service role', () => {
+test('the scale migration locks lookup and accept to the service role', async () => {
   const sql = readFileSync(join(HERE, '../../../../../supabase/migrations/20261215150000_dealer_invite_mailbox_scale.sql'), 'utf8');
+  assert.match(sql, /NOT APPLIED/);
   assert.match(sql, /security definer/);
   assert.match(sql, /set search_path = ''/);
-  assert.match(sql, /users_dealer_mailbox_key_idx/);
-  assert.match(sql, /limit 51/);
+  assert.match(sql, /create table if not exists public\.dealer_mailbox_index/);
+  assert.match(sql, /dealer_mailbox_index_key_idx/);
+  assert.match(sql, /references auth\.users\(id\) on delete cascade/);
+  assert.equal(/on auth\./i.test(sql), false);
+  assert.equal(/alter table auth/i.test(sql), false);
+  assert.equal(/create\s+(unique\s+)?index[\s\S]{0,160}on\s+auth\./i.test(sql), false);
+  assert.equal(/create\s+trigger[\s\S]{0,240}on\s+auth\./i.test(sql), false);
+  assert.equal(/create policy/i.test(sql), false);
+  assert.match(sql, /enable row level security/);
+  assert.match(sql, /force row level security/);
+  assert.match(sql, /revoke all on table public\.dealer_mailbox_index from public, anon, authenticated/);
+  assert.match(sql, /join auth\.users as account on account\.id = dealer\.user_id/);
+  assert.match(sql, /where u\.id = p_user_id/);
+  assert.match(sql, /where u\.id = new\.user_id/);
+  const lookup = sql.slice(
+    sql.indexOf('function public.dealer_auth_users_for_mailbox'),
+    sql.indexOf('function public.dealer_auth_emails_for_ids'),
+  );
+  assert.equal(lookup.includes('auth.users'), false);
+  assert.match(lookup, /from public\.dealer_mailbox_index/);
+  assert.match(lookup, /limit 51/);
   assert.equal(sql.toLowerCase().includes('count(*)'), false);
+  assert.match(sql, /to_regclass\('public\.dealer_mailbox_index_key_idx'\) is null/);
+  assert.match(sql, /raise exception 'dealer_mailbox_index is required'/);
   assert.match(sql, /revoke all on function public\.dealer_auth_users_for_mailbox\(text\) from public, anon, authenticated/);
+  assert.match(sql, /revoke all on function public\.accept_dealer_invite\(uuid, uuid, text, timestamptz\) from public, anon, authenticated/);
   assert.match(sql, /grant execute on function public\.accept_dealer_invite\(uuid, uuid, text, timestamptz\) to service_role/);
+  assert.match(sql, /grant execute on function public\.dealer_record_mailbox\(uuid\) to service_role/);
+  assert.equal(/to authenticated/.test(sql), false);
   assert.match(sql, /revoke all on function public\.dealer_verifications_stamp_mailbox_key\(\) from public, anon, authenticated/);
   assert.match(sql, /new\.mailbox_key is null/);
   assert.equal(sql.includes("old.status is distinct from 'rejected'"), false);
   assert.match(sql, /dealer_verifications_rejected_mailbox_idx/);
   assert.equal(sql.includes('insufficient_privilege'), false);
-  assert.match(sql, /to_regclass\('auth\.users_dealer_mailbox_key_idx'\) is null/);
-  assert.match(sql, /raise exception 'users_dealer_mailbox_key_idx is required'/);
+  assert.match(readFileSync(join(HERE, 'session.ts'), 'utf8'), /recordDealerMailbox\(user\.id\)/);
+  assert.match(readFileSync(join(HERE, '../../app/dealer/auth/callback/route.ts'), 'utf8'), /recordDealerMailbox\(user\.id\)/);
+  assert.match(readFileSync(join(HERE, 'team-invites-store.ts'), 'utf8'), /dealer_record_mailbox/);
+  const previousUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const previousKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+  delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+  try {
+    await recordDealerMailbox('user-1');
+  } finally {
+    if (previousUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    else process.env.NEXT_PUBLIC_SUPABASE_URL = previousUrl;
+    if (previousKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = previousKey;
+  }
   const verification = readFileSync(join(HERE, '../../../../../supabase/migrations/20261215120000_dealer_verification.sql'), 'utf8');
   const joins = readFileSync(join(HERE, '../../../../../supabase/migrations/20261215133000_dealer_join_requests.sql'), 'utf8');
   const vdp = readFileSync(join(HERE, '../../../../../supabase/migrations/20261110120000_drevvy_vdp_matches_rls.sql'), 'utf8');

@@ -4,6 +4,7 @@ import { NextResponse } from 'next/server';
 import { dealerOtpType } from '@/lib/dealer/auth-redirect';
 import { dealerHomePath } from '@/lib/dealer/dealer-home';
 import { loadDealerMemberships, userIsPlatformAdmin } from '@/lib/dealer/session';
+import { recordDealerMailbox } from '@/lib/dealer/team-invites-store';
 import { createClient } from '@/lib/supabase/server';
 
 export const dynamic = 'force-dynamic';
@@ -55,6 +56,11 @@ async function finishDealerSignIn(
   if (!user) {
     login.searchParams.set('error', 'link');
     return NextResponse.redirect(login);
+  }
+  try {
+    await recordDealerMailbox(user.id);
+  } catch {
+    // Sign-in still finishes. The desk records the mailbox on the next request.
   }
   try {
     const rooftops = await loadDealerMemberships(user.id);
