@@ -1,17 +1,25 @@
-import { demoRooftopTable, deskMode, liveRooftops } from '@/lib/dealer/desk-pages';
+import { loadLiveRooftopProfiles } from '@/lib/dealer/desk-live-account';
+import {
+  demoRooftopTable,
+  LIVE_ROOFTOP_LOAD_GAP,
+  LIVE_ROOFTOP_STORED_GAP,
+} from '@/lib/dealer/desk-pages';
+import { isLiveDealerSession } from '@/lib/dealer/session';
 
 import { withRooftopDesk } from '../rooftop-gate';
 
 export const metadata = { title: 'Rooftops' };
 
 export default function DealerRooftopsPage() {
-  return withRooftopDesk((session) => {
-    if (deskMode(session) === 'live') {
-      const rows = liveRooftops(session);
+  return withRooftopDesk(async (session) => {
+    if (isLiveDealerSession(session)) {
+      const stored = await loadLiveRooftopProfiles(session);
+      const rows = stored.status === 'skipped' ? [] : stored.rows;
+      const blank = stored.status === 'unavailable' ? 'Unavailable' : 'Not stored';
       return (
         <div className="g card">
           <p className="mut" style={{ marginBottom: 12 }}>
-            Rooftops on this account. Hours, doc fees, and inventory: Not connected yet.
+            Rooftops on this account. {stored.status === 'unavailable' ? LIVE_ROOFTOP_LOAD_GAP : LIVE_ROOFTOP_STORED_GAP}
           </p>
           {rows.length === 0 ? (
             <p className="mut">No rooftops are on this account yet.</p>
@@ -21,6 +29,8 @@ export default function DealerRooftopsPage() {
                 <tr>
                   <th>Rooftop</th>
                   <th>Your role</th>
+                  <th>Website</th>
+                  <th>ZIP</th>
                 </tr>
               </thead>
               <tbody>
@@ -28,6 +38,8 @@ export default function DealerRooftopsPage() {
                   <tr key={rooftop.id}>
                     <td>{rooftop.name}</td>
                     <td>{rooftop.role}</td>
+                    <td>{rooftop.website ?? blank}</td>
+                    <td>{rooftop.zip ?? blank}</td>
                   </tr>
                 ))}
               </tbody>

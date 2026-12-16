@@ -1,8 +1,14 @@
 import { TeamInvites } from '@/components/dealer/team-invites';
+import { loadLiveTeamRoster, type LiveRosterLoad } from '@/lib/dealer/desk-live-account';
 import {
   deskMode,
+  LIVE_TEAM_EMPTY,
+  LIVE_TEAM_READY,
+  LIVE_TEAM_TRUNCATED,
+  LIVE_TEAM_UNAVAILABLE,
   teamMembers,
   type DeskAccount,
+  type TeamMemberRow,
 } from '@/lib/dealer/desk-pages';
 
 import { withRooftopDesk } from '../rooftop-gate';
@@ -10,17 +16,28 @@ import { withRooftopDesk } from '../rooftop-gate';
 export const metadata = { title: 'Team' };
 
 export default function DealerTeamPage() {
-  return withRooftopDesk((session) => <TeamView session={session} />);
+  return withRooftopDesk(async (session) => {
+    const roster = await loadLiveTeamRoster(session);
+    return <TeamView session={session} roster={roster} />;
+  });
 }
 
-function TeamView({ session }: { session: DeskAccount }) {
+function TeamView({ session, roster }: { session: DeskAccount; roster: LiveRosterLoad }) {
   const mode = deskMode(session);
-  const people = teamMembers(session);
+  const people = roster.status === 'ready' ? roster.people : teamMembers(session);
   if (mode === 'live') {
     const manageable = (session?.rooftops ?? []).filter((rooftop) => rooftop.role === 'owner' || rooftop.role === 'gm');
+    const note = roster.status === 'unavailable'
+      ? LIVE_TEAM_UNAVAILABLE
+      : roster.status === 'skipped'
+        ? LIVE_TEAM_EMPTY
+        : roster.truncated
+          ? LIVE_TEAM_TRUNCATED
+          : LIVE_TEAM_READY;
     return (
       <div className="row" style={{ gridTemplateColumns: '1fr' }}>
         <TeamInvites rooftops={manageable} />
+        <p className="mut">{note}</p>
         <TeamTable people={people} />
       </div>
     );
@@ -34,11 +51,7 @@ function TeamView({ session }: { session: DeskAccount }) {
   );
 }
 
-function TeamTable({
-  people,
-}: {
-  people: Array<{ name: string; role: string; rooftops: string; status: string }>;
-}) {
+function TeamTable({ people }: { people: TeamMemberRow[] }) {
   return (
     <div className="g card">
       <table className="tbl">
@@ -52,7 +65,7 @@ function TeamTable({
         </thead>
         <tbody>
           {people.map(person => (
-            <tr key={person.name}>
+            <tr key={person.key}>
               <td>{person.name}</td>
               <td>
                 <span className="chip c-new">{person.role}</span>
