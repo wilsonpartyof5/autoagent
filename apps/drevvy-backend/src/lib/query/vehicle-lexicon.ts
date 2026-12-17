@@ -516,6 +516,17 @@ function namedModelWithDescriptors(message: string): VehicleMatch | null {
   return { make: hit.make, model: hit.model };
 }
 
+/**
+ * The only catalog model written in the message, including a model that sits
+ * inside a longer sentence. Two models is not a single car. Callers decide
+ * whether the shopper is choosing that car.
+ */
+export function soleCatalogModel(message: string): { make: string; model: string } | null {
+  const named = modelsNamedInText(message);
+  if (named.length !== 1) return null;
+  return uniqueCatalogModel(named[0] ?? '');
+}
+
 export function namedVehicleFromMessage(message: string): VehicleMatch | null {
   const direct = matchVehicle(message);
   if (direct?.model && !direct.model.includes(',')) return direct;
@@ -548,6 +559,14 @@ export function namedVehicleFromMessage(message: string): VehicleMatch | null {
   return namedModelWithDescriptors(message) ?? direct;
 }
 
+/** "a 7,000" is a weight, not an Audi A7. The next token is the rest of the number. */
+function followedByMoreDigits(source: string[], index: number, tokens: string[]): boolean {
+  const last = tokens[tokens.length - 1] ?? '';
+  if (!/^\d{1,3}$/.test(last)) return false;
+  const next = source[index + tokens.length] ?? '';
+  return /^\d+$/.test(next);
+}
+
 /** Catalog model names that appear in text, including plurals ("Outbacks"). */
 export function modelsNamedInText(text: string): string[] {
   const source = tokensOf(text);
@@ -557,6 +576,7 @@ export function modelsNamedInText(text: string): string[] {
     for (const phrase of MODEL_PHRASES) {
       if (!phrase.model) continue;
       if (!matchAt(source, index, phrase.tokens)) continue;
+      if (followedByMoreDigits(source, index, phrase.tokens)) continue;
       const key = phrase.model.toLowerCase();
       if (!seen.has(key)) {
         seen.add(key);

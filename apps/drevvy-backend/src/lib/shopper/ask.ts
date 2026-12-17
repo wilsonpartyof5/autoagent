@@ -43,6 +43,7 @@ import { DISCOVER_DAY_MS, DISCOVER_MINUTE_MS, DISCOVER_SEARCH_MAX_PAGE_SIZE } fr
 import type { RateLimitStore } from '@/lib/public-discover/rate-limit';
 import { searchResolvedInventory, type InventorySearchFailure } from '@/lib/query/inventory-search';
 import {
+  askMessageAddsVehicle,
   askTextNamesMakeOrModel,
   askTextNamesVehicle,
   deterministicParse,
@@ -52,7 +53,7 @@ import {
 } from '@/lib/query/deterministic-parse';
 import { priceInsideBudget } from '@/lib/query/listing-filter';
 import { canonicalBodyType, geocodeLocation, toMapboxPlace, type LocationData, type ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
-import { modelsNamedInText, namedVehicleFromMessage, spokenSearchList } from '@/lib/query/vehicle-lexicon';
+import { joinSearchValues, modelsNamedInText, namedVehicleFromMessage, soleCatalogModel, spokenSearchList } from '@/lib/query/vehicle-lexicon';
 import { completeShopperText, logParserFallback } from '@/lib/query/shopper-openai';
 import type { CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 import { createAdminClient } from '@/lib/supabase/admin';
@@ -777,7 +778,8 @@ function fallbackReply(
   const sentence = `Found ${total.toLocaleString('en-US')} ${lead}.`;
   const example = listingExample(listings);
   const span = priceSpan(listings);
-  const body = [sentence, example, span].filter(Boolean).join(' ');
+  const budget = budgetSentence(filters);
+  const body = [sentence, example, span, budget].filter(Boolean).join(' ');
   return note ? `${body} ${note}` : body;
 }
 
@@ -788,6 +790,27 @@ function priceSpan(listings: readonly PublicListing[]): string {
   const high = Math.max(...prices);
   if (low === high) return '';
   return `Prices on these run from ${money(low)} to ${money(high)}.`;
+}
+
+function statedBudget(filters: Record<string, string | number>): { minPrice?: number; maxPrice?: number } {
+  const minPrice = typeof filters.minPrice === 'number' && filters.minPrice > 0 ? filters.minPrice : undefined;
+  const maxPrice = typeof filters.maxPrice === 'number' && filters.maxPrice > 0 ? filters.maxPrice : undefined;
+  return { minPrice, maxPrice };
+}
+
+/** The shopper's floor and ceiling. Card prices use priceSpan, not this sentence. */
+function budgetPhrase(filters: Record<string, string | number>): string {
+  const { minPrice, maxPrice } = statedBudget(filters);
+  if (minPrice != null && maxPrice != null) return `within your ${money(minPrice)}–${money(maxPrice)} budget`;
+  if (minPrice != null) return `within your budget of ${money(minPrice)} or more`;
+  if (maxPrice != null) return `within your budget of up to ${money(maxPrice)}`;
+  return '';
+}
+
+function budgetSentence(filters: Record<string, string | number>): string {
+  const phrase = budgetPhrase(filters);
+  if (!phrase) return '';
+  return `${phrase.charAt(0).toUpperCase()}${phrase.slice(1)}.`;
 }
 
 const MONEY_AMOUNT = String.raw`\$\s*(\d[\d,]*(?:\.\d+)?)\s*([kK])?`;
@@ -814,11 +837,15 @@ function amountsIn(text: string, source: string, flags: string, suffixGroup: num
  * listing filter trusted that total. Search radius ("within N miles") is
  * not an odometer reading.
  */
+const BUDGET_CLAUSE = /\bwithin your\b(?:(?![.?!]).){0,80}\bbudget\b(?:\s+of\b(?:(?![.?!]).){0,40})?/gi;
+const RANGE_PAIR = /\$\s*(\d[\d,]*(?:\.\d+)?)\s*([kK])?\s*(?:–|-|to|and)\s*\$\s*(\d[\d,]*(?:\.\d+)?)\s*([kK])?/gi;
+
 function replyGroundedInListings(
   text: string,
   listings: readonly PublicListing[],
   allowedCounts: ReadonlySet<number>,
   location?: string,
+  budget: { minPrice?: number; maxPrice?: number } = {},
 ): boolean {
   const prices = new Set<number>();
   const miles = new Set<number>();
@@ -830,10 +857,39 @@ function replyGroundedInListings(
     }
     if (Number.isFinite(listing.build.year)) years.add(listing.build.year);
   }
-  if (amountsIn(text, MONEY_AMOUNT, 'g', 2).some((amount) => !Number.isFinite(amount) || !prices.has(amount))) {
+  const allowedBudget = [budget.minPrice, budget.maxPrice].filter(
+    (amount): amount is number => amount != null && amount > 0,
+  );
+  BUDGET_CLAUSE.lastIndex = 0;
+  for (const clause of text.matchAll(BUDGET_CLAUSE)) {
+    const amounts = amountsIn(clause[0], MONEY_AMOUNT, 'g', 2);
+    if (amounts.length === 0 || amounts.some((amount) => !allowedBudget.includes(amount))) return false;
+  }
+  const cardList = [...prices];
+  const cardLow = cardList.length > 0 ? Math.min(...cardList) : undefined;
+  const cardHigh = cardList.length > 0 ? Math.max(...cardList) : undefined;
+  RANGE_PAIR.lastIndex = 0;
+  for (const pair of text.matchAll(RANGE_PAIR)) {
+    const low = scaledAmount(pair[1] ?? '', pair[2]);
+    const high = scaledAmount(pair[3] ?? '', pair[4]);
+    const index = pair.index ?? 0;
+    const before = (text.slice(Math.max(0, index - 32), index).split(/[.?!]/).pop() ?? '');
+    const after = (text.slice(index + pair[0].length, index + pair[0].length + 24).split(/[.?!]/)[0] ?? '');
+    const budgetWords = /\b(?:budget|within your)\b/i.test(`${before}${pair[0]}${after}`);
+    if (budgetWords) {
+      if (budget.minPrice == null || budget.maxPrice == null || low !== budget.minPrice || high !== budget.maxPrice) {
+        return false;
+      }
+      continue;
+    }
+    if (cardLow == null || cardHigh == null || low !== cardLow || high !== cardHigh) return false;
+  }
+  BUDGET_CLAUSE.lastIndex = 0;
+  const pricedText = text.replace(BUDGET_CLAUSE, ' ');
+  if (amountsIn(pricedText, MONEY_AMOUNT, 'g', 2).some((amount) => !Number.isFinite(amount) || !prices.has(amount))) {
     return false;
   }
-  const withoutRadius = text.replace(new RegExp(RADIUS_MILES, 'gi'), ' ');
+  const withoutRadius = pricedText.replace(new RegExp(RADIUS_MILES, 'gi'), ' ');
   if (amountsIn(withoutRadius, ODOMETER_AMOUNT, 'gi', 2).some((amount) => !Number.isFinite(amount) || !miles.has(amount))) {
     return false;
   }
@@ -852,7 +908,7 @@ function replyGroundedInListings(
     if (years.has(value) || allowedCounts.has(value)) continue;
     return false;
   }
-  if (!replyCitesDisplayedModels(text, listings)) return false;
+  if (!replyCitesDisplayedModels(pricedText, listings)) return false;
   return true;
 }
 
@@ -1012,7 +1068,7 @@ async function groundedReply(input: {
       vehicles: input.vehicles,
     }).assistantMessage?.trim() ?? '';
     if (!scrubbed || !replyAllowed(scrubbed)) return { text: fallback, provider: 'parser' };
-    if (!replyGroundedInListings(scrubbed, listings, allowedCounts, input.location)) {
+    if (!replyGroundedInListings(scrubbed, listings, allowedCounts, input.location, statedBudget(input.filters))) {
       return { text: fallback, provider: 'parser' };
     }
     return { text: scrubbed, provider };
@@ -1078,14 +1134,31 @@ function stripUnnamedVehicle(parsed: ParseOpenAIResult): void {
   );
 }
 
-function applyNamedVehicle(parsed: ParseOpenAIResult, message: string): void {
-  // "or RAV4" and "Toyotas too" add a name. They are not a replacement.
-  if (/\b(?:and|or|too)\b/i.test(message)) return;
+/**
+ * The shopper is choosing the one model in the message. "I'd like the Soul"
+ * and "I like the first one, the Soul" count. A catalog word inside another
+ * request ("no charger", "a 7,000 lb trailer") does not.
+ */
+const SELECTS_ONE_CAR = /\b(?:like|love|prefer|rather|interested|want|wanna)\b|\b(?:how|what) about\b|\bshow me\b/i;
+
+function messageChoosesOneCar(message: string): boolean {
+  return SELECTS_ONE_CAR.test(message)
+    || askMessageAddsVehicle(message)
+    || recommendationReference(message) != null;
+}
+
+function modelNamedInMessage(message: string): { make: string; model: string } | null {
   const named = namedVehicleFromMessage(message);
-  if (!named?.model || named.model.includes(',') || named.make.includes(',')) return;
+  if (named?.model && !named.model.includes(',') && !named.make.includes(',')) {
+    return { make: named.make, model: named.model };
+  }
+  const sole = soleCatalogModel(message);
+  if (!sole || !messageChoosesOneCar(message)) return null;
+  return sole;
+}
+
+function clearUnstatedVehicleDetails(parsed: ParseOpenAIResult, message: string): void {
   const text = deterministicParse(message);
-  parsed.filters.make = named.make;
-  parsed.filters.model = named.model;
   if (text.filters.trim) parsed.filters.trim = text.filters.trim;
   else delete parsed.filters.trim;
   if (text.filters.year == null && text.filters.minYear == null && text.filters.maxYear == null) {
@@ -1094,9 +1167,6 @@ function applyNamedVehicle(parsed: ParseOpenAIResult, message: string): void {
     delete parsed.filters.maxYear;
   }
   if (!text.filters.bodyType) delete parsed.filters.bodyType;
-  for (const field of ['make', 'model'] as const) {
-    if (!parsed.explicitFields.includes(field)) parsed.explicitFields.push(field);
-  }
   parsed.explicitFields = parsed.explicitFields.filter((field) => {
     if (field === 'trim' && !parsed.filters.trim) return false;
     if (field === 'year' && parsed.filters.year == null) return false;
@@ -1105,6 +1175,26 @@ function applyNamedVehicle(parsed: ParseOpenAIResult, message: string): void {
     if (field === 'bodyType' && !parsed.filters.bodyType) return false;
     return true;
   });
+}
+
+function applyNamedVehicle(parsed: ParseOpenAIResult, message: string): void {
+  const named = modelNamedInMessage(message);
+  if (!named) return;
+  // "or RAV4" and "Soul too" add a name. A list pick plus a model is the named car.
+  const adds = askMessageAddsVehicle(message) && recommendationReference(message) == null;
+  if (adds) {
+    const before = parsed.filters.model;
+    parsed.filters.model = joinSearchValues([parsed.filters.model, named.model]);
+    parsed.filters.make = joinSearchValues([parsed.filters.make, named.make]);
+    if (parsed.filters.model !== before) clearUnstatedVehicleDetails(parsed, message);
+  } else {
+    parsed.filters.make = named.make;
+    parsed.filters.model = named.model;
+    clearUnstatedVehicleDetails(parsed, message);
+  }
+  for (const field of ['make', 'model'] as const) {
+    if (!parsed.explicitFields.includes(field)) parsed.explicitFields.push(field);
+  }
 }
 
 function applyRecommendation(parsed: ParseOpenAIResult, car: AskRecommendation): void {
@@ -1282,7 +1372,10 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       parsed.explicitFields = guarded.explicitFields;
     }
 
-    const pick = archetype ? null : recommendationReference(ask.message);
+    // A named model is the car to search. The cached first card (year and trim
+    // of a listing from the previous turn) must not replace it.
+    const namedThisTurn = modelNamedInMessage(ask.message);
+    const pick = archetype || namedThisTurn ? null : recommendationReference(ask.message);
     if (pick != null && !messageResetsAskFilters(ask.message)) {
       const remembered = verifiedConversationId
         ? readAskRecommendations(auth.userId, verifiedConversationId, nowMs)
@@ -1295,10 +1388,6 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       }
     }
 
-    // A make or model in this message replaces a carried vehicle and an
-    // ordinal. "I like the Soul" is that path. "the second one" names no
-    // model, so the list pick stands.
-    applyNamedVehicle(parsed, ask.message);
     if (!messageResetsAskFilters(ask.message) && !messageStatesPrice(ask.message) && carried) {
       if (carried.minPrice != null && parsed.filters.minPrice == null) {
         parsed.filters.minPrice = carried.minPrice;
@@ -1309,6 +1398,10 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
         if (!parsed.explicitFields.includes('maxPrice')) parsed.explicitFields.push('maxPrice');
       }
     }
+
+    // Last write of make and model. A carried card or a parse of the old car
+    // cannot be put back after this.
+    applyNamedVehicle(parsed, ask.message);
 
     if (messageResetsAskFilters(ask.message) && !askHasSearchTarget(parsed.filters)) {
       const where = parsed.filters.locationText ?? ask.zip;
@@ -1441,7 +1534,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
     let reply = replyForArchetype(archetype, answered.text);
     // The lifestyle sentence is fixed copy ("no charger"). Check the listing
     // sentence, which is the part that names cars, years, and prices.
-    if (!replyGroundedInListings(listingReply(archetype, reply), listings, allowedCounts, place)) {
+    if (!replyGroundedInListings(listingReply(archetype, reply), listings, allowedCounts, place, statedBudget(filters))) {
       reply = replyForArchetype(
         archetype,
         fallbackReply(quotedTotal, place, filters, searched.unverifiedFilters, listings),
