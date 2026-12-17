@@ -3,13 +3,16 @@
  *
  * Converts AI-extracted intent (ApiCompatibleFilters) into MarketCheck-validated
  * canonical values by:
- *   1. Fetching available facet values from MCP. Inventory search is not cached.
- *   2. Using a direct string match for free; falling back to a single AI batch
- *      call when direct matching fails
- *   3. Falling back gracefully to the existing normalized value on any failure
+ *   1. Keeping a value that is already the local lexicon / verified MarketCheck
+ *      string, with no lookup.
+ *   2. Otherwise fetching facet value lists. Those lists come from
+ *      search_active_cars and are not stored.
+ *   3. Using a direct string match for free; falling back to a single AI batch
+ *      call when direct matching fails.
+ *   4. Falling back gracefully to the existing normalized value on any failure.
  *
- * This eliminates the need for ever-growing hardcoded alias maps while keeping
- * every value sent to the MarketCheck API provably valid.
+ * At most one facet lookup runs per resolve. A known make scopes the model
+ * list. An unknown make shares that one lookup with the model list.
  *
  * Exported types:  CanonicalFilters, ResolutionMeta, ResolveResult
  * Exported fn:     resolveCanonicalFilters()
@@ -17,8 +20,14 @@
  */
 
 import { callMcpTool, McpQuotaError, McpRateLimitError } from '@/lib/marketcheck/mcp-client';
-import type { ApiCompatibleFilters } from './parse-inventory-query';
+import {
+  isCanonicalBodyType,
+  isCanonicalPowertrain,
+  isExactMarketCheckMake,
+  type ApiCompatibleFilters,
+} from './parse-inventory-query';
 import { completeShopperText, createShopperOpenAIClient, shopperOpenAIKey, shopperOpenAIModel } from './shopper-openai';
+import { isExactSearchModel } from './vehicle-lexicon';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -58,7 +67,9 @@ export interface ResolutionMeta {
   /** One entry per categorical field that was actively resolved. */
   fields: Record<string, ResolutionField>;
   /** Where the facet data came from. */
-  facetSource: 'cache' | 'mcp' | 'none';
+  facetSource: 'cache' | 'mcp' | 'lexicon' | 'none';
+  /** Paid facet lookups. Zero when the lexicon already had the value. */
+  facetCalls?: number;
   latencyMs: number;
 }
 
@@ -109,7 +120,7 @@ async function fetchFacets(
   scope?: { make?: string },
 ): Promise<{ data: Record<string, string[]>; fromCache: boolean }> {
   // Build facets parameter: "field|offset|limit" for each field
-  const facetsParam = fields.map((f) => `${f}|0|60`).join(',');
+  const facetsParam = fields.map((field) => `${field}|0|60`).join(',');
 
   const args: Record<string, unknown> = {
     latitude,
@@ -132,7 +143,6 @@ async function fetchFacets(
         message: '🚫 MarketCheck quota exhausted during facet resolution — resolver will fall back to normalized values',
         fields,
       }));
-      // Re-throw so the outer catch in resolveCanonicalFilters records it and falls back
       throw err;
     }
     if (err instanceof McpRateLimitError) {
@@ -149,7 +159,7 @@ async function fetchFacets(
   const data: Record<string, string[]> = {};
   for (const field of fields) {
     const items: MCFacetItem[] = raw?.data?.facets?.[field] ?? [];
-    data[field] = items.map((i) => i.item).filter(Boolean);
+    data[field] = items.map((item) => item.item).filter(Boolean);
   }
 
   return { data, fromCache: false };
@@ -313,12 +323,14 @@ export function canonicalResolveLogRecord(meta: ResolutionMeta): {
   event: 'canonical_resolve_complete';
   latencyMs: number;
   facetSource: ResolutionMeta['facetSource'];
+  facetCalls: number;
   fields: Array<{ field: string; source: string }>;
 } {
   return {
     event: 'canonical_resolve_complete',
     latencyMs: meta.latencyMs,
     facetSource: meta.facetSource,
+    facetCalls: meta.facetCalls ?? 0,
     fields: Object.entries(meta.fields).map(([field, value]) => ({
       field,
       source: value.source,
@@ -383,99 +395,115 @@ export async function resolveCanonicalFilters(
   };
 
   // Identify which categorical fields we actually have intent for
-  const pass1Intents: Record<string, string> = {};
-  const pass1Fields: string[] = [];
+  const intents: Record<string, string> = {};
+  const fields: string[] = [];
+  let categorical = false;
+
+  const noteExact = (field: string, intent: string) => {
+    meta.fields[field] = {
+      intent,
+      resolved: intent,
+      source: 'direct',
+      confidence: 1,
+    };
+  };
 
   if (apiFilters.bodyType) {
-    pass1Intents['bodyType'] = apiFilters.bodyType;
-    pass1Fields.push('body_type');
+    categorical = true;
+    if (isCanonicalBodyType(apiFilters.bodyType)) noteExact('bodyType', apiFilters.bodyType);
+    else {
+      intents.bodyType = apiFilters.bodyType;
+      fields.push('body_type');
+    }
   }
   if (apiFilters.powertrainType) {
-    pass1Intents['powertrainType'] = apiFilters.powertrainType;
-    pass1Fields.push('powertrain_type');
+    categorical = true;
+    if (isCanonicalPowertrain(apiFilters.powertrainType)) noteExact('powertrainType', apiFilters.powertrainType);
+    else {
+      intents.powertrainType = apiFilters.powertrainType;
+      fields.push('powertrain_type');
+    }
   }
   // A comma-separated make is already canonical. Facet matching would collapse
   // it to one value, and a per-make lookup would add MarketCheck calls.
-  if (apiFilters.make && !apiFilters.make.includes(',')) {
-    pass1Intents['make'] = apiFilters.make;
-    pass1Fields.push('make');
+  const singleMake = Boolean(apiFilters.make && !apiFilters.make.includes(','));
+  if (singleMake && apiFilters.make) {
+    categorical = true;
+    if (isExactMarketCheckMake(apiFilters.make)) noteExact('make', apiFilters.make);
+    else {
+      intents.make = apiFilters.make;
+      fields.push('make');
+    }
   }
-  const resolveModel = Boolean(
+  const singleModel = Boolean(
     apiFilters.model
     && !apiFilters.model.includes(',')
     && canonical.make
     && !canonical.make.includes(','),
   );
+  const modelNeedsFacet = Boolean(
+    singleModel
+    && apiFilters.model
+    && canonical.make
+    && !isExactSearchModel(apiFilters.model, canonical.make),
+  );
+  if (singleModel && apiFilters.model && !modelNeedsFacet) {
+    categorical = true;
+    noteExact('model', apiFilters.model);
+  }
+  if (modelNeedsFacet && apiFilters.model) {
+    categorical = true;
+    intents.model = apiFilters.model;
+    fields.push('model');
+  }
 
-  if (pass1Fields.length === 0 && !resolveModel) {
-    // Nothing categorical to resolve — return passthrough immediately
+  if (fields.length === 0) {
+    meta.facetSource = categorical ? 'lexicon' : 'none';
+    meta.facetCalls = 0;
     meta.latencyMs = Date.now() - t0;
+    if (categorical && !context.quiet) console.log(JSON.stringify(canonicalResolveLogRecord(meta)));
     return { canonicalFilters: canonical, meta };
   }
 
+  // A known make scopes the model list, matching the old second lookup.
+  // An unknown make stays unscoped so make and model share one call.
+  const scopedMake = canonical.make && isExactMarketCheckMake(canonical.make) && modelNeedsFacet
+    ? canonical.make
+    : undefined;
+  const scope = scopedMake ? { make: scopedMake } : undefined;
+
   try {
-    // ----- Pass 1: body_type, powertrain_type, make -----
-    let facetSource: 'cache' | 'mcp' = 'cache';
+    const { data: facets } = await fetchFacets(
+      context.latitude,
+      context.longitude,
+      radius,
+      fields,
+      scope,
+    );
+    meta.facetSource = 'mcp';
+    meta.facetCalls = 1;
 
-    if (pass1Fields.length > 0) {
-      const { data: pass1Facets, fromCache } = await fetchFacets(
-        context.latitude,
-        context.longitude,
-        radius,
-        pass1Fields,
-      );
-      if (!fromCache) facetSource = 'mcp';
-      meta.facetSource = facetSource;
+    const resolvedFields = await resolveAllCategoricalFields(intents, facets, {
+      quiet: context.quiet,
+      timeoutMs: context.timeoutMs,
+    });
 
-      const pass1Results = await resolveAllCategoricalFields(pass1Intents, pass1Facets, {
-        quiet: context.quiet,
-        timeoutMs: context.timeoutMs,
-      });
-
-      for (const [field, resolved] of Object.entries(pass1Results)) {
-        if (resolved.value !== null) {
-          if (field === 'bodyType') canonical.bodyType = resolved.value;
-          if (field === 'powertrainType') canonical.powertrainType = resolved.value;
-          if (field === 'make') canonical.make = resolved.value;
-        }
-        const candidates = pass1Facets[FIELD_TO_FACET[field]];
-        meta.fields[field] = {
-          intent: pass1Intents[field],
-          resolved: resolved.value ?? pass1Intents[field],
-          source: resolved.source,
-          confidence: resolved.confidence,
-          // Only attach candidate list for bodyType/powertrainType (short lists)
-          ...(field !== 'make' && { candidates }),
-        };
+    for (const [field, resolved] of Object.entries(resolvedFields)) {
+      if (resolved.value !== null) {
+        if (field === 'bodyType') canonical.bodyType = resolved.value;
+        if (field === 'powertrainType') canonical.powertrainType = resolved.value;
+        if (field === 'make') canonical.make = resolved.value;
+        if (field === 'model') canonical.model = resolved.value;
       }
-    }
-
-    // ----- Pass 2: model (scoped by resolved make) -----
-    if (resolveModel && apiFilters.model && canonical.make) {
-      const { data: pass2Facets, fromCache: p2Cache } = await fetchFacets(
-        context.latitude,
-        context.longitude,
-        radius,
-        ['model'],
-        { make: canonical.make },
-      );
-      if (!p2Cache) meta.facetSource = 'mcp';
-
-      const pass2Results = await resolveAllCategoricalFields(
-        { model: apiFilters.model },
-        pass2Facets,
-        { quiet: context.quiet, timeoutMs: context.timeoutMs },
-      );
-      const modelRes = pass2Results['model'];
-      if (modelRes?.value) {
-        canonical.model = modelRes.value;
-      }
-      meta.fields['model'] = {
-        intent: apiFilters.model,
-        resolved: modelRes?.value ?? apiFilters.model,
-        source: modelRes?.source ?? 'fallback',
-        confidence: modelRes?.confidence ?? 0.5,
-        candidates: pass2Facets['model']?.slice(0, 20), // truncate for log
+      const candidates = facets[FIELD_TO_FACET[field]];
+      meta.fields[field] = {
+        intent: intents[field],
+        resolved: resolved.value ?? intents[field],
+        source: resolved.source,
+        confidence: resolved.confidence,
+        // Make lists are long. Model lists are truncated. Body and powertrain stay whole.
+        ...(field === 'model' ? { candidates: candidates?.slice(0, 20) } : {}),
+        ...(field !== 'make' && field !== 'model' ? { candidates } : {}),
       };
     }
   } catch (err) {
@@ -484,6 +512,7 @@ export async function resolveCanonicalFilters(
       console.error(JSON.stringify(upstreamErrorLog('canonical_resolver_error', err)));
     }
     meta.facetSource = 'none';
+    meta.facetCalls = 0;
   }
 
   meta.latencyMs = Date.now() - t0;

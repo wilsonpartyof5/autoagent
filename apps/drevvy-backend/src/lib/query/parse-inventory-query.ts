@@ -17,7 +17,7 @@ import {
   createShopperOpenAIClient,
   shopperOpenAIModel,
 } from './shopper-openai';
-import { canonicalModelName, joinSearchValues, splitSearchValues } from './vehicle-lexicon';
+import { canonicalModelName, catalogMakeName, joinSearchValues, splitSearchValues } from './vehicle-lexicon';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -178,6 +178,13 @@ function normalizeMake(make: string): string {
   return normalizeOneMake(make);
 }
 
+/** A single make whose spelling is already the MarketCheck search value. */
+export function isExactMarketCheckMake(value: string): boolean {
+  if (!value || value.includes(',')) return false;
+  if (!catalogMakeName(value)) return false;
+  return normalizeOneMake(value) === value;
+}
+
 // Ford F-series: "F150" → "F-150", "F250" → "F-250", etc.
 const FORD_F_SERIES = /^[Ff](150|250|350|450|550|650|750)$/;
 
@@ -296,6 +303,16 @@ function normalizeBodyType(bodyType: string): string {
   return bodyTypeMap[normalized] ?? bodyType;
 }
 
+const CANONICAL_BODY_TYPES = new Set([
+  'SUV', 'Sedan', 'Coupe', 'Hatchback', 'Wagon', 'Convertible',
+  'Pickup', 'Minivan', 'Cargo Van', 'Passenger Van',
+]);
+
+/** True when the string is already a verified MarketCheck body_type value. */
+export function isCanonicalBodyType(value: string): boolean {
+  return CANONICAL_BODY_TYPES.has(value);
+}
+
 // Maps common user-facing language to MarketCheck powertrain_type API values.
 // MarketCheck valid values: BEV, HEV, MHEV, PHEV, FCEV, EREV, Combustion
 function normalizePowertrainType(raw: string): string {
@@ -308,6 +325,13 @@ function normalizePowertrainType(raw: string): string {
   if (s === 'erev' || s === 'extended range') return 'EREV';
   if (s === 'gas' || s === 'gasoline' || s === 'petrol' || s === 'combustion' || s === 'ice') return 'Combustion';
   return raw;
+}
+
+const CANONICAL_POWERTRAINS = new Set(['BEV', 'HEV', 'MHEV', 'PHEV', 'FCEV', 'EREV', 'Combustion']);
+
+/** True when the string is already a MarketCheck powertrain_type code. */
+export function isCanonicalPowertrain(value: string): boolean {
+  return CANONICAL_POWERTRAINS.has(value);
 }
 
 function clampNumber(value: number, min: number, max: number): number {

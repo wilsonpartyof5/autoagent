@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { resetMarketCheckCacheForTests } from '@/lib/marketcheck/cache-policy';
 import { marketCheckFilterArgs, type LiveSearchParams, type LiveVehicle } from '@/lib/marketcheck/mcp-adapter';
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 import { askTextNamesVehicle, deterministicParse, parseAskQuery } from '@/lib/query/deterministic-parse';
@@ -384,7 +385,7 @@ function lyingModel(message: string): ParseOpenAIResult {
   return { filters, explicitFields: explicit, confidence: 0.8 };
 }
 
-async function runConversation(turns: Turn[], mode: 'down' | 'mock') {
+async function runConversation(turns: Turn[], mode: 'down' | 'mock', liveResolve = false) {
   const userId = nextUser();
   const lines: string[] = [];
   const calls: LiveSearchParams[] = [];
@@ -397,7 +398,7 @@ async function runConversation(turns: Turn[], mode: 'down' | 'mock') {
     nowMs: 1_700_000_000_000,
     uuid: () => GENERATED,
     geocode: async (text: string) => ({ raw: text, lat: LAT, lng: LNG, source: 'geocode' }),
-    resolveCanonical: async (filters) => ({ canonicalFilters: filters }),
+    ...(liveResolve ? {} : { resolveCanonical: async (filters) => ({ canonicalFilters: filters }) }),
     search: async (params) => {
       calls.push(params);
       return { vehicles: [vehicle()], numFound: 4 };
@@ -491,6 +492,50 @@ for (const mode of ['down', 'mock'] as const) {
     }
   });
 }
+
+test('carry-over asks keep the same MarketCheck args with one search and no facet lookup', async () => {
+  resetMarketCheckCacheForTests();
+  const previousKey = process.env.MARKETCHECK_API_KEY;
+  const previousOpenAI = process.env.OPENAI_API_KEY;
+  process.env.MARKETCHECK_API_KEY = 'test-marketcheck-key';
+  delete process.env.OPENAI_API_KEY;
+  const original = globalThis.fetch;
+  let facetCalls = 0;
+  globalThis.fetch = (async () => {
+    facetCalls += 1;
+    return new Response(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { content: [{ type: 'text', text: JSON.stringify({ data: { facets: {} } }) }] },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+  try {
+    for (const mode of ['down', 'mock'] as const) {
+      for (const turns of CONVERSATIONS) {
+        const before = facetCalls;
+        const { calls } = await runConversation(turns, mode, true);
+        const expected = turns.filter((turn) => turn.wire != null).length;
+        assert.equal(calls.length, expected, `${mode}: ${turns.map((turn) => turn.message).join(' | ')}`);
+        let searchIndex = 0;
+        for (const turn of turns) {
+          if (turn.wire == null) continue;
+          const sent = calls[searchIndex];
+          searchIndex += 1;
+          assert.deepEqual(marketCheckFilterArgs(sent), turn.wire, `${mode}: ${turn.message}`);
+        }
+        assert.equal(facetCalls, before, `${mode}: ${turns[0]?.message}`);
+      }
+    }
+    assert.equal(facetCalls, 0);
+  } finally {
+    globalThis.fetch = original;
+    if (previousKey === undefined) delete process.env.MARKETCHECK_API_KEY;
+    else process.env.MARKETCHECK_API_KEY = previousKey;
+    if (previousOpenAI === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousOpenAI;
+    resetMarketCheckCacheForTests();
+  }
+});
 
 test('a dropped listing is not counted in the MarketCheck total', async () => {
   const userId = nextUser();
