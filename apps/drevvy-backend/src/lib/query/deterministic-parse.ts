@@ -250,7 +250,8 @@ function parsePrices(text: string): { minPrice?: number; maxPrice?: number } {
     const prefix = text.slice(Math.max(0, index - 16), index);
     const suffix = text.slice(index + (match[0]?.length ?? 0), index + (match[0]?.length ?? 0) + 12);
     if (/^\d{5}$/.test(raw) && /(?:\bnear|\bin)\s+$/i.test(prefix)) continue;
-    if (/^\s*(?:miles|mi)\b/i.test(suffix)) continue;
+    // lb/miles/mpg/hp/seats/ft/inches are measurements, never a budget.
+    if (/^\s*(?:lbs?|pounds?|miles?|mi|mpg|hp|seats?|ft|feet|foot|inches|inch)\b/i.test(suffix)) continue;
     const hasMoneyMark = Boolean(kilo) || raw.includes(',') || (match[0] ?? '').includes('$');
     if (!hasMoneyMark && !direction) continue;
     const amount = moneyAmount(raw, kilo);
@@ -407,6 +408,67 @@ export function deterministicParse(message: string): ParseOpenAIResult {
 export function askTextNamesVehicle(message: string): boolean {
   const parsed = deterministicParse(message);
   return Boolean(parsed.filters.make || parsed.filters.model || parsed.filters.bodyType);
+}
+
+/** True when the text names a catalog make or model. A body word alone does not. */
+export function askTextNamesMakeOrModel(message: string): boolean {
+  const parsed = deterministicParse(message);
+  return Boolean(parsed.filters.make || parsed.filters.model);
+}
+
+const UNIT_AMOUNT = /(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(\s*[kK])?\s*(?:lbs?|pounds?|miles?|mi|mpg|hp|seats?|ft|feet|foot|inches|inch)\b/gi;
+const ODOMETER_CAP = /\b(?:under|below|less than|at most|up to|max(?:imum)?)\s+\$?\s*[\d,.]+\s*(?:k\s*)?(?:miles|mi)\b/i;
+const STATED_PRICE = /\$\s*\d|\d\s*[kK]\b/i;
+
+/** A dollar sign or a "25k" figure. "7,000 lb" and "60 miles a day" are not prices. */
+export function messageStatesPrice(message: string): boolean {
+  return STATED_PRICE.test(message);
+}
+
+/** "under 60,000 miles" is an odometer cap. "commute 60 miles" is not. */
+export function messageStatesOdometer(message: string): boolean {
+  return ODOMETER_CAP.test(message);
+}
+
+/**
+ * A model may still copy a tow rating or a commute into maxPrice or maxMiles
+ * after the deterministic parse skipped it. Drop those amounts.
+ */
+export function stripAskUnitAmounts(message: string, parsed: ParseOpenAIResult): ParseOpenAIResult {
+  const filters = { ...parsed.filters };
+  const explicit = new Set(parsed.explicitFields);
+  const banned = new Set<number>();
+  for (const match of message.matchAll(UNIT_AMOUNT)) {
+    const amount = moneyAmount(match[1] ?? '', match[2]);
+    if (amount != null) banned.add(amount);
+  }
+  const height = /\b(\d{1,2})\s*'\s*(\d{1,2})\b/.exec(message);
+  if (height) {
+    const feet = Number(height[1]);
+    const inches = Number(height[2]);
+    banned.add(feet);
+    banned.add(inches);
+    if (Number.isFinite(feet) && Number.isFinite(inches)) {
+      banned.add(feet * 12 + inches);
+      banned.add(Number(`${height[1]}${height[2]}`));
+    }
+  }
+  for (const key of ['minPrice', 'maxPrice'] as const) {
+    const value = filters[key];
+    if (typeof value === 'number' && banned.has(value)) {
+      delete filters[key];
+      explicit.delete(key);
+    }
+  }
+  if (!messageStatesOdometer(message) && typeof filters.maxMiles === 'number' && banned.has(filters.maxMiles)) {
+    delete filters.maxMiles;
+    explicit.delete('maxMiles');
+  }
+  if (height && typeof filters.seatingCapacity === 'number' && banned.has(filters.seatingCapacity)) {
+    delete filters.seatingCapacity;
+    explicit.delete('seatingCapacity');
+  }
+  return { ...parsed, filters, explicitFields: [...explicit] };
 }
 
 function llmHas(filters: ParsedFilters, explicit: Set<string>, field: string): boolean {
@@ -581,11 +643,14 @@ export async function parseAskQuery(
   if (options.parseWithModel) {
     try {
       const llm = await options.parseWithModel(forModel);
-      return placeSafeParse(mergeAskParses(deterministic, llm, { provider: 'openai' }));
+      return stripAskUnitAmounts(
+        message,
+        placeSafeParse(mergeAskParses(deterministic, llm, { provider: 'openai' })) ?? deterministic,
+      );
     } catch {
       options.onProvider?.('parser');
       logParserFallback('parse_failed');
-      return placeSafeParse(mergeAskParses(deterministic, null));
+      return stripAskUnitAmounts(message, placeSafeParse(mergeAskParses(deterministic, null)) ?? deterministic);
     }
   }
 
@@ -600,10 +665,13 @@ export async function parseAskQuery(
   if (!called.ok) {
     options.onProvider?.('parser');
     logParserFallback(called.reason === 'unavailable' ? 'llm_unavailable' : 'parse_failed');
-    return placeSafeParse(mergeAskParses(deterministic, null));
+    return stripAskUnitAmounts(message, placeSafeParse(mergeAskParses(deterministic, null)) ?? deterministic);
   }
   options.onProvider?.(called.provider);
-  return placeSafeParse(mergeAskParses(deterministic, called.value, { provider: called.provider }));
+  return stripAskUnitAmounts(
+    message,
+    placeSafeParse(mergeAskParses(deterministic, called.value, { provider: called.provider })) ?? deterministic,
+  );
 }
 
 function placeSafeParse(parsed: ParseOpenAIResult | null): ParseOpenAIResult | null {
