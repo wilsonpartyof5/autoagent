@@ -1,15 +1,15 @@
 /**
  * MarketCheck call counts for one Ask.
- * Common lexicon vehicles stay on the search call. An unknown word may take
- * one facet lookup on a cold cache, then only the search while that list is warm.
+ * A catalog make and model stay on the search call. An unknown word takes
+ * one facet lookup plus that search. Facet lists are not stored, so the
+ * next Ask pays for the lookup again.
  */
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { resetMarketCheckCacheForTests } from '@/lib/marketcheck/cache-policy';
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
-import { facetValueCacheKey, resolveCanonicalFilters } from '@/lib/query/resolve-canonical-filters';
+import { resolveCanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 
 import { handleConsumerAsk, type AskHandlerDeps } from './ask';
 
@@ -47,15 +47,7 @@ function installFacetFetch(facets: Record<string, Array<{ item: string; count: n
   };
 }
 
-test('facet cache keys are facet names and an optional make, never a coordinate', () => {
-  assert.equal(facetValueCacheKey(['model', 'body_type'], 'Honda'), 'body_type,model|make:Honda');
-  assert.equal(facetValueCacheKey(['make']), 'make');
-  assert.equal(facetValueCacheKey(['model'], 'Honda').includes('35'), false);
-  assert.equal(facetValueCacheKey(['model'], 'Honda').includes('latitude'), false);
-});
-
 test('a catalog make and model resolve with no facet lookup', async () => {
-  resetMarketCheckCacheForTests();
   const facet = installFacetFetch({ model: [{ item: 'CAMRY', count: 4 }] });
   try {
     const resolved = await resolveCanonicalFilters(
@@ -72,12 +64,10 @@ test('a catalog make and model resolve with no facet lookup', async () => {
     assert.equal(resolved.meta.fields.model?.source, 'direct');
   } finally {
     facet.restore();
-    resetMarketCheckCacheForTests();
   }
 });
 
-test('a non-exact model still direct-matches the facet string, then the list is reused', async () => {
-  resetMarketCheckCacheForTests();
+test('a non-exact model still direct-matches the facet string, and the list is not reused', async () => {
   const facet = installFacetFetch({
     model: [{ item: 'Camry', count: 20 }, { item: 'Corolla', count: 10 }],
   });
@@ -100,18 +90,16 @@ test('a non-exact model still direct-matches the facet string, then the list is 
       { make: 'Honda', model: 'camry' },
       { latitude: 40.71, longitude: -74.0, radiusMiles: 10, quiet: true },
     );
-    assert.equal(facet.calls.length, 1);
+    assert.equal(facet.calls.length, 2);
     assert.equal(second.canonicalFilters.model, 'Camry');
-    assert.equal(second.meta.facetSource, 'cache');
-    assert.equal(second.meta.facetCalls, 0);
+    assert.equal(second.meta.facetSource, 'mcp');
+    assert.equal(second.meta.facetCalls, 1);
   } finally {
     facet.restore();
-    resetMarketCheckCacheForTests();
   }
 });
 
-test('an unknown make and model share one cold facet lookup', async () => {
-  resetMarketCheckCacheForTests();
+test('an unknown make and model share one facet lookup', async () => {
   const facet = installFacetFetch({
     make: [{ item: 'Toyota', count: 30 }],
     model: [{ item: 'Camry', count: 12 }],
@@ -130,7 +118,6 @@ test('an unknown make and model share one cold facet lookup', async () => {
     assert.equal(resolved.meta.facetCalls, 1);
   } finally {
     facet.restore();
-    resetMarketCheckCacheForTests();
   }
 });
 
@@ -179,7 +166,6 @@ async function askWith(
 }
 
 test('one Ask is one MarketCheck call for a common vehicle and at most two when the word is unknown', async () => {
-  resetMarketCheckCacheForTests();
   const previousKey = process.env.MARKETCHECK_API_KEY;
   const previousOpenAI = process.env.OPENAI_API_KEY;
   process.env.MARKETCHECK_API_KEY = 'test-marketcheck-key';
@@ -204,16 +190,15 @@ test('one Ask is one MarketCheck call for a common vehicle and at most two when 
     assert.equal(unknownModel.facetCalls, 1);
     assert.equal(unknownModel.searches + unknownModel.facetCalls, 2);
 
-    const warm = await askWith(
+    const again = await askWith(
       { make: 'Honda', model: 'Frobnitz' },
       ['make', 'model'],
     );
-    assert.equal(warm.filters.model, 'Frobnitz');
-    assert.equal(warm.searches, 1);
-    assert.equal(warm.facetCalls, 0);
-    assert.equal(warm.searches + warm.facetCalls, 1);
+    assert.equal(again.filters.model, 'Frobnitz');
+    assert.equal(again.searches, 1);
+    assert.equal(again.facetCalls, 1);
+    assert.equal(again.searches + again.facetCalls, 2);
 
-    resetMarketCheckCacheForTests();
     const unknownBoth = await askWith(
       { make: 'Koenigsegg', model: 'Gemera' },
       ['make', 'model'],
@@ -228,6 +213,5 @@ test('one Ask is one MarketCheck call for a common vehicle and at most two when 
     else process.env.MARKETCHECK_API_KEY = previousKey;
     if (previousOpenAI === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = previousOpenAI;
-    resetMarketCheckCacheForTests();
   }
 });

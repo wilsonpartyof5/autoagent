@@ -5,8 +5,8 @@
  * canonical values by:
  *   1. Keeping a value that is already the local lexicon / verified MarketCheck
  *      string, with no lookup.
- *   2. Otherwise fetching facet value lists. The lists are cached for hours.
- *      Inventory rows from the search are not cached.
+ *   2. Otherwise fetching facet value lists. Those lists come from
+ *      search_active_cars and are not stored.
  *   3. Using a direct string match for free; falling back to a single AI batch
  *      call when direct matching fails.
  *   4. Falling back gracefully to the existing normalized value on any failure.
@@ -16,12 +16,10 @@
  *
  * Exported types:  CanonicalFilters, ResolutionMeta, ResolveResult
  * Exported fn:     resolveCanonicalFilters()
- * Exported fn:     cleanupFacetCache()   – no-op; TTL lives in the shared cache
+ * Exported fn:     cleanupFacetCache()   – no-op; facets are not stored
  */
 
-import { loadMarketCheck } from '@/lib/marketcheck/cache-policy';
 import { callMcpTool, McpQuotaError, McpRateLimitError } from '@/lib/marketcheck/mcp-client';
-import { recordMarketCheckDedupe } from '@/lib/marketcheck/usage';
 import {
   isCanonicalBodyType,
   isCanonicalPowertrain,
@@ -70,7 +68,7 @@ export interface ResolutionMeta {
   fields: Record<string, ResolutionField>;
   /** Where the facet data came from. */
   facetSource: 'cache' | 'mcp' | 'lexicon' | 'none';
-  /** Paid facet lookups. Zero when the lexicon or the facet cache answered. */
+  /** Paid facet lookups. Zero when the lexicon already had the value. */
   facetCalls?: number;
   latencyMs: number;
 }
@@ -97,43 +95,19 @@ interface MCFacetsEnvelope {
 }
 
 /**
- * Facet lists expire by TTL in the shared MarketCheck cache.
- * This does not drop a live entry: the parse route calls it often.
+ * Inventory-search facets are not stored. MarketCheck does not allow caching
+ * search. Simultaneous identical calls still share one in-flight request
+ * inside the MarketCheck client.
  */
 export function cleanupFacetCache(): void {}
-
-class FacetListUnavailable extends Error {
-  constructor() {
-    super('facet list unavailable');
-    this.name = 'FacetListUnavailable';
-  }
-}
-
-/**
- * Cache identity for a facet value list. Field names and an optional make
- * scope only. Coordinates, radius, and shopper text never go in the key.
- */
-export function facetValueCacheKey(fields: string[], scopeMake?: string): string {
-  const names = [...new Set(fields.map((field) => field.trim()).filter(Boolean))].sort().join(',');
-  return scopeMake ? `${names}|make:${scopeMake}` : names;
-}
 
 // ---------------------------------------------------------------------------
 // Internal: MCP facet fetch
 // ---------------------------------------------------------------------------
 
-function facetNames(raw: MCFacetsEnvelope | null, fields: string[]): Record<string, string[]> {
-  const data: Record<string, string[]> = {};
-  for (const field of fields) {
-    const items: MCFacetItem[] = raw?.data?.facets?.[field] ?? [];
-    data[field] = items.map((item) => item.item).filter(Boolean);
-  }
-  return data;
-}
-
 /**
  * Fetch one or more field facets from MarketCheck via MCP.
- * The value lists are cached. The listing row in the response is not.
+ * Results are not stored.
  *
  * @param fields  MCP field names, e.g. ['body_type', 'powertrain_type', 'make']
  * @param scope   Optional filter context to scope make→model hierarchy
@@ -159,42 +133,36 @@ async function fetchFacets(
   };
   if (scope?.make) args.make = scope.make;
 
-  const key = facetValueCacheKey(fields, scope?.make);
+  let raw: MCFacetsEnvelope | null = null;
   try {
-    const loaded = await loadMarketCheck('facet_values', key, async () => {
-      let raw: MCFacetsEnvelope | null = null;
-      try {
-        raw = await callMcpTool<MCFacetsEnvelope>('search_active_cars', args, 10000);
-      } catch (err) {
-        if (err instanceof McpQuotaError) {
-          console.error(JSON.stringify({
-            event: 'canonical_resolver_quota_exceeded',
-            message: '🚫 MarketCheck quota exhausted during facet resolution — resolver will fall back to normalized values',
-            fields,
-          }));
-          throw err;
-        }
-        if (err instanceof McpRateLimitError) {
-          console.warn(JSON.stringify({
-            event: 'canonical_resolver_rate_limited',
-            retryAfter: err.retryAfter,
-            fields,
-          }));
-          throw err;
-        }
-        throw err;
-      }
-      if (!raw?.data?.facets) throw new FacetListUnavailable();
-      return facetNames(raw, fields);
-    });
-    if (loaded.fromCache) recordMarketCheckDedupe('facet_values');
-    return { data: loaded.value, fromCache: loaded.fromCache };
+    raw = await callMcpTool<MCFacetsEnvelope>('search_active_cars', args, 10000);
   } catch (err) {
-    if (err instanceof FacetListUnavailable) {
-      return { data: facetNames(null, fields), fromCache: false };
+    if (err instanceof McpQuotaError) {
+      console.error(JSON.stringify({
+        event: 'canonical_resolver_quota_exceeded',
+        message: '🚫 MarketCheck quota exhausted during facet resolution — resolver will fall back to normalized values',
+        fields,
+      }));
+      throw err;
+    }
+    if (err instanceof McpRateLimitError) {
+      console.warn(JSON.stringify({
+        event: 'canonical_resolver_rate_limited',
+        retryAfter: err.retryAfter,
+        fields,
+      }));
+      throw err;
     }
     throw err;
   }
+
+  const data: Record<string, string[]> = {};
+  for (const field of fields) {
+    const items: MCFacetItem[] = raw?.data?.facets?.[field] ?? [];
+    data[field] = items.map((item) => item.item).filter(Boolean);
+  }
+
+  return { data, fromCache: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -505,15 +473,15 @@ export async function resolveCanonicalFilters(
   const scope = scopedMake ? { make: scopedMake } : undefined;
 
   try {
-    const { data: facets, fromCache } = await fetchFacets(
+    const { data: facets } = await fetchFacets(
       context.latitude,
       context.longitude,
       radius,
       fields,
       scope,
     );
-    meta.facetSource = fromCache ? 'cache' : 'mcp';
-    meta.facetCalls = fromCache ? 0 : 1;
+    meta.facetSource = 'mcp';
+    meta.facetCalls = 1;
 
     const resolvedFields = await resolveAllCategoricalFields(intents, facets, {
       quiet: context.quiet,

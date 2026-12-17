@@ -7,7 +7,6 @@ import { currentSubjectHash } from './context';
  */
 
 const totals = new Map<string, number>();
-const deduped = new Map<string, number>();
 const bySubject = new Map<string, Map<string, number>>();
 const SUBJECT_CAP = 1000;
 
@@ -48,21 +47,6 @@ export function recordMarketCheckCall(endpoint: string): MarketCheckCallLog {
   return entry;
 }
 
-/**
- * A paid call that did not happen because a shared cache already held the
- * result. No shopper id, listing id, or location.
- */
-export function recordMarketCheckDedupe(endpoint: string): void {
-  const total = (deduped.get(endpoint) ?? 0) + 1;
-  deduped.set(endpoint, total);
-  console.log(JSON.stringify({
-    event: 'marketcheck_call_deduped',
-    endpoint,
-    count: 1,
-    total,
-  }));
-}
-
 export function marketCheckEndpointTotals(): { endpoint: string; count: number }[] {
   return [...totals.entries()]
     .map(([endpoint, count]) => ({ endpoint, count }))
@@ -71,6 +55,5 @@ export function marketCheckEndpointTotals(): { endpoint: string; count: number }
 
 export function resetMarketCheckUsageForTests(): void {
   totals.clear();
-  deduped.clear();
   bySubject.clear();
 }

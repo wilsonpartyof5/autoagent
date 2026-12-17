@@ -5,8 +5,6 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
-  FACET_VALUE_CACHE_TTL_MS,
-  LISTING_DETAIL_DEDUPE_TTL_MS,
   MARKETCHECK_CACHE_POLICY,
   MARKETCHECK_CACHE_TTL_MS,
   loadMarketCheck,
@@ -27,12 +25,9 @@ test('cache policy cites the MarketCheck sales terms and the 24 hour limit', () 
   assert.equal(MARKETCHECK_CACHE_TTL_MS, 24 * 60 * 60 * 1000);
 });
 
-test('search rows, VIN decode, and history are not stored', () => {
+test('only syndication, incentives, and fair price may be cached', () => {
   assert.deepEqual(MARKETCHECK_CACHE_POLICY.search_active_cars, { allowed: false, ttlMs: 0 });
-  assert.deepEqual(MARKETCHECK_CACHE_POLICY.listing_detail, { allowed: true, ttlMs: LISTING_DETAIL_DEDUPE_TTL_MS });
-  assert.equal(LISTING_DETAIL_DEDUPE_TTL_MS, 2 * 60 * 1000);
-  assert.deepEqual(MARKETCHECK_CACHE_POLICY.facet_values, { allowed: true, ttlMs: FACET_VALUE_CACHE_TTL_MS });
-  assert.equal(FACET_VALUE_CACHE_TTL_MS, 6 * 60 * 60 * 1000);
+  assert.deepEqual(MARKETCHECK_CACHE_POLICY.listing_detail, { allowed: false, ttlMs: 0 });
   assert.deepEqual(MARKETCHECK_CACHE_POLICY.decode_vin_basic, { allowed: false, ttlMs: 0 });
   assert.deepEqual(MARKETCHECK_CACHE_POLICY.decode_vin_neovin, { allowed: false, ttlMs: 0 });
   assert.deepEqual(MARKETCHECK_CACHE_POLICY.get_car_history, { allowed: false, ttlMs: 0 });

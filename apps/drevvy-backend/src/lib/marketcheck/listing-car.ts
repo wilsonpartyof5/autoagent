@@ -1,19 +1,15 @@
-import { loadMarketCheck } from './cache-policy';
 import { MarketCheckUpstreamError, McpQuotaError, McpRateLimitError } from './mcp-client';
 import { enforceListingCarDailyCap } from './listing-car-limit';
 import { redactSecrets } from './secrets';
-import { recordMarketCheckCall, recordMarketCheckDedupe } from './usage';
+import { recordMarketCheckCall } from './usage';
 
 /**
  * One live listing: GET /v2/listing/car/{listing_id}.
  * MarketCheck's search_active_cars tool ignored listing_id in the sandbox
  * and returned a different car. This endpoint is the same $0.002 lookup
- * and addresses that id. The HTTP request uses cache: 'no-store'.
- * A two-minute dedupe (LISTING_DETAIL_DEDUPE_TTL_MS) lets the Discover car
- * page and POST /api/consumer/listings/network share one paid lookup.
- * Quota, rate-limit, and transport errors are not stored. Callers may
- * remember that a listing had no market value, which is an id and a
- * timestamp, not the listing body.
+ * and addresses that id. The response is not cached: sales terms forbid
+ * storing listing detail. Callers may remember that a listing had no
+ * market value, which is an id and a timestamp, not the listing body.
  */
 
 export const LISTING_CAR_ENDPOINT = 'listing_detail';
@@ -85,21 +81,7 @@ function listingRecord(payload: unknown): Record<string, unknown> | null {
   return record;
 }
 
-export async function fetchMarketCheckListing(
-  listingId: string,
-  options?: { now?: () => number },
-): Promise<Record<string, unknown> | null> {
-  const { value, fromCache } = await loadMarketCheck(
-    'listing_detail',
-    listingId,
-    async () => ({ listing: await loadListingDetail(listingId) }),
-    options?.now,
-  );
-  if (fromCache) recordMarketCheckDedupe(LISTING_CAR_ENDPOINT);
-  return value.listing ? structuredClone(value.listing) : null;
-}
-
-async function loadListingDetail(listingId: string): Promise<Record<string, unknown> | null> {
+export async function fetchMarketCheckListing(listingId: string): Promise<Record<string, unknown> | null> {
   const apiKey = process.env.MARKETCHECK_API_KEY ?? '';
   if (!apiKey) throw new Error('MARKETCHECK_API_KEY is not configured');
   await enforceListingCarDailyCap();
