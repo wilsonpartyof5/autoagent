@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 import {
+  deskFilterHref,
   deskStateAfterStageChange,
   deskThreadRows,
   filterAfterThreadOpen,
@@ -40,6 +41,61 @@ test('opening the preview keeps that thread and still targets its lead URL', () 
   assert.deepEqual(next, { activeId: 'deal-a', visibleId: 'deal-a' });
   assert.equal(visibleConversationId('deal-a', 'deal-a'), 'deal-a');
   assert.equal(threadHref('deal-a'), '/dealer/leads/deal-a');
+});
+
+test('a tab click writes filter on the current path and keeps other params', () => {
+  assert.equal(
+    deskFilterHref({
+      pathname: '/dealer/inbox',
+      search: '',
+      filter: 'needs_reply',
+    }),
+    '/dealer/inbox?filter=needs_reply'
+  );
+  assert.equal(
+    deskFilterHref({
+      pathname: '/dealer/inbox',
+      search: '?roof=lakeside',
+      filter: 'in_chat',
+    }),
+    '/dealer/inbox?roof=lakeside&filter=in_chat'
+  );
+  assert.equal(
+    deskFilterHref({
+      pathname: '/dealer/leads/deal-a',
+      search: '?filter=needs_reply&roof=lakeside',
+      filter: 'all',
+    }),
+    '/dealer/leads/deal-a?filter=all&roof=lakeside'
+  );
+  assert.equal(
+    deskFilterHref({
+      pathname: '/dealer/leads/deal%2Fa',
+      search: '?filter=in_chat',
+      filter: 'needs_reply',
+    }),
+    '/dealer/leads/deal%2Fa?filter=needs_reply'
+  );
+  assert.equal(
+    deskFilterHref({
+      pathname: '/dealer/leads/deal-a',
+      search: '?filter=all',
+      filter: 'nope',
+    }),
+    '/dealer/leads/deal-a?filter=all'
+  );
+});
+
+test('a lead with no filter uses the same bucket rule as the inbox', () => {
+  const waiting = { needsReply: true, stage: 'in_conversation' as const };
+  const chatting = { needsReply: false, stage: 'in_conversation' as const };
+  const closed = { needsReply: false, stage: 'closed' as const };
+  assert.equal(filterAfterThreadOpen(null, null), 'needs_reply');
+  assert.equal(filterAfterThreadOpen(null, waiting), 'needs_reply');
+  assert.equal(filterAfterThreadOpen(null, chatting), 'in_chat');
+  assert.equal(filterAfterThreadOpen(null, closed), 'all');
+  assert.equal(filterAfterThreadOpen('needs_reply', chatting), 'needs_reply');
+  assert.equal(filterAfterThreadOpen('all', waiting), 'all');
 });
 
 test('All stays selected when a thread from another bucket is opened', () => {
@@ -330,6 +386,10 @@ test('leaving the tab drops the retained thread and All does not retarget the op
   assert.match(desk, /mergeInboxItems\(prev, props\.initialItems\)/);
   assert.match(desk, /if \(value === filter\) return;/);
   assert.match(desk, /setHeldThreadId\(null\)/);
+  assert.match(desk, /router\.replace\(\s*deskFilterHref\(/);
+  assert.match(desk, /scroll: false/);
+  assert.match(desk, /router\.push\(threadHref\(id, filter\)\)/);
+  assert.match(desk, /filterAfterThreadOpen\(initialFilter, openedForFilter\.current\)/);
   assert.match(inboxPage, /previewConversation=\{desk\.preview\}/);
   assert.match(data, /item\.stage === 'numbers_shared'/);
   assert.match(data, /items\[0\]\?\.id/);

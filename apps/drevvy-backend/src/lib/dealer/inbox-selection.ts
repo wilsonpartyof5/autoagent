@@ -61,6 +61,24 @@ export function inboxHref(filter?: string | null): string {
   return `/dealer/inbox?filter=${encodeURIComponent(tab)}`;
 }
 
+/**
+ * Tab click URL. Replaces only `filter` and keeps the current path, so the
+ * open lead and any other query params stay put.
+ */
+export function deskFilterHref(input: {
+  pathname: string;
+  search: string;
+  filter: string;
+}): string {
+  const tab = readDeskFilter(input.filter);
+  const raw = input.search.startsWith('?') ? input.search.slice(1) : input.search;
+  const params = new URLSearchParams(raw);
+  if (tab) params.set('filter', tab);
+  const query = params.toString();
+  const path = input.pathname || '/dealer/inbox';
+  return query ? `${path}?${query}` : path;
+}
+
 export function deskFilterFromQuery(
   value: string | string[] | undefined
 ): string | null {
