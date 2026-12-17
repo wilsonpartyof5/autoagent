@@ -56,7 +56,7 @@ test('plain Unleaded without a hybrid mark is kept as unverified, not deleted', 
   assert.deepEqual(checked.unverified, ['powertrainType']);
 });
 
-test('a used search keeps certified rows and RAV4 Hybrid as the same model', () => {
+test('a used search hides certified rows and keeps RAV4 Hybrid as the same model', () => {
   const checked = matchListingsToFilters({
     vehicles: [
       rav4({ id: 'used', condition: 'used', model: 'RAV4' }),
@@ -68,6 +68,7 @@ test('a used search keeps certified rows and RAV4 Hybrid as the same model', () 
     center,
     radiusMiles: 25,
   });
-  assert.deepEqual(checked.vehicles.map((vehicle) => vehicle.id), ['used', 'cpo', 'hybrid-name']);
+  assert.deepEqual(checked.vehicles.map((vehicle) => vehicle.id), ['used', 'hybrid-name']);
   assert.equal(checked.dropped, true);
+  assert.equal(checked.vehicles.some((vehicle) => vehicle.condition === 'certified'), false);
 });

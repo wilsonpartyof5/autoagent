@@ -214,14 +214,15 @@ export function matchListingsToFilters(input: {
       return vehicle.bodyType.toLowerCase() === filters.bodyType!.toLowerCase();
     });
   }
-  if (filters.condition) {
-    run('condition', (vehicle) => {
-      // MarketCheck used search includes CPO. Those rows are certified, not a miss.
-      if (filters.condition === 'used') {
-        return vehicle.condition === 'used' || vehicle.condition === 'certified';
-      }
-      return vehicle.condition === filters.condition;
-    });
+  if (filters.condition === 'used') {
+    // MarketCheck used search includes CPO. A new row is a real miss.
+    // Certified rows are hidden afterwards without marking the page dropped,
+    // so the shared numFound stays the See-all total. A second search to
+    // subtract certified cars is not allowed.
+    run('condition', (vehicle) => vehicle.condition === 'used' || vehicle.condition === 'certified');
+    vehicles = vehicles.filter((vehicle) => vehicle.condition !== 'certified');
+  } else if (filters.condition) {
+    run('condition', (vehicle) => vehicle.condition === filters.condition);
   }
   if (filters.year != null) run('year', (vehicle) => vehicle.year === filters.year);
   if (filters.minYear != null) run('minYear', (vehicle) => vehicle.year >= filters.minYear!);

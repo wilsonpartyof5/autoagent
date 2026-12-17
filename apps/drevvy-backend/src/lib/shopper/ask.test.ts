@@ -924,7 +924,7 @@ function trackingClient(calls: ModelAttempt[]): OpenAI {
             }),
           };
         }
-        return { output_text: 'Three trucks are listed nearby.' };
+        return { output_text: 'Three Ford F-150s are listed nearby, including one at $42,995.' };
       },
     },
   } as unknown as OpenAI;
@@ -1001,7 +1001,7 @@ test('ask uses OpenAI direct, then the parser', async () => {
     const openaiResponse = await handleConsumerAsk(askRequest({ message: FORT_MILL }), openai.deps);
     assert.equal(openaiResponse.status, 200);
     const openaiBody = await openaiResponse.json() as { reply: string };
-    assert.match(openaiBody.reply, /Three trucks are listed nearby/);
+    assert.match(openaiBody.reply, /Three Ford F-150s are listed nearby/);
     assert.equal(openai.lines.map((entry) => JSON.parse(entry) as { event?: string; provider?: string }).find((entry) => entry.event === 'consumer_ask')?.provider, 'openai');
     const openaiAttempts = openaiCalls.filter((call) => call.kind === 'attempt');
     assert.deepEqual(openaiAttempts.map((call) => call.model), ['gpt-6-astra', 'gpt-6-astra']);

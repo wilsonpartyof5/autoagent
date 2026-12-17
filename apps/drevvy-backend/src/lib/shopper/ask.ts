@@ -45,17 +45,18 @@ import { searchResolvedInventory, type InventorySearchFailure } from '@/lib/quer
 import {
   askTextNamesMakeOrModel,
   askTextNamesVehicle,
+  deterministicParse,
   parseAskQuery,
   stripAskUnitAmounts,
 } from '@/lib/query/deterministic-parse';
 import { canonicalBodyType, geocodeLocation, toMapboxPlace, type LocationData, type ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
-import { spokenSearchList } from '@/lib/query/vehicle-lexicon';
+import { modelsNamedInText, namedVehicleFromMessage, spokenSearchList } from '@/lib/query/vehicle-lexicon';
 import { completeShopperText, logParserFallback } from '@/lib/query/shopper-openai';
 import type { CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 import { createAdminClient } from '@/lib/supabase/admin';
 
 import { ASK_FILTER_TEXT, isAskFuel, isAskPowertrain } from './ask-filter-bounds';
-import { clientDiscoverFilters, discoverSafeFilters, filtersForAskSearch } from './ask-market-filters';
+import { appliedFilterChips, clientDiscoverFilters, discoverSafeFilters, filtersForAskSearch } from './ask-market-filters';
 import { callAskModel, type AskModelContext, type AskModelResult } from './ask-model';
 import {
   mergeAskTurn,
@@ -471,9 +472,10 @@ export function publicAskFilters(canonical: CanonicalFilters, location?: string)
     ['model', canonical.model],
     ['minPrice', canonical.minPrice],
     ['maxPrice', canonical.maxPrice],
-    ['year', canonical.year],
-    ['minYear', canonical.year == null ? canonical.minYear : undefined],
-    ['maxYear', canonical.year == null ? canonical.maxYear : undefined],
+    // Exact year is min and max together. A lone `year` is dropped by the
+    // shipped shop app, so See-all used to search every year.
+    ['minYear', canonical.year ?? canonical.minYear],
+    ['maxYear', canonical.year ?? canonical.maxYear],
     ['maxMiles', canonical.maxMiles],
     ['condition', canonical.condition],
     ['bodyType', canonical.bodyType],
@@ -619,7 +621,13 @@ function describeAskSearch(
   const parts: string[] = [];
   if (typeof filters.condition === 'string') parts.push(filters.condition);
   if (!skip('year') && typeof filters.year === 'number') parts.push(String(filters.year));
-  else if (!skip('minYear') && !skip('maxYear') && typeof filters.minYear === 'number' && typeof filters.maxYear === 'number') {
+  else if (
+    !skip('minYear') && !skip('maxYear')
+    && typeof filters.minYear === 'number' && typeof filters.maxYear === 'number'
+    && filters.minYear === filters.maxYear
+  ) {
+    parts.push(String(filters.minYear));
+  } else if (!skip('minYear') && !skip('maxYear') && typeof filters.minYear === 'number' && typeof filters.maxYear === 'number') {
     parts.push(`${filters.minYear}-${filters.maxYear}`);
   } else if (!skip('minYear') && typeof filters.minYear === 'number') parts.push(`${filters.minYear} or newer`);
   else if (!skip('maxYear') && typeof filters.maxYear === 'number') parts.push(`${filters.maxYear} or older`);
@@ -681,6 +689,32 @@ function listingExample(listings: readonly PublicListing[]): string {
   return `For example, a ${shown[0]}, and a ${shown[1]}.`;
 }
 
+function distinctDisplayedModels(listings: readonly PublicListing[]): Array<{ make: string; model: string; year?: number; trim?: string }> {
+  const seen = new Set<string>();
+  const models: Array<{ make: string; model: string; year?: number; trim?: string }> = [];
+  for (const listing of listings) {
+    const make = listing.build.make?.trim();
+    const model = listing.build.model?.trim();
+    if (!make || !model) continue;
+    const key = `${make.toLowerCase()}|${model.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    models.push({
+      make,
+      model,
+      ...(Number.isFinite(listing.build.year) ? { year: listing.build.year } : {}),
+      ...(listing.build.trim ? { trim: listing.build.trim } : {}),
+    });
+  }
+  return models;
+}
+
+function sameDisplayedModel(left: string, right: string): boolean {
+  const a = left.trim().toLowerCase();
+  const b = right.trim().toLowerCase();
+  return a === b || a.startsWith(`${b} `) || b.startsWith(`${a} `);
+}
+
 function fallbackReply(
   total: number,
   location: string | undefined,
@@ -698,7 +732,24 @@ function fallbackReply(
   if (listings.length === 0) {
     return 'No matching cars. Try a wider budget or a nearby city.';
   }
-  const sentence = `Found ${total.toLocaleString('en-US')} ${described}.`;
+  const cards = distinctDisplayedModels(listings);
+  const filterModels = typeof filters.model === 'string'
+    ? filters.model.split(',').map((part) => part.trim()).filter(Boolean)
+    : [];
+  const modelsMatchCards = filterModels.length > 0
+    && cards.length > 0
+    && filterModels.every((model) => cards.some((card) => sameDisplayedModel(model, card.model)))
+    && cards.every((card) => filterModels.some((model) => sameDisplayedModel(model, card.model)));
+  const cardNames = spokenSearchList(cards.map((card) => `${card.make} ${card.model}`).join(','));
+  const qualifierFilters = { ...filters };
+  delete qualifierFilters.make;
+  delete qualifierFilters.model;
+  delete qualifierFilters.trim;
+  const qualifiers = describeAskSearch(qualifierFilters, place, new Set(unverified));
+  const lead = modelsMatchCards
+    ? described
+    : [qualifiers, cardNames].filter(Boolean).join(qualifiers ? ': ' : '');
+  const sentence = `Found ${total.toLocaleString('en-US')} ${lead}.`;
   const example = listingExample(listings);
   const span = priceSpan(listings);
   const body = [sentence, example, span].filter(Boolean).join(' ');
@@ -765,6 +816,9 @@ function replyGroundedInListings(
   let stripped = withoutRadius
     .replace(new RegExp(MONEY_AMOUNT, 'g'), ' ')
     .replace(new RegExp(ODOMETER_AMOUNT, 'gi'), ' ');
+  for (const model of modelsNamedInText(text)) {
+    stripped = stripped.replace(new RegExp(model.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'ig'), ' ');
+  }
   const place = location?.replace(/^near\s+/i, '').trim();
   if (place) stripped = stripped.split(place).join(' ');
   for (const match of stripped.matchAll(/\d[\d,]*(?:\.\d+)?/g)) {
@@ -772,6 +826,37 @@ function replyGroundedInListings(
     if (!Number.isFinite(value)) return false;
     if (years.has(value) || allowedCounts.has(value)) continue;
     return false;
+  }
+  if (!replyCitesDisplayedModels(text, listings)) return false;
+  return true;
+}
+
+/**
+ * Every model the reply names is on a returned card, every card model is
+ * named, and a price sitting next to a model is that model's card price.
+ */
+function replyCitesDisplayedModels(text: string, listings: readonly PublicListing[]): boolean {
+  const cards = distinctDisplayedModels(listings);
+  if (cards.length === 0) return modelsNamedInText(text).length === 0;
+  const named = modelsNamedInText(text);
+  if (named.length === 0) return false;
+  for (const card of cards) {
+    if (!named.some((model) => sameDisplayedModel(model, card.model))) return false;
+  }
+  for (const model of named) {
+    if (!cards.some((card) => sameDisplayedModel(model, card.model))) return false;
+  }
+  for (const match of text.matchAll(new RegExp(MONEY_AMOUNT, 'g'))) {
+    const amount = scaledAmount(match[1] ?? '', match[2]);
+    const index = match.index ?? 0;
+    const window = text.slice(Math.max(0, index - 80), index);
+    const nearby = modelsNamedInText(window);
+    if (nearby.length === 0) continue;
+    const paired = listings.some((listing) => (
+      Math.round(listing.price) === amount
+      && nearby.some((model) => sameDisplayedModel(model, listing.build.model))
+    ));
+    if (!paired) return false;
   }
   return true;
 }
@@ -933,6 +1018,35 @@ function stripUnnamedVehicle(parsed: ParseOpenAIResult): void {
   );
 }
 
+function applyNamedVehicle(parsed: ParseOpenAIResult, message: string): void {
+  // "or RAV4" and "Toyotas too" add a name. They are not a replacement.
+  if (/\b(?:and|or|too)\b/i.test(message)) return;
+  const named = namedVehicleFromMessage(message);
+  if (!named?.model || named.model.includes(',') || named.make.includes(',')) return;
+  const text = deterministicParse(message);
+  parsed.filters.make = named.make;
+  parsed.filters.model = named.model;
+  if (text.filters.trim) parsed.filters.trim = text.filters.trim;
+  else delete parsed.filters.trim;
+  if (text.filters.year == null && text.filters.minYear == null && text.filters.maxYear == null) {
+    delete parsed.filters.year;
+    delete parsed.filters.minYear;
+    delete parsed.filters.maxYear;
+  }
+  if (!text.filters.bodyType) delete parsed.filters.bodyType;
+  for (const field of ['make', 'model'] as const) {
+    if (!parsed.explicitFields.includes(field)) parsed.explicitFields.push(field);
+  }
+  parsed.explicitFields = parsed.explicitFields.filter((field) => {
+    if (field === 'trim' && !parsed.filters.trim) return false;
+    if (field === 'year' && parsed.filters.year == null) return false;
+    if (field === 'minYear' && parsed.filters.minYear == null) return false;
+    if (field === 'maxYear' && parsed.filters.maxYear == null) return false;
+    if (field === 'bodyType' && !parsed.filters.bodyType) return false;
+    return true;
+  });
+}
+
 function applyRecommendation(parsed: ParseOpenAIResult, car: AskRecommendation): void {
   parsed.filters.make = car.make;
   parsed.filters.model = car.model;
@@ -1068,7 +1182,14 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       recommendations?: AskRecommendation[],
     ) => {
       logAppliedAskFilters({}, write);
-      const payload = { reply, conversationId, filters, listings: [] as PublicListing[], total: 0 };
+      const payload = {
+        reply,
+        conversationId,
+        filters,
+        appliedFilters: appliedFilterChips(filters),
+        listings: [] as PublicListing[],
+        total: 0,
+      };
       if (payloadContainsSecret(payload)) {
         return finish(askErrorResponse(new AskError(UNAVAILABLE, 503, 'ask_unavailable')));
       }
@@ -1089,6 +1210,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
         ask.message,
         askTextNamesMakeOrModel(ask.message),
         askTextNamesVehicle(ask.message) && !askTextNamesMakeOrModel(ask.message),
+        { minPrice: carried?.minPrice, maxPrice: carried?.maxPrice },
       );
       const guarded = applyAskFilterGuards(parsed);
       parsed.filters = guarded.filters;
@@ -1107,6 +1229,10 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
         return answerWithoutSearch('Which make and model should I look for?', {});
       }
     }
+
+    // A make or model in this message replaces a carried vehicle and an
+    // ordinal. "the second one" names no model, so the list pick stands.
+    applyNamedVehicle(parsed, ask.message);
 
     if (messageResetsAskFilters(ask.message) && !askHasSearchTarget(parsed.filters)) {
       const where = parsed.filters.locationText ?? ask.zip;
@@ -1192,7 +1318,9 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
     let listings: PublicListing[];
     try {
       listings = searched.liveVehicles
-        .map((vehicle) => publicListingFromSearchVehicle(vehicle, searched.center))
+        .map((vehicle) => publicListingFromSearchVehicle(vehicle, searched.center, {
+          searchedPowertrain: searched.canonicalFilters.powertrainType,
+        }))
         .filter((listing): listing is PublicListing => listing != null)
         .map(assertPublicListing);
     } catch {
@@ -1218,20 +1346,19 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       reply,
       conversationId,
       filters,
+      appliedFilters: appliedFilterChips(filters),
       listings,
       total: searched.total,
     };
     if (payloadContainsSecret(payload)) {
       return finish(askErrorResponse(new AskError(UNAVAILABLE, 503, 'ask_unavailable')));
     }
-    const listed = listings
-      .map((listing) => ({
-        make: listing.build.make,
-        model: listing.build.model,
-        year: listing.build.year,
-        ...(listing.build.trim ? { trim: listing.build.trim } : {}),
-      }))
-      .filter((car) => car.make && car.model);
+    const listed = distinctDisplayedModels(listings).map((car) => ({
+      make: car.make,
+      model: car.model,
+      ...(car.year != null ? { year: car.year } : {}),
+      ...(car.trim ? { trim: car.trim } : {}),
+    }));
     writeAskFilterCache(
       auth.userId,
       conversationId,

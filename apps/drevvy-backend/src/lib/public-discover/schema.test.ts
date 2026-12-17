@@ -66,9 +66,9 @@ test('unknown fields, oversize pages, and bad filters are typed 400s', () => {
     () => parseDiscoverSearchBody({ latitude: 35, longitude: -80, radius_miles: 101 }),
     (error: unknown) => error instanceof DiscoverApiError && error.code === 'INVALID_LOCATION',
   );
-  assert.throws(
-    () => parseDiscoverSearchBody({ latitude: 35, longitude: -80, filters: { body_type: 'Truck' } }),
-    (error: unknown) => error instanceof DiscoverApiError && error.code === 'INVALID_FILTERS',
+  assert.equal(
+    parseDiscoverSearchBody({ latitude: 35, longitude: -80, filters: { body_type: 'Truck' } }).filters.body_type,
+    'Pickup',
   );
   assert.throws(
     () => parseDiscoverSearchBody({
@@ -127,13 +127,13 @@ test('Ask see-all filters pass, and values outside the Ask allowlists are 400', 
     { radiusMiles: 0 },
     { radiusMiles: 101 },
     { exteriorColor: 'red!' },
-    { powertrainType: 'hybrid' },
-    { fuelType: 'Gas' },
+    { powertrainType: 'not-a-powertrain' },
+    { fuelType: 'Kerosene' },
     { thirdRow: false },
     { seatingAtLeast: false },
     { seatingAtLeast: 2 },
     { seatingCapacity: '7,8' },
-    { bodyType: 'Truck' },
+    { bodyType: 'Spaceship' },
     { dealerId: 'secret' },
   ];
   for (const filters of rejected) {
@@ -143,6 +143,31 @@ test('Ask see-all filters pass, and values outside the Ask allowlists are 400', 
       JSON.stringify(filters),
     );
   }
+});
+
+test('known filter values coerce and unknown keys stay invalid', () => {
+  const hybrid = parseDiscoverSearchBody({
+    latitude: 35,
+    longitude: -80,
+    filters: {
+      powertrainType: 'Hybrid',
+      fuelType: 'Unleaded',
+      condition: 'cpo',
+      bodyType: 'Truck',
+    },
+  });
+  assert.equal(hybrid.filters.powertrainType, 'HEV');
+  assert.equal(hybrid.filters.fuelType, undefined);
+  assert.equal(hybrid.filters.condition, 'certified');
+  assert.equal(hybrid.filters.bodyType, 'Pickup');
+
+  const plugIn = parseDiscoverSearchBody({
+    latitude: 35,
+    longitude: -80,
+    filters: { fuelType: 'plug-in hybrid' },
+  });
+  assert.equal(plugIn.filters.powertrainType, 'PHEV');
+  assert.equal(plugIn.filters.fuelType, undefined);
 });
 
 test('an unresolvable location hint is ignored and other unknown keys stay invalid', () => {

@@ -145,7 +145,79 @@ export function filtersForAskSearch(filters: LiveSearchFilters | undefined): Liv
     safe.seatingCapacity = seating.minimum;
     if (seating.allowed.length > 1) safe.seatingAllowed = seating.allowed;
   }
+  // Exact year is a year_range of that year. The shipped shop app reads
+  // minYear/maxYear and drops a lone `year`, which made See-all broader.
+  if (safe.year != null) {
+    safe.minYear = safe.year;
+    safe.maxYear = safe.year;
+    delete safe.year;
+  }
   return safe;
+}
+
+export type AppliedFilterChip = { key: string; label: string };
+
+const CHIP_POWERTRAIN: Record<string, string> = {
+  HEV: 'Hybrid',
+  MHEV: 'Hybrid',
+  PHEV: 'Plug-in Hybrid',
+  BEV: 'Electric',
+  FCEV: 'Hydrogen',
+  EREV: 'Extended-range electric',
+  Combustion: 'Gas',
+};
+
+function chipMoney(value: number): string {
+  return `$${Math.round(value).toLocaleString('en-US')}`;
+}
+
+/** Human labels for the filters a turn actually searched. Not a search payload. */
+export function appliedFilterChips(
+  filters: Record<string, string | number | boolean | undefined> | undefined,
+): AppliedFilterChip[] {
+  if (!filters) return [];
+  const chips: AppliedFilterChip[] = [];
+  const push = (key: string, label: string | undefined) => {
+    const text = label?.trim();
+    if (text) chips.push({ key, label: text });
+  };
+  const text = (key: string) => (typeof filters[key] === 'string' ? String(filters[key]) : undefined);
+  const num = (key: string) => (typeof filters[key] === 'number' && Number.isFinite(filters[key] as number)
+    ? filters[key] as number
+    : undefined);
+  push('condition', text('condition') ? text('condition')!.charAt(0).toUpperCase() + text('condition')!.slice(1) : undefined);
+  const year = num('year');
+  const minYear = year ?? num('minYear');
+  const maxYear = year ?? num('maxYear');
+  if (minYear != null && maxYear != null && minYear === maxYear) push('year', String(minYear));
+  else if (minYear != null && maxYear != null) push('year', `${minYear}–${maxYear}`);
+  else if (minYear != null) push('year', `${minYear}+`);
+  else if (maxYear != null) push('year', `${maxYear} or older`);
+  push('make', text('make')?.replace(/,/g, ', '));
+  push('model', text('model')?.replace(/,/g, ', '));
+  push('trim', text('trim'));
+  push('bodyType', text('bodyType') ?? text('body_type'));
+  push('exteriorColor', text('exteriorColor'));
+  push('drivetrain', text('drivetrain'));
+  const power = text('powertrainType');
+  push('powertrainType', power ? (CHIP_POWERTRAIN[power] ?? power) : undefined);
+  if (text('fuelType') === 'Diesel') push('fuelType', 'Diesel');
+  const minPrice = num('minPrice');
+  const maxPrice = num('maxPrice');
+  if (minPrice != null && minPrice > 0 && maxPrice != null) push('price', `${chipMoney(minPrice)}–${chipMoney(maxPrice)}`);
+  else if (minPrice != null && minPrice > 0) push('price', `${chipMoney(minPrice)}+`);
+  else if (maxPrice != null) push('price', `Under ${chipMoney(maxPrice)}`);
+  const miles = num('maxMiles');
+  if (miles != null) push('maxMiles', `Under ${miles.toLocaleString('en-US')} miles`);
+  if (filters.thirdRow === 1 || filters.thirdRow === true) push('thirdRow', 'Third row');
+  else if (num('seatingCapacity') != null) {
+    const seats = num('seatingCapacity')!;
+    const atLeast = filters.seatingAtLeast === 1 || filters.seatingAtLeast === true;
+    push('seatingCapacity', atLeast ? `${seats}+ seats` : `${seats} seats`);
+  }
+  const radius = num('radiusMiles');
+  if (radius != null) push('radiusMiles', `Within ${radius} mi`);
+  return chips;
 }
 
 /**

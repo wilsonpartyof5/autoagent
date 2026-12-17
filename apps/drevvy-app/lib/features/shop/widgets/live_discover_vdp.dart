@@ -219,6 +219,8 @@ class _Body extends StatelessWidget {
         Text('Key specs', style: text.title),
         const SizedBox(height: DrevvySpace.s2),
         _line(context, 'Body', listing.build.bodyType),
+        _line(context, 'Powertrain', listing.build.powertrainType),
+        _line(context, 'Seats', listing.build.seatingCapacity?.toString()),
         _line(context, 'Drivetrain', listing.build.drivetrain),
         _line(context, 'Engine', listing.build.engine),
         _line(context, 'City mpg', listing.build.cityMpg?.toString()),
