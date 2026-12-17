@@ -755,6 +755,98 @@ html[data-drevvy-theme='light']:has(.glass-app) {
   border: 1px solid rgba(31, 184, 201, 0.3);
 }
 
+.glass-app .rules-callout {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 100%;
+}
+
+.glass-app .rules-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--tx);
+}
+
+.glass-app .rules-line-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.glass-app .rules-info {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid rgba(31, 184, 201, 0.7);
+  background: rgba(31, 184, 201, 0.16);
+  color: var(--tx);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  font-style: italic;
+  line-height: 22px;
+  text-align: center;
+  padding: 0;
+  cursor: pointer;
+}
+
+.glass-app .rules-info:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 2px;
+}
+
+/* Popover text is --tx on solid --bg, which clears WCAG AA in both themes. */
+.glass-app .rules-pop {
+  position: absolute;
+  z-index: 4;
+  left: 0;
+  right: 0;
+  top: calc(100% + 6px);
+  box-sizing: border-box;
+  width: auto;
+  max-width: 100%;
+  max-height: min(42dvh, 18rem);
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--bg);
+  color: var(--tx);
+  border: 1px solid rgba(31, 184, 201, 0.45);
+  box-shadow: var(--sh);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overflow-wrap: break-word;
+}
+
+.glass-app .rules-pop-title {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--tx);
+}
+
+.glass-app .rules-pop ul {
+  margin: 0;
+  padding-left: 1.15em;
+}
+
+.glass-app .rules-pop li + li {
+  margin-top: 8px;
+}
+
+.glass-app .rules-fixture {
+  margin: 0;
+  color: var(--tx);
+}
+
 .glass-app .kan {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
