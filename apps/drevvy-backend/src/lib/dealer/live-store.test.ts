@@ -125,6 +125,8 @@ test('live inbox is first-name-only and rooftop scoped', () => {
   assert.equal(needs.length, 1);
   assert.equal(needs[0]?.shopperFirstName, 'Dana');
   assert.equal(needs[0]?.needsReply, true);
+  assert.equal(needs[0]?.lastMessageAt, ROW.created_at);
+  assert.equal(needs[0]?.timeZone, 'America/New_York');
   const chatting = assembleLiveInbox({
     ...bundle,
     conversations: [{ ...ROW, first_reply_at: '2026-10-28T12:10:00.000Z' }],
@@ -139,6 +141,17 @@ test('live inbox is first-name-only and rooftop scoped', () => {
   }, 'in_chat', NOW);
   assert.equal(chatting[0]?.stage, 'in_conversation');
   assert.equal(chatting[0]?.needsReply, false);
+  assert.equal(chatting[0]?.lastMessageAt, '2026-10-28T12:10:00.000Z');
+
+  const zonedDeal = {
+    ...DEAL,
+    vehicle_snapshot: { ...DEAL.vehicle_snapshot, timeZone: 'America/Chicago' },
+  };
+  const zoned = assembleLiveConversation(ROW, zonedDeal, [], [], null);
+  assert.equal(zoned.timeZone, 'America/Chicago');
+  assert.equal(JSON.stringify(zoned).includes('Atlanta'), false);
+  const zonedInbox = assembleLiveInbox({ ...bundle, deals: [zonedDeal] }, 'needs_reply', NOW);
+  assert.equal(zonedInbox[0]?.timeZone, 'America/Chicago');
 });
 
 test('live analytics counts rooftop conversations in range, not sample cards', () => {

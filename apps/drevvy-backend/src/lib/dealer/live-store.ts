@@ -21,6 +21,7 @@ import {
   numbersShareBody,
   type ItemizedOtdLines,
   RANGE_LABEL,
+  timeZoneFromVehicleSnapshot,
   validCents,
 } from './format';
 import type { DealerSession } from './session';
@@ -283,6 +284,7 @@ export function assembleLiveConversation(
   lifecycle: LifecycleRow | null,
 ): Conversation {
   const desk = deskVehicleFromSnapshot(deal?.vehicle_snapshot);
+  const timeZone = timeZoneFromVehicleSnapshot(deal?.vehicle_snapshot);
   const firstName = shopperFirstNameOnly(row.shopper_first_name) ?? 'A shopper';
   const thread = assembleThread({
     opener: row.opener?.trim() || `${firstName} wants your best itemized out-the-door`,
@@ -319,6 +321,7 @@ export function assembleLiveConversation(
     firstReplyAt,
     replyDueAt: new Date(Date.parse(openedAt) + REPLY_WINDOW_MS).toISOString(),
     messages: thread,
+    ...(timeZone ? { timeZone } : {}),
     otdWarningCount: row.otd_warning_count ?? 0,
     otdRemovalRecommended: row.otd_removal_recommended_at != null,
     comeInAdminFlag: row.come_in_admin_flag === true,

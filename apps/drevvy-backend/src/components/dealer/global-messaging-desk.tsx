@@ -1,11 +1,25 @@
 import Link from 'next/link';
 
+import { shopperDeskLabel } from '@/lib/dealer/demo-org';
 import type { GlobalThreadDetail, GlobalThreadSummary } from '@/lib/dealer/global-messaging';
 import { LocalStamp } from './local-stamp';
+import { StageChip } from './stage-chip';
 
-function stateLabel(thread: Pick<GlobalThreadSummary, 'needsReply' | 'stageLabel'>): string {
-  if (thread.needsReply) return 'Needs reply';
-  return thread.stageLabel;
+function shopperLabel(thread: Pick<GlobalThreadSummary, 'shopperRef'>): string {
+  return shopperDeskLabel('A shopper', thread.shopperRef);
+}
+
+function ThreadMeta({
+  thread,
+}: {
+  thread: Pick<GlobalThreadSummary, 'stage' | 'stageLabel' | 'needsReply'>;
+}) {
+  return (
+    <div className="thread-meta">
+      <StageChip stage={thread.stage} label={thread.stageLabel} />
+      {thread.needsReply ? <span className="chip c-wait">Needs reply</span> : null}
+    </div>
+  );
 }
 
 export function GlobalThreadListView({
@@ -20,8 +34,7 @@ export function GlobalThreadListView({
   return (
     <section className="g card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
       <p className="mut">
-        Read-only. Every dealership, shopper first name only.
-        There is no read cursor, so Needs reply means the latest message is still waiting on the dealership.
+        {"Read-only across all dealerships. 'Needs reply' means the shopper is waiting on the dealer."}
       </p>
       {capped ? (
         <p className="mut">Showing the {threads.length} newest opened conversations.</p>
@@ -37,17 +50,18 @@ export function GlobalThreadListView({
             className={`lead${selected ? ' on' : ''}`}
             aria-current={selected ? 'page' : undefined}
           >
-            <div className="av">{thread.shopperFirstName.slice(0, 1)}</div>
+            <div className="av" aria-hidden="true">A</div>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                <b>
-                  {thread.shopperFirstName}
-                  {thread.qa ? <span className="chip" style={{ marginLeft: 8 }}>QA</span> : null}
-                </b>
-                <span className="mut"><LocalStamp iso={thread.lastMessageAt} /></span>
+              <div className="thread-top">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+                  <b className="thread-label">{shopperLabel(thread)}</b>
+                  {thread.qa ? <span className="chip" style={{ flex: 'none' }}>QA</span> : null}
+                </div>
+                <span className="mut thread-time"><LocalStamp iso={thread.lastMessageAt} /></span>
               </div>
               <div className="mut">{thread.dealershipName}</div>
-              <div className="mut">{stateLabel(thread)}</div>
+              {thread.vehicleTitle ? <div className="mut">{thread.vehicleTitle}</div> : null}
+              <ThreadMeta thread={thread} />
               <div
                 style={{
                   fontSize: 12,
@@ -78,13 +92,15 @@ export function GlobalThreadDetailView({ thread }: { thread: GlobalThreadDetail 
     <section className="g card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
       <div>
         <Link href="/dealer/global" className="mut">Global messaging</Link>
-        <div className="h1" style={{ marginTop: 8 }}>
-          {thread.shopperFirstName}
-          {thread.qa ? <span className="chip" style={{ marginLeft: 8 }}>QA</span> : null}
+        <div className="h1" style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+          <span className="thread-label">{shopperLabel(thread)}</span>
+          {thread.qa ? <span className="chip" style={{ flex: 'none' }}>QA</span> : null}
         </div>
         <p className="mut" style={{ marginTop: 4 }}>
-          {thread.dealershipName} · {stateLabel(thread)}
+          {thread.dealershipName}
+          {thread.vehicleTitle ? ` · ${thread.vehicleTitle}` : ''}
         </p>
+        <ThreadMeta thread={thread} />
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {thread.messages.length === 0 ? (

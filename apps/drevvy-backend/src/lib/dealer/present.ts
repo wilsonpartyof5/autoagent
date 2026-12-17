@@ -1,4 +1,6 @@
 import {
+  dealerTimeZone,
+  lastActivityAt,
   needsReply,
   pricesDiffer,
   replyTemplates,
@@ -28,6 +30,8 @@ export function toInboxItem(conversation: Conversation, now: Date): InboxItem {
     snippet: snippetFrom(conversation),
     needsReply: needsReply(conversation),
     openedAt: conversation.openedAt,
+    lastMessageAt: lastActivityAt(conversation.openedAt, conversation.messages),
+    timeZone: dealerTimeZone(conversation.timeZone),
     replyDueAt: conversation.replyDueAt,
     sla: slaChip(conversation, now),
     fixtureLabel: conversation.fixtureLabel,

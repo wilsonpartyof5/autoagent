@@ -66,6 +66,10 @@ test('All stays selected when a thread from another bucket is opened', () => {
   assert.match(desk, /threadHref\(id, filter\)/);
   assert.match(desk, /threadHref\(item\.id, filter\)/);
   assert.match(desk, /cache: 'no-store'/);
+  assert.match(desk, /className="thread-label"/);
+  assert.match(desk, /className="thread-meta"/);
+  assert.match(desk, /<ActivityStamp iso=\{item\.lastMessageAt\} timeZone=\{item\.timeZone\} \/>/);
+  assert.match(desk, /<SlaText sla=\{item\.sla\} \/>/);
   assert.match(lead, /deskFilterFromQuery/);
   assert.match(lead, /initialFilter=/);
 });
@@ -86,6 +90,8 @@ function row(
     priceDiffers: false,
     snippet: 'Asking for the out-the-door price',
     needsReply: true,
+    lastMessageAt: '2026-12-16T22:18:00.000Z',
+    timeZone: 'America/New_York',
     replyDueAt: '2026-12-16T23:18:00.000Z',
     sla: { label: '40m left', tone: 'waiting' },
     ...partial,

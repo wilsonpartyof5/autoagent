@@ -71,6 +71,11 @@ export interface Conversation {
   fixtureLabel?: string;
   /** True only after the isolated fixture book removes that test rooftop. */
   networkRemoved?: boolean;
+  /**
+   * IANA zone already on the vehicle snapshot.
+   * Desk stamps use America/New_York when this is absent.
+   */
+  timeZone?: string;
 }
 
 export interface SlaChip {
@@ -99,6 +104,10 @@ export interface InboxItem {
   snippet: string;
   needsReply: boolean;
   openedAt: string;
+  /** Time of the latest message, or openedAt when the thread has none. */
+  lastMessageAt: string;
+  /** Dealership IANA zone, or America/New_York when the rooftop has none. */
+  timeZone: string;
   replyDueAt: string;
   sla: SlaChip;
   fixtureLabel?: string;

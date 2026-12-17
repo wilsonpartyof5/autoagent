@@ -147,6 +147,116 @@ const STAMP_MONTHS = [
   'Dec',
 ];
 
+/** Dealership stamps use this zone when the rooftop has no IANA timezone. */
+export const DEALER_FALLBACK_TIME_ZONE = 'America/New_York';
+
+type ClockParts = {
+  month: string;
+  day: string;
+  year: string;
+  clock: string;
+};
+
+/**
+ * 12-hour clock parts in an IANA zone. Shared by full stamps and inbox activity.
+ * Omit timeZone to use the runtime's local zone.
+ */
+function clockParts(iso: string, timeZone?: string): ClockParts | null {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  let parts: Intl.DateTimeFormatPart[];
+  try {
+    parts = new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+      timeZone,
+    }).formatToParts(date);
+  } catch {
+    return null;
+  }
+  const value = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value ?? '';
+  const month = value('month').replace(/\./g, '');
+  const day = value('day');
+  const year = value('year');
+  const hour = value('hour');
+  const minute = value('minute');
+  const dayPeriod = value('dayPeriod').replace(/\./g, '').toUpperCase();
+  if (
+    !month ||
+    !day ||
+    !year ||
+    hour === '' ||
+    minute === '' ||
+    (dayPeriod !== 'AM' && dayPeriod !== 'PM')
+  ) {
+    return null;
+  }
+  return { month, day, year, clock: `${hour}:${minute} ${dayPeriod}` };
+}
+
+/** A known IANA zone, or America/New_York when the rooftop has none. */
+export function dealerTimeZone(timeZone?: string | null): string {
+  const zone = timeZone?.trim() ?? '';
+  if (!zone) return DEALER_FALLBACK_TIME_ZONE;
+  try {
+    Intl.DateTimeFormat('en-US', { timeZone: zone }).format(0);
+    return zone;
+  } catch {
+    return DEALER_FALLBACK_TIME_ZONE;
+  }
+}
+
+/** IANA zone already stored on a vehicle snapshot. Null when the payload has none. */
+export function timeZoneFromVehicleSnapshot(snapshot: unknown): string | null {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return null;
+  const record = snapshot as Record<string, unknown>;
+  const raw = record.timeZone ?? record.timezone;
+  if (typeof raw !== 'string') return null;
+  const zone = raw.trim();
+  if (!zone) return null;
+  try {
+    Intl.DateTimeFormat('en-US', { timeZone: zone }).format(0);
+    return zone;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Year, make, model, and trim already on a vehicle snapshot.
+ * Drops price, VIN, and city. Null when the snapshot names no vehicle.
+ */
+export function vehicleTitleFromSnapshot(snapshot: unknown): string | null {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return null;
+  const record = snapshot as Record<string, unknown>;
+  const year = Number(record.year);
+  const make = typeof record.make === 'string' ? record.make.trim() : '';
+  const model = typeof record.model === 'string' ? record.model.trim() : '';
+  const trim = typeof record.trim === 'string' ? record.trim.trim() : '';
+  const parts: string[] = [];
+  if (Number.isFinite(year) && year >= 1980 && year <= 2100) {
+    parts.push(String(Math.trunc(year)));
+  }
+  if (make) parts.push(make);
+  if (model) parts.push(model);
+  if (trim) parts.push(trim);
+  return parts.length > 0 ? parts.join(' ') : null;
+}
+
+/** Latest message time, or the open time when the thread has no messages yet. */
+export function lastActivityAt(
+  openedAt: string,
+  messages: readonly { sentAt: string }[],
+): string {
+  const last = messages[messages.length - 1];
+  return last?.sentAt ?? openedAt;
+}
+
 /** Stable UTC label. Dealer UI uses formatLocalStamp so the viewer sees local time. */
 export function formatStamp(iso: string): string {
   const date = new Date(iso);
@@ -157,28 +267,33 @@ export function formatStamp(iso: string): string {
 }
 
 /**
- * Clock time in an IANA zone. Omit timeZone to use the runtime's local zone.
- * No zone suffix: the dealer desk shows the viewer's wall clock, not UTC.
+ * Dealer-facing stamp in 12-hour time, for example "Dec 16, 10:22 PM".
+ * Omit timeZone to use the runtime's local zone.
+ * No zone suffix: the dealer desk shows a wall clock, not UTC.
  */
 export function formatLocalStamp(iso: string, timeZone?: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '';
-  const parts = new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-    timeZone,
-  }).formatToParts(date);
-  const value = (type: Intl.DateTimeFormatPartTypes) =>
-    parts.find((part) => part.type === type)?.value ?? '';
-  const month = value('month').replace(/\./g, '');
-  const day = value('day');
-  const hour = value('hour');
-  const minute = value('minute');
-  if (!month || !day || hour === '' || minute === '') return '';
-  return `${month} ${day}, ${hour}:${minute}`;
+  const parts = clockParts(iso, timeZone);
+  if (!parts) return '';
+  return `${parts.month} ${parts.day}, ${parts.clock}`;
+}
+
+/**
+ * Inbox row time in the dealership zone (America/New_York when none is stored).
+ * Today is the time of day ("10:22 PM"). Older messages are a date ("Dec 12").
+ */
+export function formatDealerActivityTime(
+  iso: string,
+  now: Date = new Date(),
+  timeZone?: string | null,
+): string {
+  const zone = dealerTimeZone(timeZone);
+  const when = clockParts(iso, zone);
+  const today = clockParts(now.toISOString(), zone);
+  if (!when || !today) return '';
+  if (when.year === today.year && when.month === today.month && when.day === today.day) {
+    return when.clock;
+  }
+  return `${when.month} ${when.day}`;
 }
 
 export function formatDuration(minutes: number): string {

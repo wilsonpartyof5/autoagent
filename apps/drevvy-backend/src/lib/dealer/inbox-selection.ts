@@ -1,4 +1,4 @@
-import { matchesInboxFilter } from './format';
+import { dealerTimeZone, lastActivityAt, matchesInboxFilter } from './format';
 import type {
   ConversationDetail,
   ConversationStage,
@@ -151,6 +151,8 @@ export function inboxItemFromConversation(
     snippet: conversation.snippet,
     needsReply: conversation.needsReply,
     openedAt: conversation.openedAt,
+    lastMessageAt: lastActivityAt(conversation.openedAt, conversation.messages),
+    timeZone: dealerTimeZone(conversation.timeZone),
     replyDueAt: conversation.replyDueAt,
     sla: conversation.sla,
     fixtureLabel: conversation.fixtureLabel,
