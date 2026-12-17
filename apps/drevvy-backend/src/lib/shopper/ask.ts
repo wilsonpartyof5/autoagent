@@ -482,6 +482,7 @@ export function publicAskFilters(canonical: CanonicalFilters, location?: string)
     ['fuelType', canonical.fuelType],
     ['trim', canonical.trim],
     ['seatingCapacity', canonical.thirdRow ? undefined : canonical.seatingCapacity],
+    ['seatingAtLeast', !canonical.thirdRow && canonical.seatingAtLeast && canonical.seatingCapacity != null ? 1 : undefined],
     ['drivetrain', canonical.drivetrain],
     ['radiusMiles', canonical.radiusMiles],
     ['thirdRow', canonical.thirdRow ? 1 : undefined],
@@ -556,6 +557,13 @@ export function sanitizeCarriedAskFilters(input: object): AskCarriedFilters {
   if (seats != null && Number.isInteger(seats) && seats >= 1 && seats <= 15) {
     filters.seatingCapacity = seats;
   }
+  if (
+    filters.thirdRow !== 1
+    && filters.seatingCapacity != null
+    && (ownValue(input, 'seatingAtLeast') === 1 || ownValue(input, 'seatingAtLeast') === true)
+  ) {
+    filters.seatingAtLeast = 1;
+  }
   const location = ownValue(input, 'location');
   if (typeof location === 'string') {
     const place = toMapboxPlace(location);
@@ -621,7 +629,7 @@ function describeAskSearch(
   if (!skip('drivetrain') && typeof filters.drivetrain === 'string') parts.push(filters.drivetrain);
   if (!skip('thirdRow') && filters.thirdRow === 1) parts.push('third row');
   else if (!skip('seatingCapacity') && typeof filters.seatingCapacity === 'number') {
-    parts.push(`${filters.seatingCapacity}-seat`);
+    parts.push(filters.seatingAtLeast === 1 ? `${filters.seatingCapacity}+ seat` : `${filters.seatingCapacity}-seat`);
   }
   if (typeof filters.make === 'string') parts.push(spokenSearchList(filters.make));
   if (typeof filters.model === 'string') parts.push(spokenSearchList(filters.model, true));

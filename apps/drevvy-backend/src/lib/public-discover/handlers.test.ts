@@ -244,7 +244,8 @@ test('see-all uses the same MarketCheck args as Ask and one search call', async 
   assert.equal(sent.drivetrain, 'AWD');
   assert.equal(sent.powertrain_type, 'HEV');
   assert.equal(sent.fuel_type, 'Diesel');
-  assert.equal(sent.seating_capacity, '7,8');
+  assert.equal(sent.seating_capacity, 7);
+  assert.equal(typeof sent.seating_capacity, 'number');
   assert.equal(sent.car_type, 'certified');
   assert.equal(sent.radius, 40);
   const planned = discoverSearchPlan({

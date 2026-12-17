@@ -25,6 +25,8 @@ import {
   McpQuotaError,
   McpRateLimitError,
 } from './mcp-client';
+import { interpretSeating } from '@/lib/query/seating';
+
 import { fetchMarketCheckListing } from './listing-car';
 import { decodeVinBasic, type BasicVinSpecs } from './vin-decode';
 
@@ -162,8 +164,15 @@ export interface LiveSearchFilters {
   bodyType?: string;
   exteriorColor?: string;
   seatingCapacity?: number;
-  /** Third row is sent as seating_capacity 7,8. Exact seating wins when both are set. */
+  /**
+   * MarketCheck seating_capacity is one integer. A third row is 7 or 8 seats:
+   * the call sends 7, and the listing filter keeps 7, 8, and rows with no seat count.
+   */
   thirdRow?: boolean;
+  /** "7+" sends seatingCapacity and keeps that many seats or more. */
+  seatingAtLeast?: boolean;
+  /** Closed set when it is not exactly 7 and 8. The call still sends the minimum. */
+  seatingAllowed?: number[];
   drivetrain?: string;
   powertrainType?: string;
   fuelType?: string;
@@ -589,11 +598,54 @@ function applyClientFilters(vehicles: LiveVehicle[]): LiveVehicle[] {
 // --------------------------------------------------------------------------
 
 
+function rounded(value: number): number | undefined {
+  if (!Number.isFinite(value)) return undefined;
+  return Math.round(value);
+}
+
+const MCP_INTEGER_ARGS = new Set(['year', 'radius', 'rows', 'start', 'seating_capacity']);
+const MCP_RANGE_ARGS = new Set(['year_range', 'price_range', 'miles_range']);
+const MCP_STRING_ARGS = new Set([
+  'car_type', 'make', 'model', 'trim', 'body_type', 'powertrain_type', 'fuel_type',
+  'drivetrain', 'base_ext_color', 'exterior_color',
+]);
+
+/**
+ * Drop an argument MarketCheck would reject. A bad optional filter is omitted
+ * so one invalid value cannot fail the only search call.
+ */
+function sealSearchArgs(args: Record<string, unknown>): Record<string, unknown> {
+  const sealed: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (key === 'latitude' || key === 'longitude') {
+      if (typeof value === 'number' && Number.isFinite(value)) sealed[key] = value;
+      continue;
+    }
+    if (key === 'include_build_object' || key === 'include_dealer_object') {
+      if (value === true) sealed[key] = true;
+      continue;
+    }
+    if (MCP_INTEGER_ARGS.has(key)) {
+      if (typeof value === 'number' && Number.isInteger(value)) sealed[key] = value;
+      continue;
+    }
+    if (MCP_RANGE_ARGS.has(key)) {
+      if (typeof value === 'string' && /^\d+-\d+$/.test(value)) sealed[key] = value;
+      continue;
+    }
+    if (MCP_STRING_ARGS.has(key)) {
+      if (typeof value === 'string' && value.trim()) sealed[key] = value.trim();
+    }
+  }
+  return sealed;
+}
+
 function buildSearchArgs(params: LiveSearchParams, rows: number, start: number): Record<string, unknown> {
+  const radius = rounded(params.radiusMiles);
   const args: Record<string, unknown> = {
     latitude: params.latitude,
     longitude: params.longitude,
-    radius: params.radiusMiles,
+    ...(radius != null ? { radius } : {}),
     rows,
     start,
     // Required to get build.year/make/model/trim/body_type/drivetrain/fuel_type in response
@@ -607,44 +659,47 @@ function buildSearchArgs(params: LiveSearchParams, rows: number, start: number):
   // MarketCheck search accepts new, used, or certified. "cpo" is not a search value.
   else if (f.condition === 'certified') args.car_type = 'certified';
   // MarketCheck ORs comma-separated makes and models in one search.
-  if (f.make) args.make = f.make;
-  if (f.model) args.model = f.model;
-  if (f.trim) args.trim = f.trim;
+  if (typeof f.make === 'string') args.make = f.make;
+  if (typeof f.model === 'string') args.model = f.model;
+  if (typeof f.trim === 'string') args.trim = f.trim;
   if (f.year) {
-    args.year = f.year;
+    const year = rounded(f.year);
+    if (year != null) args.year = year;
   } else if (f.minYear || f.maxYear) {
     // MCP uses range strings, not separate min/max params
-    const yMin = f.minYear ?? 1900;
-    const yMax = f.maxYear ?? (new Date().getFullYear() + 1);
-    args.year_range = `${yMin}-${yMax}`;
+    const yMin = rounded(f.minYear ?? 1900);
+    const yMax = rounded(f.maxYear ?? (new Date().getFullYear() + 1));
+    if (yMin != null && yMax != null) args.year_range = `${yMin}-${yMax}`;
   }
   if (f.minPrice || f.maxPrice) {
     // MCP uses "min-max" range string, not separate price_min/price_max params
-    const pMin = f.minPrice ?? 0;
-    const pMax = f.maxPrice ?? 9999999;
-    args.price_range = `${pMin}-${pMax}`;
+    const pMin = rounded(f.minPrice ?? 0);
+    const pMax = rounded(f.maxPrice ?? 9999999);
+    if (pMin != null && pMax != null) args.price_range = `${pMin}-${pMax}`;
   }
   if (f.maxMiles) {
+    const miles = rounded(f.maxMiles);
     // MCP uses "min-max" range string, not a scalar miles_max param
-    args.miles_range = `0-${f.maxMiles}`;
+    if (miles != null) args.miles_range = `0-${miles}`;
   }
   // Pass body_type directly using the canonical MarketCheck values.
   // Correct values (verified via facets): "Pickup", "SUV", "Sedan", "Minivan",
   // "Cargo Van", "Passenger Van", "Coupe", "Hatchback", "Wagon", "Convertible".
   // "Truck", "Van", and "Pickup Truck" all return 0 — they are not valid API values.
-  if (f.bodyType) args.body_type = f.bodyType;
-  if (f.thirdRow) args.seating_capacity = '7,8';
-  else if (f.seatingCapacity) args.seating_capacity = f.seatingCapacity;
-  if (f.powertrainType) args.powertrain_type = f.powertrainType;
-  if (f.fuelType) args.fuel_type = f.fuelType;
-  if (f.drivetrain) args.drivetrain = f.drivetrain;
+  if (typeof f.bodyType === 'string') args.body_type = f.bodyType;
+  // seating_capacity is an integer. "7,8" is rejected, so a set sends its minimum.
+  const seating = interpretSeating(f);
+  if (seating) args.seating_capacity = seating.minimum;
+  if (typeof f.powertrainType === 'string') args.powertrain_type = f.powertrainType;
+  if (typeof f.fuelType === 'string') args.fuel_type = f.fuelType;
+  if (typeof f.drivetrain === 'string') args.drivetrain = f.drivetrain;
   // "White" is a base color. base_ext_color matches Oxford White and Pearl White.
   // exterior_color is the exact paint name and misses those listings.
-  if (f.exteriorColor) {
+  if (typeof f.exteriorColor === 'string') {
     if (BASE_EXTERIOR_COLORS.has(f.exteriorColor.toLowerCase())) args.base_ext_color = f.exteriorColor;
     else args.exterior_color = f.exteriorColor;
   }
-  return args;
+  return sealSearchArgs(args);
 }
 
 const BASE_EXTERIOR_COLORS = new Set([

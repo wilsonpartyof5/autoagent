@@ -87,6 +87,8 @@ export const discoverFiltersSchema = z
     exteriorColor: z.string().trim().regex(ASK_FILTER_TEXT).optional(),
     drivetrain: z.enum(ASK_DRIVETRAINS).optional(),
     seatingCapacity: z.number().int().min(ASK_SEAT_MIN).max(ASK_SEAT_MAX).optional(),
+    /** With seatingCapacity, that count is a minimum ("7+"). */
+    seatingAtLeast: z.union([z.literal(1), z.literal(true)]).optional(),
     thirdRow: z.union([z.literal(1), z.literal(true)]).optional(),
     radiusMiles: z.number().int().min(ASK_RADIUS_MIN).max(ASK_RADIUS_MAX).optional(),
     powertrainType: z.enum(ASK_POWERTRAINS).optional(),

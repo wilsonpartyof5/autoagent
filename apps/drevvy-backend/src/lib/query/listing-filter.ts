@@ -4,6 +4,7 @@
  */
 
 import type { LiveSearchFilters, LiveVehicle } from '@/lib/marketcheck/mcp-adapter';
+import { interpretSeating, type SeatingIntent } from './seating';
 import { splitSearchValues } from './vehicle-lexicon';
 
 export type ListingFilterResult = {
@@ -142,6 +143,30 @@ function modelVerdict(filter: string | undefined, value: string | undefined): Ve
   return wanted.some((part) => got.startsWith(`${part} `));
 }
 
+function applySeating(
+  vehicles: LiveVehicle[],
+  name: string,
+  intent: SeatingIntent,
+  unverified: string[],
+): { vehicles: LiveVehicle[]; dropped: boolean } {
+  const keepMissing = intent.atLeast || intent.allowed.length > 1;
+  const verdict = (vehicle: LiveVehicle): Verdict => {
+    if (vehicle.seatingCapacity == null) return null;
+    if (intent.atLeast) return vehicle.seatingCapacity >= intent.minimum;
+    return intent.allowed.includes(vehicle.seatingCapacity);
+  };
+  if (!keepMissing) return applyDimension(vehicles, name, verdict, unverified);
+  if (vehicles.length === 0) return { vehicles, dropped: false };
+  const marks = vehicles.map(verdict);
+  if (marks.every((mark) => mark === null)) {
+    unverified.push(name);
+    return { vehicles, dropped: false };
+  }
+  // A known mismatch is removed. A row with no seat count stays.
+  const kept = vehicles.filter((_, index) => marks[index] !== false);
+  return { vehicles: kept, dropped: kept.length !== vehicles.length };
+}
+
 function applyDimension(
   vehicles: LiveVehicle[],
   name: string,
@@ -228,16 +253,12 @@ export function matchListingsToFilters(input: {
     const name = filters.powertrainType ? 'powertrainType' : 'fuelType';
     run(name, (vehicle) => fuelVerdict(filters, vehicle));
   }
-  if (filters.thirdRow) {
-    run('thirdRow', (vehicle) => {
-      if (vehicle.seatingCapacity == null) return null;
-      return vehicle.seatingCapacity >= 7;
-    });
-  } else if (filters.seatingCapacity != null) {
-    run('seatingCapacity', (vehicle) => {
-      if (vehicle.seatingCapacity == null) return null;
-      return vehicle.seatingCapacity === filters.seatingCapacity;
-    });
+  const seating = interpretSeating(filters);
+  if (seating) {
+    const name = seating.thirdRow ? 'thirdRow' : 'seatingCapacity';
+    const next = applySeating(vehicles, name, seating, unverified);
+    vehicles = next.vehicles;
+    if (next.dropped) dropped = true;
   }
   run('radius', (vehicle) => {
     const lat = vehicle.location?.latitude;

@@ -33,6 +33,22 @@ import {
 
 export const DEFAULT_SEARCH_RADIUS_MILES = 25;
 
+function seatMerge(
+  explicit: Set<string>,
+  api: ApiCompatibleFilters,
+): Pick<ApiCompatibleFilters, 'seatingCapacity' | 'thirdRow' | 'seatingAtLeast' | 'seatingAllowed'> {
+  if (!explicit.has('seatingCapacity') && !explicit.has('thirdRow') && !explicit.has('seatingAtLeast')) {
+    return {};
+  }
+  if (api.thirdRow) return { thirdRow: true };
+  if (api.seatingCapacity == null) return {};
+  return {
+    seatingCapacity: api.seatingCapacity,
+    ...(api.seatingAtLeast ? { seatingAtLeast: true } : {}),
+    ...(api.seatingAllowed && api.seatingAllowed.length > 1 ? { seatingAllowed: api.seatingAllowed } : {}),
+  };
+}
+
 /**
  * A follow-up that adds one make or model keeps the names already searched.
  * Any other new name replaces the previous one.
@@ -178,15 +194,24 @@ export async function searchResolvedInventory(input: {
     ...(explicitSet.has('minYear') && apiCompatibleFilters.minYear !== undefined ? { minYear: apiCompatibleFilters.minYear } : {}),
     ...(explicitSet.has('maxYear') && apiCompatibleFilters.maxYear !== undefined ? { maxYear: apiCompatibleFilters.maxYear } : {}),
     ...(explicitSet.has('exteriorColor') && apiCompatibleFilters.exteriorColor !== undefined ? { exteriorColor: apiCompatibleFilters.exteriorColor } : {}),
-    ...(explicitSet.has('seatingCapacity') && apiCompatibleFilters.seatingCapacity !== undefined ? { seatingCapacity: apiCompatibleFilters.seatingCapacity } : {}),
     ...(explicitSet.has('powertrainType') && apiCompatibleFilters.powertrainType !== undefined ? { powertrainType: apiCompatibleFilters.powertrainType } : {}),
     ...(explicitSet.has('trim') && apiCompatibleFilters.trim !== undefined ? { trim: apiCompatibleFilters.trim } : {}),
     ...(explicitSet.has('fuelType') && apiCompatibleFilters.fuelType !== undefined ? { fuelType: apiCompatibleFilters.fuelType } : {}),
     ...(explicitSet.has('drivetrain') && apiCompatibleFilters.drivetrain !== undefined ? { drivetrain: apiCompatibleFilters.drivetrain } : {}),
-    ...(explicitSet.has('thirdRow') && apiCompatibleFilters.thirdRow ? { thirdRow: true as const } : {}),
     ...(explicitSet.has('radiusMiles') && apiCompatibleFilters.radiusMiles !== undefined ? { radiusMiles: apiCompatibleFilters.radiusMiles } : {}),
   };
-  if (mergedFilters.thirdRow) delete mergedFilters.seatingCapacity;
+  if (explicitSet.has('seatingCapacity') || explicitSet.has('thirdRow') || explicitSet.has('seatingAtLeast')) {
+    delete mergedFilters.seatingCapacity;
+    delete mergedFilters.thirdRow;
+    delete mergedFilters.seatingAtLeast;
+    delete mergedFilters.seatingAllowed;
+    Object.assign(mergedFilters, seatMerge(explicitSet, apiCompatibleFilters));
+  }
+  if (mergedFilters.thirdRow) {
+    delete mergedFilters.seatingCapacity;
+    delete mergedFilters.seatingAtLeast;
+    delete mergedFilters.seatingAllowed;
+  }
   if (makeMerge?.grew && !modelMerge) {
     delete mergedFilters.model;
     if (!explicitSet.has('trim')) delete mergedFilters.trim;
@@ -230,6 +255,10 @@ export async function searchResolvedInventory(input: {
   if (canonicalFilters.condition) searchFilters.condition = canonicalFilters.condition;
   if (canonicalFilters.bodyType) searchFilters.bodyType = canonicalFilters.bodyType;
   if (canonicalFilters.seatingCapacity) searchFilters.seatingCapacity = canonicalFilters.seatingCapacity;
+  if (canonicalFilters.seatingAtLeast) searchFilters.seatingAtLeast = true;
+  if (canonicalFilters.seatingAllowed && canonicalFilters.seatingAllowed.length > 1) {
+    searchFilters.seatingAllowed = canonicalFilters.seatingAllowed;
+  }
   if (canonicalFilters.powertrainType) searchFilters.powertrainType = canonicalFilters.powertrainType;
   if (canonicalFilters.trim) searchFilters.trim = canonicalFilters.trim;
   if (canonicalFilters.fuelType) searchFilters.fuelType = canonicalFilters.fuelType;
@@ -238,6 +267,8 @@ export async function searchResolvedInventory(input: {
   if (canonicalFilters.thirdRow) {
     searchFilters.thirdRow = true;
     delete searchFilters.seatingCapacity;
+    delete searchFilters.seatingAtLeast;
+    delete searchFilters.seatingAllowed;
   }
 
   const subject = input.subjectUserId
