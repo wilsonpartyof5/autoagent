@@ -216,23 +216,23 @@ function issuePath(issue: z.ZodIssue): string {
  * A location hint Discover cannot place is ignored. Latitude and longitude
  * still search. Every other unknown filter key stays a strict 400.
  */
-const POWERTRAIN_ALIASES: Record<string, string> = {
-  hybrid: 'HEV',
-  hev: 'HEV',
-  'plug-in hybrid': 'PHEV',
-  'plugin hybrid': 'PHEV',
-  'plug in hybrid': 'PHEV',
-  phev: 'PHEV',
-  electric: 'BEV',
-  ev: 'BEV',
-  bev: 'BEV',
-  mhev: 'MHEV',
-  fcev: 'FCEV',
-  erev: 'EREV',
-  gas: 'Combustion',
-  gasoline: 'Combustion',
-  combustion: 'Combustion',
-};
+const POWERTRAIN_ALIASES = new Map<string, string>([
+  ['hybrid', 'HEV'],
+  ['hev', 'HEV'],
+  ['plug-in hybrid', 'PHEV'],
+  ['plugin hybrid', 'PHEV'],
+  ['plug in hybrid', 'PHEV'],
+  ['phev', 'PHEV'],
+  ['electric', 'BEV'],
+  ['ev', 'BEV'],
+  ['bev', 'BEV'],
+  ['mhev', 'MHEV'],
+  ['fcev', 'FCEV'],
+  ['erev', 'EREV'],
+  ['gas', 'Combustion'],
+  ['gasoline', 'Combustion'],
+  ['combustion', 'Combustion'],
+]);
 
 /**
  * Known values of known keys. Unknown keys stay a strict 400.
@@ -241,7 +241,7 @@ const POWERTRAIN_ALIASES: Record<string, string> = {
 function coerceDiscoverFilterValues(filters: Record<string, unknown>): void {
   const power = filters.powertrainType;
   if (typeof power === 'string') {
-    const mapped = POWERTRAIN_ALIASES[power.trim().toLowerCase()];
+    const mapped = POWERTRAIN_ALIASES.get(power.trim().toLowerCase());
     if (mapped) filters.powertrainType = mapped;
   }
   const fuel = filters.fuelType;

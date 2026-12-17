@@ -168,6 +168,14 @@ test('known filter values coerce and unknown keys stay invalid', () => {
   });
   assert.equal(plugIn.filters.powertrainType, 'PHEV');
   assert.equal(plugIn.filters.fuelType, undefined);
+
+  for (const powertrainType of ['constructor', '__proto__', 'toString']) {
+    assert.throws(
+      () => parseDiscoverSearchBody({ latitude: 35, longitude: -80, filters: { powertrainType } }),
+      (error: unknown) => error instanceof DiscoverApiError && error.code === 'INVALID_FILTERS',
+      powertrainType,
+    );
+  }
 });
 
 test('an unresolvable location hint is ignored and other unknown keys stay invalid', () => {

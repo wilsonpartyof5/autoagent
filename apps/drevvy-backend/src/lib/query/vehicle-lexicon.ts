@@ -468,6 +468,17 @@ const VEHICLE_FILLER = new Set([
   'oh', 'actually', 'give', 'need', 'needed',
 ]);
 
+/** Words that can sit next to one model in "I like the Accord Hybrid" without naming a second car. */
+const VEHICLE_DESCRIPTOR = new Set([
+  'hybrid', 'hybrids', 'plug', 'in', 'plugin', 'phev', 'hev', 'electric', 'ev', 'bev', 'gas', 'gasoline',
+  'awd', 'fwd', 'rwd', '4wd', '4x4',
+  'new', 'used', 'certified', 'cpo',
+  'white', 'black', 'gray', 'grey', 'silver', 'red', 'blue', 'green', 'brown', 'beige', 'gold', 'tan', 'orange',
+  'suv', 'suvs', 'sedan', 'sedans', 'truck', 'trucks', 'van', 'vans', 'minivan', 'minivans', 'pickup', 'pickups',
+  'coupe', 'wagon', 'hatchback',
+  'row', 'rows', 'seat', 'seats', 'seater', 'third', 'door', 'doors',
+]);
+
 function bareModelTokens(message: string): string[] {
   return tokensOf(message).filter((token) => {
     if (VEHICLE_FILLER.has(token)) return false;
@@ -481,35 +492,60 @@ function bareModelTokens(message: string): string[] {
  * the model word is ambiguous ("Soul"), as long as the message is that model
  * and not a sentence that merely contains the word.
  */
+function uniqueCatalogModel(model: string): { make: string; model: string } | null {
+  const hits = MODEL_BY_KEY.get(tokensOf(model).join(' ')) ?? [];
+  const makes = new Set(hits.map((hit) => hit.make));
+  if (makes.size !== 1 || !hits[0]) return null;
+  return { make: hits[0].make, model: hits[0].model };
+}
+
+/**
+ * "I like the Accord Hybrid" names one model plus a powertrain word.
+ * A second model, or a leftover word that is not a descriptor, does not.
+ */
+function namedModelWithDescriptors(message: string): VehicleMatch | null {
+  const named = modelsNamedInText(message);
+  if (named.length !== 1) return null;
+  const hit = uniqueCatalogModel(named[0] ?? '');
+  if (!hit) return null;
+  const modelTokens = new Set(tokensOf(hit.model));
+  const extra = bareModelTokens(message).filter((token) => (
+    !modelTokens.has(token) && !VEHICLE_DESCRIPTOR.has(token) && !/^\d+$/.test(token)
+  ));
+  if (extra.length > 0) return null;
+  return { make: hit.make, model: hit.model };
+}
+
 export function namedVehicleFromMessage(message: string): VehicleMatch | null {
   const direct = matchVehicle(message);
   if (direct?.model && !direct.model.includes(',')) return direct;
   if (direct?.make?.includes(',') || direct?.model?.includes(',')) return direct;
   const source = bareModelTokens(message);
-  if (source.length === 0 || source.length > 4) return direct;
-  let best: { start: number; phrase: Phrase } | null = null;
-  for (let index = 0; index < source.length; index += 1) {
-    for (const phrase of MODEL_PHRASES) {
-      if (!phrase.model) continue;
-      if (best && phrase.tokens.length < best.phrase.tokens.length) break;
-      if (!matchAt(source, index, phrase.tokens)) continue;
-      const longer = !best || phrase.tokens.length > best.phrase.tokens.length;
-      const earlier = best && phrase.tokens.length === best.phrase.tokens.length && index < best.start;
-      if (longer || earlier || !best) best = { start: index, phrase };
+  if (source.length > 0 && source.length <= 4) {
+    let best: { start: number; phrase: Phrase } | null = null;
+    for (let index = 0; index < source.length; index += 1) {
+      for (const phrase of MODEL_PHRASES) {
+        if (!phrase.model) continue;
+        if (best && phrase.tokens.length < best.phrase.tokens.length) break;
+        if (!matchAt(source, index, phrase.tokens)) continue;
+        const longer = !best || phrase.tokens.length > best.phrase.tokens.length;
+        const earlier = best && phrase.tokens.length === best.phrase.tokens.length && index < best.start;
+        if (longer || earlier || !best) best = { start: index, phrase };
+      }
+    }
+    if (best?.phrase.model && source.length === best.phrase.tokens.length) {
+      const hit = uniqueCatalogModel(best.phrase.model);
+      if (hit) {
+        return {
+          make: hit.make,
+          model: hit.model,
+          bodyType: best.phrase.bodyType,
+          trim: findTrim(source, best.start + best.phrase.tokens.length),
+        };
+      }
     }
   }
-  if (!best?.phrase.model) return direct;
-  if (source.length !== best.start + best.phrase.tokens.length && best.start !== 0) return direct;
-  if (source.length - best.phrase.tokens.length !== 0) return direct;
-  const hits = MODEL_BY_KEY.get(best.phrase.tokens.join(' ')) ?? [];
-  const makes = new Set(hits.map((hit) => hit.make));
-  if (makes.size !== 1 || !hits[0]) return direct;
-  return {
-    make: hits[0].make,
-    model: hits[0].model,
-    bodyType: best.phrase.bodyType,
-    trim: findTrim(source, best.start + best.phrase.tokens.length),
-  };
+  return namedModelWithDescriptors(message) ?? direct;
 }
 
 /** Catalog model names that appear in text, including plurals ("Outbacks"). */

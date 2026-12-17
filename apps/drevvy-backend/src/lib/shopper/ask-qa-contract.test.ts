@@ -45,8 +45,9 @@ type Turn = {
   reply?: string;
 };
 
-async function conversation(userId: string, turns: Turn[]) {
+async function conversation(userId: string, turns: Turn[], extra: Partial<AskHandlerDeps> = {}) {
   const calls: LiveSearchFilters[] = [];
+  const logs: string[] = [];
   let replyQueue = turns.map((turn) => turn.reply);
   const deps: AskHandlerDeps = {
     requireAuth: async () => ({ userId }),
@@ -66,8 +67,9 @@ async function conversation(userId: string, turns: Turn[]) {
       const next = replyQueue[calls.length - 1];
       return next ?? 'Found a car that is not on the cards at $1.';
     },
-    log: () => undefined,
+    log: (line) => { logs.push(line); },
     origin: 'https://api.drevvy.com',
+    ...extra,
   };
   const bodies: Array<{
     reply: string;
@@ -98,7 +100,7 @@ async function conversation(userId: string, turns: Turn[]) {
     conversationId = body.conversationId;
     bodies.push(body);
   }
-  return { calls, bodies };
+  return { calls, bodies, logs };
 }
 
 test('price words set a floor', () => {
@@ -309,4 +311,202 @@ test('used does not return certified cars and still quotes numFound', async () =
   assert.equal(bodies[0]?.total, 48);
   assert.match(bodies[0]?.reply ?? '', /Found 48\b/);
   assert.match(bodies[0]?.reply ?? '', /CR-V/);
+});
+
+test('a reply that names a year, model, or price off the cards is rebuilt from those cards', async () => {
+  const cards = [
+    car({ id: 'c1', make: 'Toyota', model: 'Corolla', year: 2027, trim: 'LE', price: 23990, bodyType: 'Sedan' }),
+    car({ id: 'c2', make: 'Toyota', model: 'Corolla', year: 2027, trim: 'LE', price: 24410, bodyType: 'Sedan' }),
+    car({ id: 'e1', make: 'Hyundai', model: 'Elantra', year: 2026, trim: 'SEL', price: 22880, bodyType: 'Sedan' }),
+  ];
+  const invented = [
+    'A 2021 Toyota Prius XLE at $20,999 and a 2017 Prius Two at $22,999.',
+    'The $28,999 high is a Mitsubishi Outlander PHEV, and a Kia Sorento is in the list.',
+  ].join(' ');
+  const { bodies } = await conversation('ground-cards', [
+    {
+      message: 'cars under $30,000',
+      vehicles: cards,
+      numFound: 3,
+      reply: invented,
+    },
+  ]);
+  const reply = bodies[0]?.reply ?? '';
+  assert.equal(/prius/i.test(reply), false);
+  assert.equal(reply.includes('20,999'), false);
+  assert.equal(reply.includes('22,999'), false);
+  assert.equal(reply.includes('28,999'), false);
+  assert.equal(reply.includes('2017'), false);
+  assert.equal(reply.includes('2021'), false);
+  assert.equal(/outlander/i.test(reply), false);
+  assert.equal(/sorento/i.test(reply), false);
+  assert.match(reply, /Corolla/);
+  assert.match(reply, /Elantra/);
+  assert.match(reply, /\$23,990/);
+  assert.match(reply, /\$24,410/);
+  assert.match(reply, /\$22,880/);
+});
+
+test('I like a named model replaces the carried car, including a bare model and a hybrid word', async () => {
+  assert.match(namedVehicleFromMessage('I like the Soul')?.make ?? '', /kia/i);
+  assert.equal(namedVehicleFromMessage('I like the Odyssey')?.model, 'Odyssey');
+  assert.equal(namedVehicleFromMessage('I like the Accord Hybrid')?.model, 'Accord');
+  assert.equal(namedVehicleFromMessage('I like the Accord Hybrid')?.make, 'Honda');
+  assert.equal(namedVehicleFromMessage('the second one'), null);
+  assert.equal(namedVehicleFromMessage('make it a hybrid'), null);
+
+  const carriedPrius = deterministicParse('Toyota Prius');
+  const hostile = async (message: string) => (
+    /i like the/i.test(message) ? carriedPrius : deterministicParse(message)
+  );
+  const soul = await conversation('like-soul', [
+    { message: 'Toyota Prius', vehicles: [car({ id: 'p', make: 'Toyota', model: 'Prius', price: 21000 })], numFound: 2 },
+    { message: 'I like the Soul', vehicles: [car({ id: 's', make: 'Kia', model: 'Soul', price: 18000 })], numFound: 1 },
+  ], { parse: hostile });
+  assert.match(soul.calls[1]?.make ?? '', /kia/i);
+  assert.equal(soul.calls[1]?.model, 'Soul');
+
+  const odyssey = await conversation('like-odyssey', [
+    { message: 'Honda CR-V', vehicles: [car({ id: 'crv', make: 'Honda', model: 'CR-V', price: 28000 })], numFound: 2 },
+    { message: 'I like the Odyssey', vehicles: [car({ id: 'ody', make: 'Honda', model: 'Odyssey', price: 32000 })], numFound: 1 },
+  ], { parse: async (message) => (/i like the/i.test(message) ? deterministicParse('Honda CR-V') : deterministicParse(message)) });
+  assert.equal(odyssey.calls[1]?.make, 'Honda');
+  assert.equal(odyssey.calls[1]?.model, 'Odyssey');
+
+  const accord = await conversation('like-accord', [
+    { message: 'Honda Civic', vehicles: [car({ id: 'civic', make: 'Honda', model: 'Civic', price: 24000 })], numFound: 2 },
+    { message: 'I like the Accord Hybrid', vehicles: [car({ id: 'acc', make: 'Honda', model: 'Accord', price: 31000 })], numFound: 1 },
+  ], { parse: async (message) => (/i like the/i.test(message) ? deterministicParse('Honda Civic') : deterministicParse(message)) });
+  assert.equal(accord.calls[1]?.make, 'Honda');
+  assert.equal(accord.calls[1]?.model, 'Accord');
+
+  const held = await conversation('like-ordinal', [
+    {
+      message: 'used trucks',
+      numFound: 4,
+      vehicles: [
+        car({ id: 'f', make: 'Ford', model: 'F-150', price: 39000, bodyType: 'Pickup' }),
+        car({ id: 's', make: 'Chevrolet', model: 'Silverado', price: 41000, bodyType: 'Pickup' }),
+      ],
+    },
+    { message: 'the second one', vehicles: [car({ id: 's2', make: 'Chevrolet', model: 'Silverado', price: 41000, bodyType: 'Pickup' })], numFound: 1 },
+    { message: 'make it a hybrid', vehicles: [car({ id: 's3', make: 'Chevrolet', model: 'Silverado', price: 43000, bodyType: 'Pickup', fuelType: 'Unleaded' })], numFound: 1 },
+  ]);
+  assert.equal(held.calls[1]?.model, 'Silverado');
+  assert.equal(held.calls[2]?.model, 'Silverado');
+  assert.equal(held.calls[2]?.powertrainType, 'HEV');
+
+  const union = await conversation('or-union', [
+    { message: 'Toyota Prius', vehicles: [car({ id: 'p', make: 'Toyota', model: 'Prius', price: 21000 })], numFound: 1 },
+    { message: 'or RAV4', vehicles: [car({ id: 'r', make: 'Toyota', model: 'RAV4', price: 28000 })], numFound: 2 },
+  ]);
+  assert.match(union.calls[1]?.model ?? '', /Prius/);
+  assert.match(union.calls[1]?.model ?? '', /RAV4/);
+});
+
+test('a carried floor and ceiling stay on the search and out-of-range cards are dropped', async () => {
+  const rav4 = await conversation('rav4-floor', [
+    {
+      message: 'Toyota RAV4 at least $24,796',
+      numFound: 8,
+      vehicles: [
+        car({ id: 'low', make: 'Toyota', model: 'RAV4', price: 23655 }),
+        car({ id: 'ok', make: 'Toyota', model: 'RAV4', price: 26000 }),
+      ],
+    },
+  ]);
+  assert.equal(rav4.calls[0]?.minPrice, 24796);
+  assert.deepEqual(rav4.bodies[0]?.listings.map((listing) => listing.price), [26000]);
+
+  const forester = await conversation('forester-floor', [
+    {
+      message: 'Subaru Forester at least $27,119',
+      numFound: 4,
+      vehicles: [
+        car({ id: 'low', make: 'Subaru', model: 'Forester', price: 27023 }),
+        car({ id: 'ok', make: 'Subaru', model: 'Forester', price: 29000 }),
+      ],
+    },
+  ]);
+  assert.equal(forester.calls[0]?.minPrice, 27119);
+  assert.deepEqual(forester.bodies[0]?.listings.map((listing) => listing.price), [29000]);
+
+  const ceiling = await conversation('ceiling', [
+    {
+      message: 'Toyota Camry under $24,171',
+      numFound: 6,
+      vehicles: [
+        car({ id: 'over', make: 'Toyota', model: 'Camry', price: 24710, bodyType: 'Sedan' }),
+        car({ id: 'ok', make: 'Toyota', model: 'Camry', price: 23000, bodyType: 'Sedan' }),
+      ],
+    },
+  ]);
+  assert.equal(ceiling.calls[0]?.maxPrice, 24171);
+  assert.deepEqual(ceiling.bodies[0]?.listings.map((listing) => listing.price), [23000]);
+  assert.equal(ceiling.bodies[0]?.reply.includes('24,710'), false);
+
+  const carried = await conversation('carried-budget', [
+    {
+      message: 'Toyota RAV4 between $24,796 and $30,000',
+      numFound: 5,
+      vehicles: [car({ id: 'ok', make: 'Toyota', model: 'RAV4', price: 26000, exteriorColor: 'White', baseExteriorColor: 'White' })],
+    },
+    {
+      message: 'in white',
+      numFound: 5,
+      vehicles: [
+        car({ id: 'cheap', make: 'Toyota', model: 'RAV4', price: 23655, exteriorColor: 'White', baseExteriorColor: 'White' }),
+        car({ id: 'ok', make: 'Toyota', model: 'RAV4', price: 26000, exteriorColor: 'White', baseExteriorColor: 'White' }),
+      ],
+    },
+  ]);
+  assert.equal(carried.calls[1]?.minPrice, 24796);
+  assert.equal(carried.calls[1]?.maxPrice, 30000);
+  assert.equal(carried.calls[1]?.model, 'RAV4');
+  assert.deepEqual(carried.bodies[1]?.listings.map((listing) => listing.price), [26000]);
+  assert.equal(carried.calls.length, 2);
+});
+
+test('a hybrid search says hybrid in the reply and leaves the trim alone', async () => {
+  const { bodies } = await conversation('hybrid-speech', [
+    {
+      message: 'hybrid Toyota Prius',
+      numFound: 12,
+      vehicles: [car({ id: 'p', make: 'Toyota', model: 'Prius', trim: 'XLE', price: 24990, fuelType: 'Unleaded' })],
+    },
+  ]);
+  assert.match(bodies[0]?.reply ?? '', /hybrid/i);
+  const listing = bodies[0]?.listings[0] as { build: { trim?: string; powertrain_type?: string } } | undefined;
+  assert.equal(listing?.build.trim, 'XLE');
+  assert.equal(listing?.build.trim?.includes('Hybrid'), false);
+});
+
+test('an Ask that returns listings logs the same shopper on the MarketCheck search', async () => {
+  const invented = 'Found 190 hybrid: Toyota Prius, Hyundai Elantra, Toyota Camry and Toyota Corolla. A 2021 Prius XLE at $20,999.';
+  const { calls, bodies, logs } = await conversation('dustin-shopper', [
+    {
+      message: 'hybrid cars',
+      numFound: 190,
+      reply: invented,
+      vehicles: [
+        car({ id: 'c', make: 'Toyota', model: 'Corolla', year: 2027, trim: 'LE', price: 23990, bodyType: 'Sedan', fuelType: 'Unleaded' }),
+        car({ id: 'e', make: 'Hyundai', model: 'Elantra', year: 2026, trim: 'SEL', price: 22880, bodyType: 'Sedan', fuelType: 'Unleaded' }),
+      ],
+    },
+  ]);
+  assert.equal(calls.length, 1);
+  const parsed = logs.map((line) => JSON.parse(line) as { event?: string; user?: string; endpoint?: string; marketcheck?: string; listings?: number });
+  const askLog = parsed.find((entry) => entry.event === 'consumer_ask');
+  const searchLog = parsed.find((entry) => entry.event === 'ask_marketcheck_search');
+  assert.equal(askLog?.marketcheck, 'search_active_cars');
+  assert.equal(askLog?.listings, 2);
+  assert.equal(searchLog?.endpoint, 'search_active_cars');
+  assert.equal(searchLog?.user, askLog?.user);
+  assert.match(searchLog?.user ?? '', /^[0-9a-f]{12}$/);
+  const reply = bodies[0]?.reply ?? '';
+  assert.equal(/prius/i.test(reply), false);
+  assert.equal(/camry/i.test(reply), false);
+  assert.match(reply, /Corolla/);
+  assert.match(reply, /Elantra/);
+  assert.match(reply, /hybrid/i);
 });

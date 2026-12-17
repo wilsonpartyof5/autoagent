@@ -184,6 +184,17 @@ function applyDimension(
   return { vehicles: kept, dropped: kept.length !== vehicles.length };
 }
 
+/** A card price has to sit on the active floor and ceiling. A missing price does not. */
+export function priceInsideBudget(
+  price: number,
+  filters: { minPrice?: number; maxPrice?: number },
+): boolean {
+  if (!(price > 0)) return false;
+  if (filters.minPrice != null && price < filters.minPrice) return false;
+  if (filters.maxPrice != null && price > filters.maxPrice) return false;
+  return true;
+}
+
 export function matchListingsToFilters(input: {
   vehicles: LiveVehicle[];
   filters: LiveSearchFilters;
@@ -228,12 +239,7 @@ export function matchListingsToFilters(input: {
   if (filters.minYear != null) run('minYear', (vehicle) => vehicle.year >= filters.minYear!);
   if (filters.maxYear != null) run('maxYear', (vehicle) => vehicle.year <= filters.maxYear!);
   if (filters.minPrice != null || filters.maxPrice != null) {
-    run('price', (vehicle) => {
-      if (!(vehicle.price > 0)) return false;
-      if (filters.minPrice != null && vehicle.price < filters.minPrice) return false;
-      if (filters.maxPrice != null && vehicle.price > filters.maxPrice) return false;
-      return true;
-    });
+    run('price', (vehicle) => priceInsideBudget(vehicle.price, filters));
   }
   if (filters.maxMiles != null) {
     run('maxMiles', (vehicle) => {

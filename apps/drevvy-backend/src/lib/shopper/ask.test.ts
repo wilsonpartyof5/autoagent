@@ -454,7 +454,9 @@ test('ask logs a user hash, status, and latency only', async () => {
     latencyMs: number;
     provider: string;
   };
-  assert.deepEqual(Object.keys(parsed).sort(), ['event', 'latencyMs', 'provider', 'status', 'user']);
+  assert.deepEqual(Object.keys(parsed).sort(), ['event', 'latencyMs', 'listings', 'marketcheck', 'provider', 'status', 'user']);
+  assert.equal((parsed as { marketcheck?: string }).marketcheck, 'search_active_cars');
+  assert.equal((parsed as { listings?: number }).listings, 1);
   assert.equal(parsed.event, 'consumer_ask');
   assert.equal(parsed.provider, 'parser');
   assert.equal(parsed.status, 200);

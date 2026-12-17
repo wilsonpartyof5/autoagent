@@ -249,8 +249,8 @@ export async function searchResolvedInventory(input: {
   if (canonicalFilters.year) searchFilters.year = canonicalFilters.year;
   if (canonicalFilters.minYear) searchFilters.minYear = canonicalFilters.minYear;
   if (canonicalFilters.maxYear) searchFilters.maxYear = canonicalFilters.maxYear;
-  if (canonicalFilters.minPrice) searchFilters.minPrice = canonicalFilters.minPrice;
-  if (canonicalFilters.maxPrice) searchFilters.maxPrice = canonicalFilters.maxPrice;
+  if (canonicalFilters.minPrice != null) searchFilters.minPrice = canonicalFilters.minPrice;
+  if (canonicalFilters.maxPrice != null) searchFilters.maxPrice = canonicalFilters.maxPrice;
   if (canonicalFilters.maxMiles) searchFilters.maxMiles = canonicalFilters.maxMiles;
   if (canonicalFilters.condition) searchFilters.condition = canonicalFilters.condition;
   if (canonicalFilters.bodyType) searchFilters.bodyType = canonicalFilters.bodyType;
