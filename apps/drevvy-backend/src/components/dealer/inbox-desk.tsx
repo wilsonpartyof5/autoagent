@@ -1,12 +1,13 @@
 'use client';
 
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 
 import { useGlassTheme } from '@/components/glass/glass-theme';
 import { shopperDeskLabel } from '@/lib/dealer/demo-org';
 import {
+  deskFilterHref,
   deskStateAfterStageChange,
   deskThreadRows,
   filterAfterThreadOpen,
@@ -16,7 +17,6 @@ import {
   nextInboxSelection,
   overlayOpenThread,
   readConversationDetail,
-  readDeskFilter,
   threadHref,
   visibleConversationId,
 } from '@/lib/dealer/inbox-selection';
@@ -47,6 +47,7 @@ export function InboxDesk({
   initialFilter?: string | null;
 }) {
   const router = useRouter();
+  const pathname = usePathname();
   const { rooftopId } = useGlassTheme();
   const opened = initialConversation ?? previewConversation;
   const [items, setItems] = useState(initialItems);
@@ -95,9 +96,13 @@ export function InboxDesk({
     };
   }, []);
 
+  const openedForFilter = useRef(opened);
+  openedForFilter.current = opened;
+
   useEffect(() => {
-    const requested = readDeskFilter(initialFilter);
-    if (requested) setFilter(requested);
+    const tab = filterAfterThreadOpen(initialFilter, openedForFilter.current);
+    if (deskRef.current.filter !== tab) setHeldThreadId(null);
+    setFilter(tab);
   }, [initialFilter]);
 
   useEffect(() => {
@@ -217,6 +222,14 @@ export function InboxDesk({
                   if (value === filter) return;
                   setFilter(value);
                   setHeldThreadId(null);
+                  router.replace(
+                    deskFilterHref({
+                      pathname,
+                      search: window.location.search,
+                      filter: value,
+                    }),
+                    { scroll: false }
+                  );
                 }}
               >
                 {filterLabel(value)} {count}
