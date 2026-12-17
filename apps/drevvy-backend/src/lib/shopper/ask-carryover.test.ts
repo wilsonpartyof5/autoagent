@@ -55,7 +55,7 @@ function vehicle(patch: Partial<LiveVehicle> = {}): LiveVehicle {
 type Turn = {
   message: string;
   /** Null means this turn must not call MarketCheck. */
-  wire: Record<string, string | number> | null;
+  wire: Record<string, string | number | boolean> | null;
   previousFilters?: Record<string, string | number>;
   reply?: RegExp;
   replyExcludes?: string[];
@@ -65,13 +65,13 @@ const CONVERSATIONS: Turn[][] = [
   [
     {
       message: 'Ford Explorers under $50k for 2024',
-      wire: { radius: 25, make: 'Ford', model: 'Explorer', year_range: '2024-2024', price_range: '0-50000' },
+      wire: { radius: 25, make: 'Ford', model: 'Explorer', year_range: '2024-2024', price_range: '1-50000' },
     },
     {
       message: 'Oh, actually, give me the white ones',
       wire: {
         radius: 25, make: 'Ford', model: 'Explorer', year_range: '2024-2024',
-        price_range: '0-50000', base_ext_color: 'White',
+        price_range: '1-50000', base_ext_color: 'White',
       },
     },
   ],
@@ -82,7 +82,7 @@ const CONVERSATIONS: Turn[][] = [
     },
     {
       message: 'under $40k',
-      wire: { radius: 25, make: 'Ford', model: 'Explorer', year_range: '2020-2024', price_range: '0-40000' },
+      wire: { radius: 25, make: 'Ford', model: 'Explorer', year_range: '2020-2024', price_range: '1-40000' },
     },
   ],
   [
@@ -108,11 +108,11 @@ const CONVERSATIONS: Turn[][] = [
   [
     {
       message: 'Ford Explorers under $50k',
-      wire: { radius: 25, make: 'Ford', model: 'Explorer', price_range: '0-50000' },
+      wire: { radius: 25, make: 'Ford', model: 'Explorer', price_range: '1-50000' },
     },
     {
       message: 'actually make it a Toyota',
-      wire: { radius: 25, make: 'Toyota', price_range: '0-50000' },
+      wire: { radius: 25, make: 'Toyota', price_range: '1-50000' },
     },
   ],
   [
@@ -166,7 +166,7 @@ const CONVERSATIONS: Turn[][] = [
     },
     {
       message: 'used ones',
-      wire: { radius: 25, car_type: 'used', make: 'Honda', model: 'Civic' },
+      wire: { radius: 25, car_type: 'used', exclude_certified: true, make: 'Honda', model: 'Civic' },
     },
   ],
   [
@@ -212,12 +212,12 @@ const CONVERSATIONS: Turn[][] = [
   [
     {
       message: 'used hybrid RAV4',
-      wire: { radius: 25, car_type: 'used', make: 'Toyota', model: 'RAV4', powertrain_type: 'HEV' },
+      wire: { radius: 25, car_type: 'used', exclude_certified: true, make: 'Toyota', model: 'RAV4', powertrain_type: 'HEV' },
     },
     {
       message: 'under 30,000 miles',
       wire: {
-        radius: 25, car_type: 'used', make: 'Toyota', model: 'RAV4',
+        radius: 25, car_type: 'used', exclude_certified: true, make: 'Toyota', model: 'RAV4',
         powertrain_type: 'HEV', miles_range: '0-30000',
       },
     },
@@ -258,11 +258,11 @@ const CONVERSATIONS: Turn[][] = [
   [
     {
       message: 'SUVs under $40k',
-      wire: { radius: 25, body_type: 'SUV', price_range: '0-40000' },
+      wire: { radius: 25, body_type: 'SUV', price_range: '1-40000' },
     },
     {
       message: '8-passenger',
-      wire: { radius: 25, body_type: 'SUV', price_range: '0-40000', seating_capacity: 8 },
+      wire: { radius: 25, body_type: 'SUV', price_range: '1-40000', seating_capacity: 8 },
     },
   ],
   [
@@ -444,10 +444,10 @@ async function runConversation(turns: Turn[], mode: 'down' | 'mock', liveResolve
   return { calls, lines, bodies };
 }
 
-function appliedFilters(lines: string[]): Array<Record<string, string | number>> {
+function appliedFilters(lines: string[]): Array<Record<string, string | number | boolean>> {
   return lines.flatMap((line) => {
     try {
-      const parsed = JSON.parse(line) as { event?: string; filters?: Record<string, string | number> };
+      const parsed = JSON.parse(line) as { event?: string; filters?: Record<string, string | number | boolean> };
       if (parsed.event !== 'ask_filters_applied' || !parsed.filters) return [];
       return [parsed.filters];
     } catch {

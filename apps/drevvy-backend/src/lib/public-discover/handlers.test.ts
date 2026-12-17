@@ -13,6 +13,20 @@ const PRODUCTION_ENV: NodeJS.ProcessEnv = { NODE_ENV: 'production', VERCEL_ENV: 
 
 const VIN = '4T1B11HK5JU123456';
 
+function crv(index: number, patch: Partial<LiveVehicle>): LiveVehicle {
+  const base = vehicle();
+  return {
+    ...base,
+    id: `crv-${index}`,
+    vin: `5J6RM4H30FL0516${String(index).padStart(2, '0')}`,
+    make: 'Honda',
+    model: 'CR-V',
+    condition: 'used',
+    price: 24000,
+    ...patch,
+  };
+}
+
 function vehicle(): LiveVehicle {
   return {
     id: 'listing-live-1',
@@ -142,6 +156,12 @@ test('see all drops a card outside the price floor and ceiling', async () => {
   const data = body.data as { listings: Array<{ id: string; price: number }> };
   assert.deepEqual(data.listings.map((listing) => listing.id), ['inside']);
   assert.equal(data.listings[0]?.price, 24100);
+  assert.equal(marketCheckFilterArgs({
+    latitude: 35.2271,
+    longitude: -80.8431,
+    radiusMiles: 25,
+    filters: { minPrice: 24000, maxPrice: 24500 },
+  }).price_range, '24000-24500');
 });
 
 test('search ranks a photo-less car behind a photo at the same distance', async () => {
@@ -275,6 +295,8 @@ test('see-all uses the same MarketCheck args as Ask and one search call', async 
   assert.equal(sent.seating_capacity, 7);
   assert.equal(typeof sent.seating_capacity, 'number');
   assert.equal(sent.car_type, 'certified');
+  assert.equal(sent.exclude_certified, undefined);
+  assert.equal(sent.price_range, '1-40000');
   assert.equal(sent.radius, 40);
   const planned = discoverSearchPlan({
     filters: {
@@ -319,6 +341,82 @@ test('a 288-car search titles the capped page honestly', async () => {
   assert.equal(pagination.total_pages, 10);
   assert.equal(pagination.has_next_page, true);
   assert.equal(pagination.title, 'Showing 100 of 288');
+});
+
+test('used Honda CR-V under 30000 keeps has_next_page when certified rows shrink page 1', async () => {
+  const calls: Array<{ filters?: LiveSearchFilters; rows?: number; start?: number }> = [];
+  const vehicles = [
+    ...Array.from({ length: 7 }, (_, index) => crv(index, { condition: 'certified', price: 25000 })),
+    ...Array.from({ length: 3 }, (_, index) => crv(index + 7, { condition: 'used', price: 24000 })),
+  ];
+  const response = await handleDiscoverSearch(
+    searchRequest({
+      latitude: 35.2271,
+      longitude: -80.8431,
+      page: 1,
+      page_size: 10,
+      filters: { make: 'Honda', model: 'CR-V', condition: 'used', maxPrice: 30000 },
+    }),
+    {
+      rateLimitStore: new MemoryRateLimitStore(),
+      search: async (params) => {
+        calls.push({ filters: params.filters, rows: params.rows, start: params.start });
+        return { ...searchResult(), vehicles, numFound: 426, returned: 10, rows: 10 };
+      },
+    },
+  );
+  const { status, body } = await readJson(response);
+  assert.equal(status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.rows, 10);
+  assert.equal(calls[0]?.start, 0);
+  const sent = marketCheckFilterArgs({
+    latitude: 35.2271,
+    longitude: -80.8431,
+    radiusMiles: 25,
+    filters: calls[0]?.filters,
+  });
+  assert.equal(sent.make, 'Honda');
+  assert.equal(sent.model, 'CR-V');
+  assert.equal(sent.car_type, 'used');
+  assert.equal(sent.exclude_certified, true);
+  assert.equal(sent.price_range, '1-30000');
+  const data = body.data as {
+    listings: Array<{ id: string; inventory_type: string; price: number }>;
+    pagination: { total: number; total_pages: number; has_next_page: boolean };
+  };
+  assert.deepEqual(data.listings.map((listing) => listing.id), ['crv-7', 'crv-8', 'crv-9']);
+  assert.equal(data.listings.every((listing) => listing.inventory_type === 'used' && listing.price <= 30000), true);
+  assert.equal(data.pagination.total, 426);
+  assert.equal(data.pagination.total_pages, 10);
+  assert.equal(data.pagination.has_next_page, true);
+});
+
+test('a full page of in-budget used rows is returned from the one search', async () => {
+  let calls = 0;
+  const vehicles = Array.from({ length: 10 }, (_, index) => crv(index, { condition: 'used', price: 22000 + index }));
+  const response = await handleDiscoverSearch(
+    searchRequest({
+      latitude: 35.2271,
+      longitude: -80.8431,
+      page: 1,
+      page_size: 10,
+      filters: { make: 'Honda', model: 'CR-V', condition: 'used', maxPrice: 30000 },
+    }),
+    {
+      rateLimitStore: new MemoryRateLimitStore(),
+      search: async () => {
+        calls += 1;
+        return { ...searchResult(), vehicles, numFound: 426, returned: 10, rows: 10 };
+      },
+    },
+  );
+  const { status, body } = await readJson(response);
+  assert.equal(status, 200);
+  assert.equal(calls, 1);
+  const data = body.data as { listings: Array<{ id: string }>; pagination: { has_next_page: boolean } };
+  assert.equal(data.listings.length, 10);
+  assert.equal(data.pagination.has_next_page, true);
 });
 
 test('invalid see-all filters are 400 and do not call MarketCheck', async () => {

@@ -56,7 +56,7 @@ test('prod Ask filters send an integer seat count and still pass Discover', () =
   assert.equal(safe.seatingCapacity, undefined);
   const args = wire(safe);
   assert.equal(args.body_type, 'SUV');
-  assert.equal(args.price_range, '0-45000');
+  assert.equal(args.price_range, '1-45000');
   assert.equal(args.base_ext_color, 'White');
   assert.equal(args.seating_capacity, 7);
   assert.equal(typeof args.seating_capacity, 'number');
@@ -148,7 +148,7 @@ test('seat phrasings become the minimum MarketCheck integer', () => {
   const droppedArgs = wire(dropped);
   assert.equal(droppedArgs.seating_capacity, undefined);
   assert.equal(droppedArgs.body_type, 'SUV');
-  assert.equal(droppedArgs.price_range, '0-45000');
+  assert.equal(droppedArgs.price_range, '1-45000');
   assert.equal(droppedArgs.base_ext_color, 'White');
   assert.equal(wire(filtersForAskSearch({
     ...PROD_FILTERS,
@@ -231,7 +231,7 @@ test('the prod seat filter is one MarketCheck search', async () => {
     assert.equal(body.params.arguments.seating_capacity, 7);
     assert.equal(typeof body.params.arguments.seating_capacity, 'number');
     assert.equal(body.params.arguments.body_type, 'SUV');
-    assert.equal(body.params.arguments.price_range, '0-45000');
+    assert.equal(body.params.arguments.price_range, '1-45000');
     assert.equal(body.params.arguments.base_ext_color, 'White');
     assert.equal(calls[0]?.includes('7,8'), false);
   } finally {

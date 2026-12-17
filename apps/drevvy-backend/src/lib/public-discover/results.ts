@@ -22,12 +22,13 @@ export function discoverResultWindow(input: {
   pageSize: number;
 }): DiscoverResultWindow {
   const foundCount = input.found > 0 ? input.found : input.returned;
-  const reachable = Math.min(foundCount, DISCOVER_SEARCH_MAX_PAGE * input.pageSize);
-  const totalPages = Math.max(1, Math.ceil(reachable / input.pageSize) || 1);
-  const hasNextPage = foundCount > 0
-    && input.page < totalPages
-    && input.returned >= input.pageSize
-    && input.page * input.pageSize < foundCount;
+  const pageSize = input.pageSize > 0 ? input.pageSize : 1;
+  const reachable = Math.min(foundCount, DISCOVER_SEARCH_MAX_PAGE * pageSize);
+  const totalPages = Math.max(1, Math.ceil(reachable / pageSize) || 1);
+  // Another page exists when this page is below totalPages. totalPages comes
+  // from the search total and the page cap (start + rows still inside that
+  // window). Rows dropped after the fetch must not hide the next page.
+  const hasNextPage = input.page < totalPages;
   return {
     total: foundCount,
     totalPages,
