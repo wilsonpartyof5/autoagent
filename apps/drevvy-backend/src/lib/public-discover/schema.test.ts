@@ -50,8 +50,20 @@ test('unknown fields, oversize pages, and bad filters are typed 400s', () => {
     () => parseDiscoverSearchBody({ latitude: 35, longitude: -80, page_size: 21 }),
     (error: unknown) => error instanceof DiscoverApiError && error.code === 'INVALID_PAGINATION',
   );
+  assert.equal(
+    parseDiscoverSearchBody({ latitude: 35, longitude: -80, radius_miles: 1 }).radius_miles,
+    1,
+  );
+  assert.equal(
+    parseDiscoverSearchBody({ latitude: 35, longitude: -80, radius_miles: 100 }).radius_miles,
+    100,
+  );
   assert.throws(
-    () => parseDiscoverSearchBody({ latitude: 35, longitude: -80, radius_miles: 51 }),
+    () => parseDiscoverSearchBody({ latitude: 35, longitude: -80, radius_miles: 0 }),
+    (error: unknown) => error instanceof DiscoverApiError && error.code === 'INVALID_LOCATION',
+  );
+  assert.throws(
+    () => parseDiscoverSearchBody({ latitude: 35, longitude: -80, radius_miles: 101 }),
     (error: unknown) => error instanceof DiscoverApiError && error.code === 'INVALID_LOCATION',
   );
   assert.throws(
@@ -74,6 +86,60 @@ test('unknown fields, oversize pages, and bad filters are typed 400s', () => {
     }),
     (error: unknown) => error instanceof DiscoverApiError && error.code === 'INVALID_FILTERS',
   );
+});
+
+test('Ask see-all filters pass, and values outside the Ask allowlists are 400', () => {
+  const ok = parseDiscoverSearchBody({
+    latitude: 35.2271,
+    longitude: -80.8431,
+    radius_miles: 40,
+    filters: {
+      make: 'Honda,Toyota',
+      model: 'CR-V,RAV4',
+      maxPrice: 40000,
+      bodyType: 'Minivan',
+      condition: 'certified',
+      exteriorColor: 'Blue',
+      drivetrain: 'AWD',
+      seatingCapacity: 8,
+      thirdRow: 1,
+      radiusMiles: 40,
+      powertrainType: 'HEV',
+      fuelType: 'Diesel',
+      location: 'Fort Mill, SC',
+    },
+  });
+  assert.equal(ok.filters.make, 'Honda,Toyota');
+  assert.equal(ok.filters.model, 'CR-V,RAV4');
+  assert.equal(ok.filters.maxPrice, 40000);
+  assert.equal(ok.filters.bodyType, 'Minivan');
+  assert.equal(ok.filters.condition, 'certified');
+  assert.equal(ok.filters.exteriorColor, 'Blue');
+  assert.equal(ok.filters.drivetrain, 'AWD');
+  assert.equal(ok.filters.powertrainType, 'HEV');
+  assert.equal(ok.filters.radiusMiles, 40);
+
+  const rejected: unknown[] = [
+    { make: 'Honda,NotARealMake' },
+    { drivetrain: '2WD' },
+    { seatingCapacity: 16 },
+    { seatingCapacity: 0 },
+    { radiusMiles: 0 },
+    { radiusMiles: 101 },
+    { exteriorColor: 'red!' },
+    { powertrainType: 'hybrid' },
+    { fuelType: 'Gas' },
+    { thirdRow: false },
+    { bodyType: 'Truck' },
+    { dealerId: 'secret' },
+  ];
+  for (const filters of rejected) {
+    assert.throws(
+      () => parseDiscoverSearchBody({ latitude: 35, longitude: -80, filters }),
+      (error: unknown) => error instanceof DiscoverApiError && error.code === 'INVALID_FILTERS' && error.status === 400,
+      JSON.stringify(filters),
+    );
+  }
 });
 
 test('listing ids must be 4-64 url-safe characters', () => {

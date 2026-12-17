@@ -31,6 +31,7 @@ class DiscoverShopController extends ChangeNotifier {
   bool hasNextPage = false;
   bool loadingMore = false;
   String queryText = '';
+  String? resultTitle;
 
   int _page = 1;
   int _generation = 0;
@@ -94,6 +95,7 @@ class DiscoverShopController extends ChangeNotifier {
       listings = const [];
       errorMessage = null;
       hasNextPage = false;
+      resultTitle = null;
     } else {
       loadingMore = true;
     }
@@ -111,6 +113,7 @@ class DiscoverShopController extends ChangeNotifier {
           ? List<Listing>.unmodifiable(result.listings)
           : List<Listing>.unmodifiable([...listings, ...result.listings]);
       hasNextPage = result.hasNextPage;
+      if (result.title != null) resultTitle = result.title;
       errorMessage = null;
       phase = listings.isEmpty
           ? DiscoverShopPhase.empty

@@ -18,6 +18,12 @@ class DiscoverFilters {
     this.condition,
     this.bodyType,
     this.radiusMiles = 25,
+    this.exteriorColor,
+    this.drivetrain,
+    this.powertrainType,
+    this.fuelType,
+    this.seatingCapacity,
+    this.thirdRow = false,
   });
 
   static const bodyTypes = <String>[
@@ -35,6 +41,22 @@ class DiscoverFilters {
 
   static const conditions = <String>['new', 'used', 'certified'];
 
+  static const drivetrains = <String>['AWD', '4WD', 'FWD', 'RWD'];
+
+  static const powertrains = <String>[
+    'BEV',
+    'HEV',
+    'PHEV',
+    'MHEV',
+    'FCEV',
+    'EREV',
+    'Combustion',
+  ];
+
+  static const fuels = <String>['Diesel'];
+
+  static final colorPattern = RegExp(r"^[A-Za-z0-9][A-Za-z0-9 .,'-]{0,79}$");
+
   final String? make;
   final String? model;
   final String? trim;
@@ -46,6 +68,12 @@ class DiscoverFilters {
   final String? condition;
   final String? bodyType;
   final int radiusMiles;
+  final String? exteriorColor;
+  final String? drivetrain;
+  final String? powertrainType;
+  final String? fuelType;
+  final int? seatingCapacity;
+  final bool thirdRow;
 
   DiscoverFilters copyWith({
     String? make,
@@ -59,6 +87,12 @@ class DiscoverFilters {
     String? condition,
     String? bodyType,
     int? radiusMiles,
+    String? exteriorColor,
+    String? drivetrain,
+    String? powertrainType,
+    String? fuelType,
+    int? seatingCapacity,
+    bool? thirdRow,
     bool clearModel = false,
     bool clearTrim = false,
     bool clearMake = false,
@@ -75,6 +109,12 @@ class DiscoverFilters {
       condition: condition ?? this.condition,
       bodyType: bodyType ?? this.bodyType,
       radiusMiles: radiusMiles ?? this.radiusMiles,
+      exteriorColor: exteriorColor ?? this.exteriorColor,
+      drivetrain: drivetrain ?? this.drivetrain,
+      powertrainType: powertrainType ?? this.powertrainType,
+      fuelType: fuelType ?? this.fuelType,
+      seatingCapacity: seatingCapacity ?? this.seatingCapacity,
+      thirdRow: thirdRow ?? this.thirdRow,
     );
   }
 
@@ -101,6 +141,12 @@ class DiscoverFilters {
       condition: parsed.condition ?? condition,
       bodyType: parsed.bodyType ?? bodyType,
       radiusMiles: radiusMiles,
+      exteriorColor: exteriorColor,
+      drivetrain: drivetrain,
+      powertrainType: powertrainType,
+      fuelType: fuelType,
+      seatingCapacity: seatingCapacity,
+      thirdRow: thirdRow,
     );
   }
 
@@ -127,14 +173,61 @@ class DiscoverFilters {
       milesMax: filters.milesMax,
       condition: conditions.contains(condition) ? condition : null,
       bodyType: bodyTypes.contains(body) ? body : null,
-      radiusMiles: radius == null ? 25 : radius.clamp(5, 50),
+      radiusMiles: radius == null ? 25 : radius.clamp(1, 100).toInt(),
+    );
+  }
+
+  /// Ask `filters` replace Shop filters. Values outside the Ask allowlists
+  /// are left off so the next search is that Ask, not the previous one.
+  factory DiscoverFilters.fromAskFilters(Map<String, dynamic> raw) {
+    String? text(Object? value) {
+      if (value is! String) return null;
+      final trimmed = value.trim();
+      return trimmed.isEmpty ? null : trimmed;
+    }
+
+    int? whole(Object? value) {
+      if (value is int) return value;
+      if (value is num && value.isFinite && value == value.roundToDouble()) {
+        return value.toInt();
+      }
+      return null;
+    }
+
+    String? oneOf(String? value, List<String> options) {
+      if (value == null) return null;
+      return options.contains(value) ? value : null;
+    }
+
+    final color = text(raw['exteriorColor']);
+    final seats = whole(raw['seatingCapacity']);
+    final radius = whole(raw['radiusMiles']);
+    final third = raw['thirdRow'];
+    return DiscoverFilters(
+      make: text(raw['make']),
+      model: text(raw['model']),
+      trim: text(raw['trim']),
+      yearMin: whole(raw['minYear'] ?? raw['year_min']),
+      yearMax: whole(raw['maxYear'] ?? raw['year_max']),
+      priceMin: whole(raw['minPrice'] ?? raw['price_min']),
+      priceMax: whole(raw['maxPrice'] ?? raw['price_max']),
+      milesMax: whole(raw['maxMiles'] ?? raw['miles_max']),
+      condition: oneOf(text(raw['condition'])?.toLowerCase(), conditions),
+      bodyType: oneOf(text(raw['bodyType'] ?? raw['body_type']), bodyTypes),
+      radiusMiles: radius == null ? 25 : radius.clamp(1, 100).toInt(),
+      exteriorColor: color != null && colorPattern.hasMatch(color) ? color : null,
+      drivetrain: oneOf(text(raw['drivetrain']), drivetrains),
+      powertrainType: oneOf(text(raw['powertrainType']), powertrains),
+      fuelType: oneOf(text(raw['fuelType']), fuels),
+      seatingCapacity: seats != null && seats >= 1 && seats <= 15 ? seats : null,
+      thirdRow: third == true || third == 1,
     );
   }
 
   String? validate({DateTime? now}) {
     final yearCap = (now ?? DateTime.now()).year + 1;
-    if (radiusMiles < 5 || radiusMiles > 50) {
-      return 'Radius must be between 5 and 50 miles.';
+    if (radiusMiles < 1 || radiusMiles > 100) {
+      return 'Radius must be between 1 and 100 miles.';
     }
     String? range(String label, int? value, int min, int max) {
       if (value == null) return null;
@@ -166,9 +259,34 @@ class DiscoverFilters {
     if (bodyType != null && !bodyTypes.contains(bodyType)) {
       return 'That body type is not supported.';
     }
-    for (final name in [make, model, trim]) {
-      if (name != null && name.trim().length > 40) {
-        return 'Make, model, and trim must be 40 characters or fewer.';
+    if (drivetrain != null && !drivetrains.contains(drivetrain)) {
+      return 'That drivetrain is not supported.';
+    }
+    if (powertrainType != null && !powertrains.contains(powertrainType)) {
+      return 'That powertrain is not supported.';
+    }
+    if (fuelType != null && !fuels.contains(fuelType)) {
+      return 'That fuel is not supported.';
+    }
+    if (exteriorColor != null && !colorPattern.hasMatch(exteriorColor!.trim())) {
+      return 'That color is not supported.';
+    }
+    if (seatingCapacity != null && (seatingCapacity! < 1 || seatingCapacity! > 15)) {
+      return 'Seats must be between 1 and 15.';
+    }
+    final names = <(String?, int)>[
+      (make, 40),
+      (model, 60),
+      (trim, 40),
+    ];
+    for (final (name, partMax) in names) {
+      if (name == null) continue;
+      final trimmed = name.trim();
+      final parts = trimmed.split(',');
+      final tooLong = trimmed.length > 80 ||
+          parts.any((part) => part.trim().length > partMax);
+      if (tooLong) {
+        return 'Make, model, and trim must be $partMax characters or fewer.';
       }
     }
     return null;
@@ -192,6 +310,14 @@ class DiscoverFilters {
     if (milesMax != null) filters['miles_max'] = milesMax!;
     putString('condition', condition);
     putString('body_type', bodyType);
+    putString('exteriorColor', exteriorColor);
+    putString('drivetrain', drivetrain);
+    putString('powertrainType', powertrainType);
+    putString('fuelType', fuelType);
+    if (seatingCapacity != null && !thirdRow) {
+      filters['seatingCapacity'] = seatingCapacity!;
+    }
+    if (thirdRow) filters['thirdRow'] = 1;
     return filters;
   }
 }

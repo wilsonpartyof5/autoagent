@@ -127,6 +127,8 @@ class ChatMessage extends Equatable {
     this.timestamp,
     this.memoryItemIds = const [],
     this.canRetry = false,
+    this.searchFilters,
+    this.resultTotal,
   });
 
   final String id;
@@ -142,6 +144,12 @@ class ChatMessage extends Equatable {
 
   /// An error bubble the shopper can retry (network, timeout, busy server).
   final bool canRetry;
+
+  /// Ask `filters` for See all. Shop replaces its filters with this map.
+  final Map<String, dynamic>? searchFilters;
+
+  /// Ask `total`. The See all label uses this count.
+  final int? resultTotal;
 
   bool get isUser => role == MessageRole.user;
   bool get isAgent => role == MessageRole.agent;

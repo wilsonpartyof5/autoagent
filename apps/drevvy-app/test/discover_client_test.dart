@@ -55,6 +55,7 @@ void main() {
                 'page_size': 10,
                 'total': 1,
                 'has_next_page': false,
+                'title': '1 car',
               },
             },
           }),
@@ -83,6 +84,7 @@ void main() {
     expect(body['filters'], {'make': 'Honda'});
     expect(page.listings, hasLength(1));
     expect(page.listings.single.id, 'live_civic');
+    expect(page.title, '1 car');
     expect(page.listings.single.vin, isNot(endsWith('123456')));
   });
 

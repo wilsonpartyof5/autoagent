@@ -34,8 +34,12 @@ class _DiscoverFilterSheetState extends State<DiscoverFilterSheet> {
   late final TextEditingController _miles;
   late final TextEditingController _yearMin;
   late final TextEditingController _yearMax;
+  late final TextEditingController _color;
   String? _condition;
   String? _body;
+  String? _drivetrain;
+  String? _powertrain;
+  String? _fuel;
   late int _radius;
   String? _error;
 
@@ -50,8 +54,12 @@ class _DiscoverFilterSheetState extends State<DiscoverFilterSheet> {
     _miles = TextEditingController(text: initial.milesMax?.toString() ?? '');
     _yearMin = TextEditingController(text: initial.yearMin?.toString() ?? '');
     _yearMax = TextEditingController(text: initial.yearMax?.toString() ?? '');
+    _color = TextEditingController(text: initial.exteriorColor ?? '');
     _condition = initial.condition;
     _body = initial.bodyType;
+    _drivetrain = initial.drivetrain;
+    _powertrain = initial.powertrainType;
+    _fuel = initial.fuelType;
     _radius = initial.radiusMiles;
   }
 
@@ -64,6 +72,7 @@ class _DiscoverFilterSheetState extends State<DiscoverFilterSheet> {
     _miles.dispose();
     _yearMin.dispose();
     _yearMax.dispose();
+    _color.dispose();
     super.dispose();
   }
 
@@ -89,9 +98,11 @@ class _DiscoverFilterSheetState extends State<DiscoverFilterSheet> {
       setState(() {});
       return;
     }
+    final kept = widget.initial;
     final filters = DiscoverFilters(
       make: _blank(_make.text),
       model: _blank(_model.text),
+      trim: kept.trim,
       priceMin: priceMin,
       priceMax: priceMax,
       milesMax: miles,
@@ -100,6 +111,12 @@ class _DiscoverFilterSheetState extends State<DiscoverFilterSheet> {
       condition: _condition,
       bodyType: _body,
       radiusMiles: _radius,
+      exteriorColor: _blank(_color.text),
+      drivetrain: _drivetrain,
+      powertrainType: _powertrain,
+      fuelType: _fuel,
+      seatingCapacity: kept.seatingCapacity,
+      thirdRow: kept.thirdRow,
     );
     final problem = filters.validate();
     if (problem != null) {
@@ -170,6 +187,43 @@ class _DiscoverFilterSheetState extends State<DiscoverFilterSheet> {
                   ],
                   onChanged: (value) => setState(() => _condition = value),
                 ),
+                TextField(
+                  controller: _color,
+                  decoration: const InputDecoration(labelText: 'Color'),
+                ),
+                DropdownButton<String?>(
+                  value: _drivetrain,
+                  hint: const Text('Drivetrain'),
+                  isExpanded: true,
+                  items: [
+                    const DropdownMenuItem<String?>(value: null, child: Text('Any drivetrain')),
+                    for (final drive in DiscoverFilters.drivetrains)
+                      DropdownMenuItem(value: drive, child: Text(drive)),
+                  ],
+                  onChanged: (value) => setState(() => _drivetrain = value),
+                ),
+                DropdownButton<String?>(
+                  value: _powertrain,
+                  hint: const Text('Powertrain'),
+                  isExpanded: true,
+                  items: [
+                    const DropdownMenuItem<String?>(value: null, child: Text('Any powertrain')),
+                    for (final power in DiscoverFilters.powertrains)
+                      DropdownMenuItem(value: power, child: Text(power)),
+                  ],
+                  onChanged: (value) => setState(() => _powertrain = value),
+                ),
+                DropdownButton<String?>(
+                  value: _fuel,
+                  hint: const Text('Fuel'),
+                  isExpanded: true,
+                  items: [
+                    const DropdownMenuItem<String?>(value: null, child: Text('Any fuel')),
+                    for (final fuel in DiscoverFilters.fuels)
+                      DropdownMenuItem(value: fuel, child: Text(fuel)),
+                  ],
+                  onChanged: (value) => setState(() => _fuel = value),
+                ),
                 DropdownButton<String?>(
                   value: _body,
                   hint: const Text('Body'),
@@ -186,7 +240,7 @@ class _DiscoverFilterSheetState extends State<DiscoverFilterSheet> {
                 Wrap(
                   spacing: 8,
                   children: [
-                    for (final miles in const [10, 25, 50])
+                    for (final miles in const [10, 25, 50, 100])
                       ChoiceChip(
                         label: Text('$miles mi'),
                         selected: _radius == miles,

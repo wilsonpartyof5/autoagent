@@ -339,6 +339,15 @@ class _ShopScreenState extends State<ShopScreen> {
     unawaited(_awaitAnswer(pending, account, revision));
   }
 
+  void _seeAllFromAsk(ChatMessage message) {
+    final filters = message.searchFilters;
+    final discover = _discover;
+    if (_liveDiscover && discover != null && filters != null) {
+      discover.setFilters(DiscoverFilters.fromAskFilters(filters));
+    }
+    _search('', source: 'ask_see_all');
+  }
+
   Future<void> _search(
     String query, {
     SearchFilters? filters,
@@ -634,6 +643,7 @@ class _ShopScreenState extends State<ShopScreen> {
         thread: _thread!,
         isLoading: _isLoading,
         onShopTap: (query) => _search(query, source: 'ask_handoff'),
+        onSeeAll: _seeAllFromAsk,
         onRetry: _retryAsk,
         onListingTap: (listing) => context.push('/vdp/${listing.id}'),
         memoryItems: _searchProfile?.personalize == true

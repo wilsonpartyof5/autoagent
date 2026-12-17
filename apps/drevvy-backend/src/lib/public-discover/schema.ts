@@ -1,6 +1,19 @@
 import { z } from 'zod';
 
 import {
+  ASK_DRIVETRAINS,
+  ASK_FILTER_TEXT,
+  ASK_FUELS,
+  ASK_POWERTRAINS,
+  ASK_RADIUS_MAX,
+  ASK_RADIUS_MIN,
+  ASK_SEAT_MAX,
+  ASK_SEAT_MIN,
+} from '@/lib/shopper/ask-filter-bounds';
+import { catalogMakeName, isCatalogModelName, splitSearchValues } from '@/lib/query/vehicle-lexicon';
+import { toMapboxPlace } from '@/lib/query/parse-inventory-query';
+
+import {
   DISCOVER_BODY_TYPES,
   DISCOVER_SEARCH_DEFAULT_PAGE_SIZE,
   DISCOVER_SEARCH_DEFAULT_RADIUS_MILES,
@@ -18,41 +31,142 @@ const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 .'-]{0,59}$/;
 const optionalName = (max: number) =>
   z.string().trim().min(1).max(max).regex(NAME_PATTERN).optional();
 
+const yearNumber = z.number().int().min(1990).max(MAX_YEAR).optional();
+const priceNumber = z.number().int().min(0).max(500_000).optional();
+
+/**
+ * A single name keeps the Discover pattern. A comma list is the same
+ * catalog check Ask uses before it searches "Honda,Toyota" in one call.
+ */
+function searchName(kind: 'make' | 'model', max: number) {
+  return z.string().trim().min(1).max(80).superRefine((value, ctx) => {
+    const parts = splitSearchValues(value);
+    if (parts.length === 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Invalid' });
+      return;
+    }
+    if (parts.length === 1) {
+      const one = parts[0] ?? '';
+      if (one.length > max || !NAME_PATTERN.test(one)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Invalid' });
+      }
+      return;
+    }
+    const known = kind === 'make'
+      ? (part: string) => catalogMakeName(part) != null
+      : (part: string) => isCatalogModelName(part);
+    if (parts.some((part) => part.length > max || !known(part))) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Invalid' });
+    }
+  }).optional();
+}
+
+function disagree(left: unknown, right: unknown): boolean {
+  return left != null && right != null && left !== right;
+}
+
 export const discoverFiltersSchema = z
   .object({
-    make: optionalName(40),
-    model: optionalName(60),
+    make: searchName('make', 40),
+    model: searchName('model', 60),
     trim: optionalName(60),
-    year: z.number().int().min(1990).max(MAX_YEAR).optional(),
-    year_min: z.number().int().min(1990).max(MAX_YEAR).optional(),
-    year_max: z.number().int().min(1990).max(MAX_YEAR).optional(),
-    price_min: z.number().int().min(0).max(500_000).optional(),
-    price_max: z.number().int().min(0).max(500_000).optional(),
+    year: yearNumber,
+    year_min: yearNumber,
+    year_max: yearNumber,
+    minYear: yearNumber,
+    maxYear: yearNumber,
+    price_min: priceNumber,
+    price_max: priceNumber,
+    minPrice: priceNumber,
+    maxPrice: priceNumber,
     miles_max: z.number().int().min(0).max(400_000).optional(),
+    maxMiles: z.number().int().min(0).max(400_000).optional(),
     condition: z.enum(['new', 'used', 'certified']).optional(),
     body_type: z.enum(DISCOVER_BODY_TYPES).optional(),
+    bodyType: z.enum(DISCOVER_BODY_TYPES).optional(),
+    exteriorColor: z.string().trim().regex(ASK_FILTER_TEXT).optional(),
+    drivetrain: z.enum(ASK_DRIVETRAINS).optional(),
+    seatingCapacity: z.number().int().min(ASK_SEAT_MIN).max(ASK_SEAT_MAX).optional(),
+    thirdRow: z.union([z.literal(1), z.literal(true)]).optional(),
+    radiusMiles: z.number().int().min(ASK_RADIUS_MIN).max(ASK_RADIUS_MAX).optional(),
+    powertrainType: z.enum(ASK_POWERTRAINS).optional(),
+    fuelType: z.enum(ASK_FUELS).optional(),
+    location: z.string().trim().min(1).max(80).optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
-    if (value.year != null && (value.year_min != null || value.year_max != null)) {
+    const minYear = value.year_min ?? value.minYear;
+    const maxYear = value.year_max ?? value.maxYear;
+    if (value.year != null && (minYear != null || maxYear != null)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'year cannot be combined with year_min or year_max',
         path: ['year'],
       });
     }
-    if (value.year_min != null && value.year_max != null && value.year_min > value.year_max) {
+    if (disagree(value.year_min, value.minYear)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'year_min does not match minYear',
+        path: ['minYear'],
+      });
+    }
+    if (disagree(value.year_max, value.maxYear)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'year_max does not match maxYear',
+        path: ['maxYear'],
+      });
+    }
+    if (minYear != null && maxYear != null && minYear > maxYear) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'year_min must be <= year_max',
         path: ['year_min'],
       });
     }
-    if (value.price_min != null && value.price_max != null && value.price_min > value.price_max) {
+    const minPrice = value.price_min ?? value.minPrice;
+    const maxPrice = value.price_max ?? value.maxPrice;
+    if (disagree(value.price_min, value.minPrice)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'price_min does not match minPrice',
+        path: ['minPrice'],
+      });
+    }
+    if (disagree(value.price_max, value.maxPrice)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'price_max does not match maxPrice',
+        path: ['maxPrice'],
+      });
+    }
+    if (minPrice != null && maxPrice != null && minPrice > maxPrice) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'price_min must be <= price_max',
         path: ['price_min'],
+      });
+    }
+    if (disagree(value.miles_max, value.maxMiles)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'miles_max does not match maxMiles',
+        path: ['maxMiles'],
+      });
+    }
+    if (disagree(value.body_type, value.bodyType)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'body_type does not match bodyType',
+        path: ['bodyType'],
+      });
+    }
+    if (value.location != null && !toMapboxPlace(value.location)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'location is not a place',
+        path: ['location'],
       });
     }
   });

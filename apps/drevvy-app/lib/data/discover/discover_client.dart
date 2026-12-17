@@ -89,11 +89,13 @@ class DiscoverClient {
         : page;
     final hasNext = pagination is Map && pagination['has_next_page'] == true;
     final total = pagination is Map ? jsonInt(pagination['total']) : null;
+    final title = pagination is Map ? jsonString(pagination['title']) : null;
     return DiscoverPage(
       listings: listings,
       page: pageValue,
       hasNextPage: hasNext,
       total: total,
+      title: title,
     );
   }
 

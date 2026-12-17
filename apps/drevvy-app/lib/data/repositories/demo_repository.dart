@@ -2068,6 +2068,10 @@ class DemoRepository {
         text: result.reply,
         listings: result.listings.isEmpty ? null : result.listings,
         timestamp: DateTime.now(),
+        searchFilters: result.filters.isEmpty
+            ? null
+            : Map<String, dynamic>.from(result.filters),
+        resultTotal: result.total,
       );
     } on AskException catch (error) {
       if (generation != _accountGeneration || threadId != _chatThread.id) {
@@ -2166,6 +2170,8 @@ class DemoRepository {
       handoff: current.handoff,
       timestamp: DateTime.now(),
       memoryItemIds: memory.map((item) => item.id).toList(),
+      searchFilters: current.searchFilters,
+      resultTotal: current.resultTotal,
     );
     _chatThread = _chatThread.copyWith(messages: messages);
     return _chatThread;
