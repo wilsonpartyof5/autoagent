@@ -26,6 +26,7 @@ import type {
   InboxItem,
 } from '@/lib/dealer/types';
 import { ConversationPane } from './conversation-pane';
+import { ActivityStamp } from './local-stamp';
 import { filterLabel, PriceLine, SlaText, StageChip } from './stage-chip';
 
 const FILTERS: InboxFilter[] = ['needs_reply', 'in_chat', 'all'];
@@ -253,17 +254,14 @@ export function InboxDesk({
               >
                 <div className="av">{item.shopperFirstName.slice(0, 1)}</div>
                 <div style={{ flex: 1, minWidth: 0 }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      alignItems: 'center',
-                    }}
-                  >
-                    <b>
+                  <div className="thread-top">
+                    <b className="thread-label">
                       {shopperDeskLabel(item.shopperFirstName, item.shopperRef)}
                     </b>
+                    <ActivityStamp iso={item.lastMessageAt} timeZone={item.timeZone} />
+                  </div>
+                  <div className="thread-meta">
+                    <StageChip stage={item.stage} label={item.stageLabel} />
                     <SlaText sla={item.sla} />
                   </div>
                   <div className="mut">{item.vehicleTitle}</div>
@@ -287,7 +285,6 @@ export function InboxDesk({
                     priceDiffers={item.priceDiffers}
                   />
                 </div>
-                <StageChip stage={item.stage} label={item.stageLabel} />
               </Link>
             );
           })

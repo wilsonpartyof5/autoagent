@@ -603,6 +603,40 @@ html[data-drevvy-theme='light']:has(.glass-app) {
   color: #fff;
 }
 
+/* 80% white is 3.97:1 on #3563e0. 92% clears WCAG AA on both gradient stops. */
+.glass-app .bub.me .lab,
+.glass-app .bub.me .mut {
+  color: rgb(255 255 255 / 0.92);
+}
+
+.glass-app .thread-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.glass-app .thread-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.glass-app .thread-time {
+  flex: none;
+  white-space: nowrap;
+}
+
+.glass-app .thread-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-top: 6px;
+}
+
 .glass-app .bub.them {
   background: var(--soft);
   border: 1px solid var(--bd);

@@ -19,9 +19,9 @@ import {
   deriveConversationStage,
   MESSAGE_LIST_OPTIONS,
   selectInBatches,
+  shopperRefFromDealId,
 } from './live-store';
-import { isOpenStage, STAGE_LABEL } from './format';
-import { shopperFirstNameOnly } from './rooftop-match';
+import { isOpenStage, STAGE_LABEL, vehicleTitleFromSnapshot } from './format';
 import {
   DealerAuthError,
   dealerAuthErrorResponse,
@@ -35,10 +35,10 @@ const MESSAGE_ROW_LIMIT = 5000;
 const PREVIEW_LENGTH = 140;
 const DEAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export const GLOBAL_CONVERSATION_COLUMNS = 'deal_id, rooftop_id, shopper_first_name, opener, created_at, first_reply_at, stated_price_cents, dealer_marked_sold_at, otd_itemized_at, match_method';
+export const GLOBAL_CONVERSATION_COLUMNS = 'deal_id, rooftop_id, opener, created_at, first_reply_at, stated_price_cents, dealer_marked_sold_at, otd_itemized_at, match_method';
 export const GLOBAL_MESSAGE_COLUMNS = 'id, deal_id, author, body, sent_at';
 export const GLOBAL_DEALERSHIP_COLUMNS = 'id, name';
-export const GLOBAL_DEAL_COLUMNS = 'id, status';
+export const GLOBAL_DEAL_COLUMNS = 'id, status, vehicle_snapshot';
 export const GLOBAL_LIFECYCLE_COLUMNS = 'deal_id, end_state, bought';
 
 export type GlobalThreadMessage = {
@@ -51,7 +51,12 @@ export type GlobalThreadMessage = {
 export type GlobalThreadSummary = {
   dealId: string;
   dealershipName: string;
+  /** Always the anonymous desk label. Never a real shopper name. */
   shopperFirstName: string;
+  /** Opaque desk reference, the same shape as the dealer inbox. */
+  shopperRef: string;
+  /** Year, make, model, and trim from the deal snapshot. Null when none is stored. */
+  vehicleTitle: string | null;
   lastMessagePreview: string;
   lastMessageAt: string;
   stage: ConversationStage;
@@ -97,6 +102,7 @@ export type GlobalConversationSource = {
   endState: string | null;
   bought: boolean | null;
   matchMethod: string | null;
+  vehicleSnapshot: unknown;
   messages: GlobalMessageSource[];
 };
 
@@ -222,7 +228,9 @@ export function projectGlobalThread(source: GlobalConversationSource): GlobalThr
   return {
     dealId: source.dealId,
     dealershipName: dealershipName(source.dealershipName),
-    shopperFirstName: shopperFirstNameOnly(source.shopperFirstName) ?? 'Shopper',
+    shopperFirstName: 'A shopper',
+    shopperRef: shopperRefFromDealId(source.dealId),
+    vehicleTitle: vehicleTitleFromSnapshot(source.vehicleSnapshot),
     lastMessagePreview: preview(last?.body ?? source.opener ?? ''),
     lastMessageAt: last?.sentAt ?? source.createdAt,
     stage,
@@ -241,6 +249,8 @@ export function projectGlobalThreads(sources: readonly GlobalConversationSource[
         dealId: detail.dealId,
         dealershipName: detail.dealershipName,
         shopperFirstName: detail.shopperFirstName,
+        shopperRef: detail.shopperRef,
+        vehicleTitle: detail.vehicleTitle,
         lastMessagePreview: detail.lastMessagePreview,
         lastMessageAt: detail.lastMessageAt,
         stage: detail.stage,
@@ -261,11 +271,11 @@ export function toGlobalSources(input: {
   conversations: ConversationRow[];
   dealerships: Array<{ id: string; name: string | null }>;
   messages: MessageRow[];
-  deals: Array<{ id: string; status: string | null }>;
+  deals: Array<{ id: string; status: string | null; vehicle_snapshot?: unknown }>;
   lifecycle: Array<{ deal_id: string; end_state: string | null; bought: boolean | null }>;
 }): GlobalConversationSource[] {
   const names = new Map(input.dealerships.map((row) => [row.id, row.name]));
-  const deals = new Map(input.deals.map((row) => [row.id, row.status]));
+  const deals = new Map(input.deals.map((row) => [row.id, row]));
   const lifecycle = new Map(input.lifecycle.map((row) => [row.deal_id, row]));
   const messages = new Map<string, GlobalMessageSource[]>();
   for (const row of input.messages) {
@@ -285,17 +295,18 @@ export function toGlobalSources(input: {
       return {
         dealId: row.deal_id,
         dealershipName: names.get(row.rooftop_id) ?? 'Dealership',
-        shopperFirstName: row.shopper_first_name,
+        shopperFirstName: null,
         opener: row.opener,
         createdAt: row.created_at,
         firstReplyAt: row.first_reply_at,
         statedPriceCents: row.stated_price_cents,
         dealerMarkedSoldAt: row.dealer_marked_sold_at,
         otdItemizedAt: row.otd_itemized_at,
-        dealStatus: deals.get(row.deal_id) ?? null,
+        dealStatus: deals.get(row.deal_id)?.status ?? null,
         endState: life?.end_state ?? null,
         bought: life?.bought ?? null,
         matchMethod: typeof row.match_method === 'string' ? row.match_method : null,
+        vehicleSnapshot: deals.get(row.deal_id)?.vehicle_snapshot ?? null,
         messages: messages.get(row.deal_id) ?? [],
       };
     });
@@ -440,7 +451,13 @@ async function sourcesForConversations(
   const [dealerships, messages, deals, lifecycle] = await Promise.all([
     selectRows<{ id: string; name: string | null }>(supabase, 'dealerships', GLOBAL_DEALERSHIP_COLUMNS, 'id', rooftopIds),
     selectMessageRows(supabase, dealIds),
-    selectRows<{ id: string; status: string | null }>(supabase, 'shopper_deals', GLOBAL_DEAL_COLUMNS, 'id', dealIds),
+    selectRows<{ id: string; status: string | null; vehicle_snapshot?: unknown }>(
+      supabase,
+      'shopper_deals',
+      GLOBAL_DEAL_COLUMNS,
+      'id',
+      dealIds,
+    ),
     selectRows<{ deal_id: string; end_state: string | null; bought: boolean | null }>(
       supabase,
       'shopper_deal_lifecycle',

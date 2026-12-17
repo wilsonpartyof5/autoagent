@@ -142,11 +142,13 @@ function countingDeps(overrides: Partial<GlobalMessagingDeps> & Pick<GlobalMessa
   };
 }
 
-test('global thread projection keeps first name, dealership, preview, and ordered history', () => {
+test('global thread projection keeps dealership, preview, ordered history, and an anonymous shopper', () => {
   const rows = sources();
   const north = projectGlobalThread(rows[0] as GlobalConversationSource);
   assert.equal(north.qa, false);
-  assert.equal(north.shopperFirstName, 'Dana');
+  assert.equal(north.shopperFirstName, 'A shopper');
+  assert.equal(north.shopperRef, '#1111');
+  assert.equal(north.vehicleTitle, null);
   assert.equal(north.dealershipName, 'North Motors');
   assert.equal(north.needsReply, true);
   assert.equal(north.stage, 'in_conversation');
@@ -157,10 +159,45 @@ test('global thread projection keeps first name, dealership, preview, and ordere
 
   const listed = projectGlobalThreads(rows);
   assert.deepEqual(listed.map((thread) => thread.dealershipName), ['South Motors', 'North Motors']);
-  assert.deepEqual(listed.map((thread) => thread.shopperFirstName), ['Miles', 'Dana']);
+  assert.deepEqual(listed.map((thread) => thread.shopperFirstName), ['A shopper', 'A shopper']);
+  assert.deepEqual(listed.map((thread) => thread.shopperRef), ['#2222', '#1111']);
   assert.equal(listed[0]?.needsReply, false);
   assert.equal(listed[1]?.needsReply, true);
+  assert.equal(JSON.stringify(listed).includes('Dana'), false);
+  assert.equal(JSON.stringify(listed).includes('Miles'), false);
   assertNoSentinels(listed);
+});
+
+test('global threads name the vehicle from the deal snapshot and hide shopper identity', () => {
+  const [north] = toGlobalSources({
+    conversations: [northRow],
+    dealerships: [{ id: 'roof-north', name: 'North Motors' }],
+    messages: [],
+    deals: [{
+      id: NORTH,
+      status: 'open',
+      vehicle_snapshot: {
+        year: 2025,
+        make: 'Kia',
+        model: 'Soul',
+        trim: 'LX',
+        vin: 'VIN-SENTINEL',
+        city: 'Atlanta',
+        price: 19990,
+      },
+    }],
+    lifecycle: [],
+  });
+  assert.ok(north);
+  const thread = projectGlobalThread(north);
+  assert.equal(thread.vehicleTitle, '2025 Kia Soul LX');
+  assert.equal(thread.shopperFirstName, 'A shopper');
+  assert.equal(thread.shopperRef, '#1111');
+  const json = JSON.stringify(thread);
+  assert.equal(json.includes('VIN-SENTINEL'), false);
+  assert.equal(json.includes('Atlanta'), false);
+  assert.equal(json.includes('Sentinel'), false);
+  assert.equal(json.includes('shopper_first_name'), false);
 });
 
 test('qa_allowlist threads carry a QA field', () => {
@@ -174,10 +211,16 @@ test('qa_allowlist threads carry a QA field', () => {
   assert.ok(north);
   const thread = projectGlobalThread(north as GlobalConversationSource);
   assert.equal(thread.qa, true);
-  assert.equal(thread.shopperFirstName, 'Dana');
+  assert.equal(thread.shopperFirstName, 'A shopper');
+  assert.equal(thread.shopperRef, '#1111');
   const desk = readFileSync(join(HERE, '../../components/dealer/global-messaging-desk.tsx'), 'utf8');
   assert.match(desk, /thread\.qa/);
   assert.match(desk, />QA</);
+  assert.match(desk, /shopperDeskLabel\('A shopper', thread\.shopperRef\)/);
+  assert.match(desk, /Read-only across all dealerships\. 'Needs reply' means the shopper is waiting on the dealer\./);
+  assert.match(desk, /<StageChip stage=\{thread\.stage\} label=\{thread\.stageLabel\} \/>/);
+  assert.match(desk, /thread\.vehicleTitle/);
+  assert.equal(desk.includes('thread.shopperFirstName'), false);
 });
 
 test('unauthenticated global messaging is 401 and reads no threads', async () => {
@@ -235,11 +278,12 @@ test('a platform admin sees threads from more than one dealership', async () => 
   assertPrivateNoStore(listed);
   const body = await listed.json() as {
     source: string;
-    threads: Array<{ dealershipName: string; shopperFirstName: string }>;
+    threads: Array<{ dealershipName: string; shopperFirstName: string; shopperRef: string }>;
   };
   assert.equal(body.source, 'live');
   assert.deepEqual(body.threads.map((thread) => thread.dealershipName), ['South Motors', 'North Motors']);
-  assert.deepEqual(body.threads.map((thread) => thread.shopperFirstName), ['Miles', 'Dana']);
+  assert.deepEqual(body.threads.map((thread) => thread.shopperFirstName), ['A shopper', 'A shopper']);
+  assert.deepEqual(body.threads.map((thread) => thread.shopperRef), ['#2222', '#1111']);
   assertNoSentinels(body);
   assert.equal(reads.list, 1);
 
@@ -249,7 +293,7 @@ test('a platform admin sees threads from more than one dealership', async () => 
   const thread = await detail.json() as {
     thread: { messages: Array<{ id: string; body: string }>; shopperFirstName: string };
   };
-  assert.equal(thread.thread.shopperFirstName, 'Dana');
+  assert.equal(thread.thread.shopperFirstName, 'A shopper');
   assert.deepEqual(thread.thread.messages.map((message) => message.id), ['msg-early', 'msg-late']);
   assertNoSentinels(thread);
   assert.equal(reads.detail, 1);
