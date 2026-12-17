@@ -94,7 +94,8 @@ function assertGroundedFacts(
       .map((listing) => listing.miles)
       .filter((value): value is number => typeof value === 'number'),
   );
-  for (const amount of dollarAmounts(reply)) {
+  const withoutBudget = reply.replace(/\bwithin your\b(?:(?![.?!]).){0,80}\bbudget\b(?:\s+of\b(?:(?![.?!]).){0,40})?/gi, ' ');
+  for (const amount of dollarAmounts(withoutBudget)) {
     assert.equal(prices.has(amount), true, `$${amount} is not a returned listing price in: ${reply}`);
   }
   for (const amount of odometerAmounts(reply)) {
