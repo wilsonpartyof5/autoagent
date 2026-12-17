@@ -7,12 +7,11 @@ import { DISCOVER_BODY_TYPES } from '@/lib/public-discover/constants';
 import { discoverFiltersSchema, type DiscoverFiltersInput } from '@/lib/public-discover/schema';
 import type { LiveSearchFilters } from '@/lib/marketcheck/mcp-adapter';
 import { toMapboxPlace } from '@/lib/query/parse-inventory-query';
+import { interpretSeating } from '@/lib/query/seating';
 import { catalogMakeName, isCatalogModelName, joinSearchValues, splitSearchValues } from '@/lib/query/vehicle-lexicon';
 
 import {
   ASK_FILTER_TEXT,
-  ASK_SEAT_MAX,
-  ASK_SEAT_MIN,
   isAskDrivetrain,
   isAskFuel,
   isAskPowertrain,
@@ -116,6 +115,7 @@ export function liveFiltersFromDiscoverInput(input: DiscoverFiltersInput): LiveS
   if (input.drivetrain) filters.drivetrain = input.drivetrain;
   if (input.seatingCapacity != null) filters.seatingCapacity = input.seatingCapacity;
   if (input.thirdRow === 1 || input.thirdRow === true) filters.thirdRow = true;
+  if (input.seatingAtLeast === 1 || input.seatingAtLeast === true) filters.seatingAtLeast = true;
   if (input.powertrainType) filters.powertrainType = input.powertrainType;
   if (input.fuelType) filters.fuelType = input.fuelType;
   return filters;
@@ -133,15 +133,17 @@ export function filtersForAskSearch(filters: LiveSearchFilters | undefined): Liv
   if (fuel && isAskFuel(fuel)) safe.fuelType = fuel;
   const color = filters?.exteriorColor;
   if (typeof color === 'string' && ASK_FILTER_TEXT.test(color)) safe.exteriorColor = color;
-  const seats = filters?.seatingCapacity;
-  if (typeof seats === 'number' && Number.isInteger(seats) && seats >= ASK_SEAT_MIN && seats <= ASK_SEAT_MAX) {
-    safe.seatingCapacity = seats;
-  }
   const drive = filters?.drivetrain;
   if (drive && isAskDrivetrain(drive)) safe.drivetrain = drive;
-  if (filters?.thirdRow) {
+  const seating = interpretSeating(filters ?? {});
+  if (seating?.thirdRow) {
     safe.thirdRow = true;
-    delete safe.seatingCapacity;
+  } else if (seating?.atLeast) {
+    safe.seatingCapacity = seating.minimum;
+    safe.seatingAtLeast = true;
+  } else if (seating) {
+    safe.seatingCapacity = seating.minimum;
+    if (seating.allowed.length > 1) safe.seatingAllowed = seating.allowed;
   }
   return safe;
 }

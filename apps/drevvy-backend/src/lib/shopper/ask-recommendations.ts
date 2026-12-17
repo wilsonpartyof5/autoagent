@@ -230,7 +230,7 @@ export function discoveryReply(carsToShow: AskRecommendation[]): string {
 const EXPLICIT_KEYS = [
   'make', 'model', 'trim', 'year', 'minYear', 'maxYear', 'minPrice', 'maxPrice',
   'maxMiles', 'condition', 'bodyType', 'exteriorColor', 'interiorColor',
-  'drivetrain', 'fuelType', 'powertrainType', 'seatingCapacity', 'thirdRow',
+  'drivetrain', 'fuelType', 'powertrainType', 'seatingCapacity', 'seatingAtLeast', 'thirdRow',
   'radiusMiles', 'locationText',
 ] as const;
 

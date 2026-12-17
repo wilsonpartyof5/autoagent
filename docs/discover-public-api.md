@@ -62,7 +62,7 @@ Search cost caps (enforced before MarketCheck):
 - `page_size` default 10, max 20
 - `page` default 1, max 10
 - Filters are allow-listed and `.strict()` (unknown keys → 400)
-- Ask may hand its public `filters` object to this route. Comma-separated `make` and `model` are one search. `exteriorColor`, `drivetrain` (`AWD|4WD|FWD|RWD`), `seatingCapacity` (1–15), `thirdRow` (`1` or `true`), `powertrainType`, `fuelType` (`Diesel`), and camelCase price/year/miles/body aliases use the same allowlists as Ask. A value outside those lists is 400. `filters.radiusMiles` (1–100), when present, is the search radius.
+- Ask may hand its public `filters` object to this route. Comma-separated `make` and `model` are one search. `exteriorColor`, `drivetrain` (`AWD|4WD|FWD|RWD`), `seatingCapacity` (integer 1–15), `seatingAtLeast` (`1` or `true`, with `seatingCapacity` as the minimum), `thirdRow` (`1` or `true`), `powertrainType`, `fuelType` (`Diesel`), and camelCase price/year/miles/body aliases use the same allowlists as Ask. A value outside those lists is 400. `filters.radiusMiles` (1–100), when present, is the search radius.
 - Detail loads the **listing shell only** (no VIN decode, no history, no MarketCheck Price)
 
 MarketCheck sales terms forbid caching inventory search and listing detail. These routes do not store those payloads. Simultaneous identical in-flight calls are coalesced by the existing MarketCheck client; that is not a cache.
@@ -107,7 +107,7 @@ MarketCheck sales terms forbid caching inventory search and listing detail. Thes
 | `filters.miles_max` | Integer 0–400000. |
 | `filters.condition` | `new` \| `used` \| `certified` |
 | `filters.body_type` / `bodyType` | One of: `Pickup`, `SUV`, `Sedan`, `Minivan`, `Cargo Van`, `Passenger Van`, `Coupe`, `Hatchback`, `Wagon`, `Convertible` |
-| Ask aliases | `minPrice`, `maxPrice`, `minYear`, `maxYear`, `maxMiles` match the snake_case fields. `exteriorColor` is short color text. `drivetrain` is `AWD`, `4WD`, `FWD`, or `RWD`. `seatingCapacity` is an integer 1–15. `thirdRow` is `1` or `true` (searched as 7 or 8 seats). `powertrainType` is `BEV`, `HEV`, `PHEV`, `MHEV`, `FCEV`, `EREV`, or `Combustion`. `fuelType` is `Diesel`. `radiusMiles` is an integer 1–100. `location` is a place name and is not sent to MarketCheck. |
+| Ask aliases | `minPrice`, `maxPrice`, `minYear`, `maxYear`, `maxMiles` match the snake_case fields. `exteriorColor` is short color text. `drivetrain` is `AWD`, `4WD`, `FWD`, or `RWD`. `seatingCapacity` is an integer 1–15. `seatingAtLeast` is `1` or `true` and means that many seats or more. `thirdRow` is `1` or `true` (7 or 8 seats). MarketCheck `seating_capacity` is one integer, so a multi-value seat request sends the minimum. `powertrainType` is `BEV`, `HEV`, `PHEV`, `MHEV`, `FCEV`, `EREV`, or `Combustion`. `fuelType` is `Diesel`. `radiusMiles` is an integer 1–100. `location` is a place name and is not sent to MarketCheck. |
 
 Unknown fields, ZIP geocoding, filter arrays, and `bounds` are not accepted. Send device GPS (or a city centroid the app already has). ZIP → lat/lng is a later client concern.
 

@@ -49,6 +49,8 @@ export type AskCarriedFilters = {
   powertrainType?: string;
   fuelType?: string;
   seatingCapacity?: number;
+  /** 1 when seatingCapacity is a minimum. */
+  seatingAtLeast?: number;
   /** 1 when the shopper asked for a third row. */
   thirdRow?: number;
   radiusMiles?: number;
@@ -58,7 +60,7 @@ export type AskCarriedFilters = {
 const PARSED_FIELDS = [
   'make', 'model', 'trim', 'year', 'minYear', 'maxYear', 'minPrice', 'maxPrice',
   'maxMiles', 'condition', 'bodyType', 'exteriorColor', 'interiorColor',
-  'drivetrain', 'fuelType', 'powertrainType', 'seatingCapacity', 'thirdRow',
+  'drivetrain', 'fuelType', 'powertrainType', 'seatingCapacity', 'seatingAtLeast', 'thirdRow',
   'radiusMiles', 'locationText',
 ] as const satisfies readonly (keyof ParsedFilters)[];
 
@@ -159,8 +161,13 @@ export function mergeAskTurn(input: {
     result[field] = value as never;
   }
 
-  if (explicitValue(input.current, 'thirdRow') === true) delete result.seatingCapacity;
-  else if (explicitValue(input.current, 'seatingCapacity') != null) delete result.thirdRow;
+  if (explicitValue(input.current, 'thirdRow') === true) {
+    delete result.seatingCapacity;
+    delete result.seatingAtLeast;
+  } else if (explicitValue(input.current, 'seatingCapacity') != null) {
+    delete result.thirdRow;
+    if (explicitValue(input.current, 'seatingAtLeast') !== true) delete result.seatingAtLeast;
+  }
   if (messageClearsExteriorColor(input.message)) delete result.exteriorColor;
 
   const explicitFields: string[] = [];
@@ -200,6 +207,7 @@ function parsedFromCarried(prior: AskCarriedFilters): ParsedFilters {
   if (prior.fuelType) filters.fuelType = prior.fuelType;
   if (prior.seatingCapacity != null) filters.seatingCapacity = prior.seatingCapacity;
   if (prior.thirdRow === 1) filters.thirdRow = true;
+  else if (prior.seatingAtLeast === 1 && prior.seatingCapacity != null) filters.seatingAtLeast = true;
   if (prior.radiusMiles != null) filters.radiusMiles = prior.radiusMiles;
   if (prior.location) filters.locationText = prior.location;
   return filters;
@@ -405,6 +413,7 @@ function carriedFromPublic(filters: Record<string, string | number>): AskCarried
     carried.radiusMiles = radius;
   }
   if (filters.thirdRow === 1) carried.thirdRow = 1;
+  else if (filters.seatingAtLeast === 1 && typeof filters.seatingCapacity === 'number') carried.seatingAtLeast = 1;
   if (filters.condition === 'new' || filters.condition === 'used' || filters.condition === 'certified') {
     carried.condition = filters.condition;
   }

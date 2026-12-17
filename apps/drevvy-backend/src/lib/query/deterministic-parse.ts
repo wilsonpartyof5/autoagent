@@ -15,6 +15,7 @@ import {
   scrubShopperMessage,
   toMapboxPlace,
 } from './parse-inventory-query';
+import { seatingFromText } from './seating';
 import { logParserFallback } from './shopper-openai';
 import {
   joinSearchValues,
@@ -172,25 +173,6 @@ function parseDrivetrain(text: string): string | undefined {
   if (/\bfront[\s-]?wheel(?:\s+drive)?\b|\bfwd\b/i.test(text)) return 'FWD';
   if (/\brear[\s-]?wheel(?:\s+drive)?\b|\brwd\b/i.test(text)) return 'RWD';
   return undefined;
-}
-
-function parseSeats(text: string): number | undefined {
-  const patterns = [
-    /\b(\d{1,2})\s*[- ]?(?:seaters?|seats|passengers?)\b/i,
-    /\bseats?\s+(\d{1,2})\b/i,
-    /\bfits\s+(\d{1,2})\b/i,
-  ];
-  for (const pattern of patterns) {
-    const match = pattern.exec(text);
-    if (!match?.[1]) continue;
-    const seats = Number(match[1]);
-    if (seats >= 2 && seats <= 15) return seats;
-  }
-  return undefined;
-}
-
-function parseThirdRow(text: string): boolean {
-  return /\b(?:third|3rd)\s+rows?\b|\bthree[\s-]rows?\b/i.test(text);
 }
 
 function parseRadius(text: string): number | undefined {
@@ -374,12 +356,17 @@ export function deterministicParse(message: string): ParseOpenAIResult {
 
   putFilter(filters, explicitFields, 'exteriorColor', parseColor(text));
 
-  const seats = parseSeats(text);
-  if (seats != null) {
-    putFilter(filters, explicitFields, 'seatingCapacity', seats);
-  } else if (parseThirdRow(text)) {
+  const seating = seatingFromText(text);
+  if (seating?.thirdRow) {
     filters.thirdRow = true;
     explicitFields.push('thirdRow');
+  } else if (seating?.atLeast) {
+    putFilter(filters, explicitFields, 'seatingCapacity', seating.minimum);
+    filters.seatingAtLeast = true;
+    explicitFields.push('seatingAtLeast');
+  } else if (seating) {
+    putFilter(filters, explicitFields, 'seatingCapacity', seating.minimum);
+    if (seating.allowed.length > 1) filters.seatingAllowed = seating.allowed;
   }
 
   putFilter(filters, explicitFields, 'radiusMiles', parseRadius(text));
@@ -551,6 +538,7 @@ export function mergeAskParses(
       field === 'exteriorColor'
       || field === 'drivetrain'
       || field === 'seatingCapacity'
+      || field === 'seatingAtLeast'
       || field === 'radiusMiles'
       || field === 'thirdRow'
       || field === 'condition'
@@ -609,9 +597,23 @@ export function mergeAskParses(
   if (typeof filters.bodyType === 'string' && filters.bodyType.trim()) {
     filters.bodyType = canonicalBodyType(filters.bodyType);
   }
-  if (filters.thirdRow === true) {
+  if (filters.seatingAtLeast === true && typeof filters.seatingCapacity === 'number') {
+    delete filters.thirdRow;
+    delete filters.seatingAllowed;
+    explicit.delete('thirdRow');
+  } else if (filters.thirdRow === true) {
     delete filters.seatingCapacity;
+    delete filters.seatingAtLeast;
+    delete filters.seatingAllowed;
     explicit.delete('seatingCapacity');
+    explicit.delete('seatingAtLeast');
+  } else if (
+    Array.isArray(deterministic.filters.seatingAllowed)
+    && deterministic.filters.seatingAllowed.length > 1
+  ) {
+    filters.seatingAllowed = [...deterministic.filters.seatingAllowed];
+  } else {
+    delete filters.seatingAllowed;
   }
   if (explicit.size === 0) return null;
   return {

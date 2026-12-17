@@ -48,6 +48,8 @@ export interface CanonicalFilters {
   exteriorColor?: string;
   powertrainType?: string;
   seatingCapacity?: number;
+  seatingAtLeast?: boolean;
+  seatingAllowed?: number[];
   trim?: string;
   fuelType?: string;
   drivetrain?: string;
@@ -380,6 +382,10 @@ export async function resolveCanonicalFilters(
     maxMiles: apiFilters.maxMiles,
     condition: apiFilters.condition,
     seatingCapacity: apiFilters.seatingCapacity,
+    ...(apiFilters.seatingAtLeast ? { seatingAtLeast: true } : {}),
+    ...(apiFilters.seatingAllowed && apiFilters.seatingAllowed.length > 1
+      ? { seatingAllowed: apiFilters.seatingAllowed }
+      : {}),
     // Pass-through directly (no facet resolution needed for color)
     ...(apiFilters.exteriorColor && { exteriorColor: apiFilters.exteriorColor }),
     // Categorical defaults (overwritten below if resolution succeeds)

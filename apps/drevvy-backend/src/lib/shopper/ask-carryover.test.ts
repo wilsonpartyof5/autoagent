@@ -268,11 +268,11 @@ const CONVERSATIONS: Turn[][] = [
   [
     {
       message: 'Ford Explorer with a third row',
-      wire: { radius: 25, make: 'Ford', model: 'Explorer', seating_capacity: '7,8' },
+      wire: { radius: 25, make: 'Ford', model: 'Explorer', seating_capacity: 7 },
     },
     {
       message: 'the white ones',
-      wire: { radius: 25, make: 'Ford', model: 'Explorer', seating_capacity: '7,8', base_ext_color: 'White' },
+      wire: { radius: 25, make: 'Ford', model: 'Explorer', seating_capacity: 7, base_ext_color: 'White' },
     },
   ],
   [

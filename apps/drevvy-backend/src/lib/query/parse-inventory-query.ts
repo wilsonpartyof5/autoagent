@@ -17,6 +17,7 @@ import {
   createShopperOpenAIClient,
   shopperOpenAIModel,
 } from './shopper-openai';
+import { interpretSeating } from './seating';
 import { canonicalModelName, catalogMakeName, joinSearchValues, splitSearchValues } from './vehicle-lexicon';
 
 // ---------------------------------------------------------------------------
@@ -40,8 +41,12 @@ export interface ParsedFilters {
   drivetrain?: string;
   fuelType?: string;
   seatingCapacity?: number;
-  /** Third-row seating. Sent as MarketCheck seating_capacity 7,8. */
+  /** 7 or 8 seats. MarketCheck is sent the integer 7. */
   thirdRow?: boolean;
+  /** seatingCapacity is a minimum ("7+"), not an exact count. */
+  seatingAtLeast?: boolean;
+  /** Extra accepted counts when the set is not exactly 7 and 8. */
+  seatingAllowed?: number[];
   /** Shopper radius in miles. Omitted means the search default. */
   radiusMiles?: number;
   powertrainType?: string;
@@ -69,6 +74,8 @@ export interface ApiCompatibleFilters {
   exteriorColor?: string;
   seatingCapacity?: number;
   thirdRow?: boolean;
+  seatingAtLeast?: boolean;
+  seatingAllowed?: number[];
   radiusMiles?: number;
   drivetrain?: string;
   powertrainType?: string;
@@ -479,18 +486,43 @@ export function validateAndNormalize(
     parsedFields.push('fuelType');
   } else { normalized.fuelType = undefined; }
 
-  if (explicitSet.has('seatingCapacity') && normalized.seatingCapacity != null) {
-    normalized.seatingCapacity = Math.max(1, Math.min(15, Math.round(normalized.seatingCapacity)));
-    apiCompatible.seatingCapacity = normalized.seatingCapacity;
-    parsedFields.push('seatingCapacity');
-  } else { normalized.seatingCapacity = undefined; }
-
-  if (explicitSet.has('thirdRow') && normalized.thirdRow === true) {
-    apiCompatible.thirdRow = true;
-    parsedFields.push('thirdRow');
+  const seatMentioned = explicitSet.has('seatingCapacity')
+    || explicitSet.has('thirdRow')
+    || explicitSet.has('seatingAtLeast');
+  if (seatMentioned) {
+    const seating = interpretSeating(normalized);
     normalized.seatingCapacity = undefined;
+    normalized.thirdRow = undefined;
+    normalized.seatingAtLeast = undefined;
+    normalized.seatingAllowed = undefined;
     delete apiCompatible.seatingCapacity;
-  } else { normalized.thirdRow = undefined; }
+    delete apiCompatible.seatingAtLeast;
+    delete apiCompatible.seatingAllowed;
+    if (seating?.thirdRow) {
+      normalized.thirdRow = true;
+      apiCompatible.thirdRow = true;
+      parsedFields.push('thirdRow');
+    } else if (seating?.atLeast) {
+      normalized.seatingCapacity = seating.minimum;
+      normalized.seatingAtLeast = true;
+      apiCompatible.seatingCapacity = seating.minimum;
+      apiCompatible.seatingAtLeast = true;
+      parsedFields.push('seatingCapacity', 'seatingAtLeast');
+    } else if (seating) {
+      normalized.seatingCapacity = seating.minimum;
+      apiCompatible.seatingCapacity = seating.minimum;
+      parsedFields.push('seatingCapacity');
+      if (seating.allowed.length > 1) {
+        normalized.seatingAllowed = seating.allowed;
+        apiCompatible.seatingAllowed = seating.allowed;
+      }
+    }
+  } else {
+    normalized.seatingCapacity = undefined;
+    normalized.thirdRow = undefined;
+    normalized.seatingAtLeast = undefined;
+    normalized.seatingAllowed = undefined;
+  }
 
   if (explicitSet.has('radiusMiles') && normalized.radiusMiles != null) {
     const miles = Math.round(normalized.radiusMiles);
@@ -645,7 +677,7 @@ export const VEHICLE_FILTER_SCHEMA: Record<string, unknown> = {
         trim: nullableType('string', 'Trim level. Return null if not mentioned.'),
         drivetrain: nullableType('string', 'Drivetrain (AWD, FWD, etc.). Return null if not mentioned.'),
         fuelType: nullableType('string', 'Fuel type (electric, hybrid, diesel). Return null if not mentioned.'),
-        seatingCapacity: nullableType('number', 'Number of seats explicitly mentioned. Return null if not mentioned. Return null for a third row with no exact count.'),
+        seatingCapacity: nullableType('number', 'Exact seat count. Return null if not mentioned. Return null for a third row, "7 or 8 seats", or "7+".'),
         thirdRow: {
           anyOf: [{ type: 'boolean' }, { type: 'null' }],
           description: 'True when the shopper asked for a third row without an exact seat count. Return null otherwise.',
@@ -680,10 +712,10 @@ Rules for filters:
 - For miles: "under 50k miles" -> maxMiles: 50000. "within 10 miles" or "10 mile radius" is radiusMiles, not mileage.
 - For drivetrain: "AWD" or "all-wheel drive" -> "AWD", "4WD" or "4x4" -> "4WD", "FWD" -> "FWD", "RWD" -> "RWD"
 - For exteriorColor: "white" -> "White". "all colors" or "any color" means the shopper cleared the color, so return null.
-- For thirdRow: "third row" or "3rd row" with no exact seat count -> true. "7-seat" is seatingCapacity 7 and thirdRow null.
+- For thirdRow: "third row", "3rd row", "7 or 8 seats", or "7,8 seats" -> true and seatingCapacity null. "7-seat" is seatingCapacity 7 and thirdRow null. "7+" is seatingCapacity 7 and thirdRow null.
 - For make and model: return every named value as an array, in the shopper's order. "Honda and Toyota" or "Honda or Toyota" or "Hondas, Toyotas" -> make ["Honda", "Toyota"]. "CR-V or RAV4" -> model ["CR-V", "RAV4"]. One name is a one-item array. Return null when that name is absent.
 - For body types: Use SUV, Sedan, Pickup, Coupe, Hatchback, or Minivan. A pickup or truck is Pickup, never Truck.
-- For seatingCapacity: Extract the number from "7-seat", "seats 8", "fits 6 people", "8-passenger" etc.
+- For seatingCapacity: Extract one exact number from "7-seat", "seats 8", "fits 6 people", "8-passenger". "7+" is that number. Do not return a list.
 - For powertrainType: "electric"/"EV"/"all-electric" -> "BEV", "hybrid" -> "HEV", "plug-in hybrid"/"PHEV" -> "PHEV", "gas"/"gasoline" -> "Combustion"
 - For locations: Extract from phrases like "in Rock Hill, SC", "near Charlotte", "90210"
 - Return null for any field not mentioned
