@@ -13,7 +13,13 @@ import { handleConsumerAsk } from '@/lib/shopper/ask';
  * 200 { reply, conversationId, filters, listings, total }
  * Errors: { success: false, error: { code, message } }
  *   400 invalid_request, 401 unauthorized, 403 dealer_account,
- *   403 conversation_forbidden, 429 rate_limited, 503 ask_unavailable
+ *   403 conversation_forbidden, 429 rate_limited (Retry-After),
+ *   503 ask_unavailable
+ *
+ * The limiter keeps a per-user minute burst (ask:u:<hash>:m, 30) and a
+ * global cost breaker (ask:g:m 300, ask:g:d 20,000). Hourly and daily
+ * per-user and per-IP caps stay off. A down counter fails closed in
+ * production and preview.
  */
 
 export const dynamic = 'force-dynamic';
