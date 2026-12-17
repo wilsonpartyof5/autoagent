@@ -46,9 +46,11 @@ import {
   askTextNamesMakeOrModel,
   askTextNamesVehicle,
   deterministicParse,
+  messageStatesPrice,
   parseAskQuery,
   stripAskUnitAmounts,
 } from '@/lib/query/deterministic-parse';
+import { priceInsideBudget } from '@/lib/query/listing-filter';
 import { canonicalBodyType, geocodeLocation, toMapboxPlace, type LocationData, type ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
 import { modelsNamedInText, namedVehicleFromMessage, spokenSearchList } from '@/lib/query/vehicle-lexicon';
 import { completeShopperText, logParserFallback } from '@/lib/query/shopper-openai';
@@ -202,23 +204,33 @@ export type AskLogRecord = {
   status: number;
   latencyMs: number;
   provider: AskProvider;
+  /** search_active_cars when this Ask called MarketCheck. none when it answered without a search. */
+  marketcheck: 'search_active_cars' | 'none';
+  listings: number;
 };
+
+export function askLogId(userId?: string | null): string {
+  return userId
+    ? createHash('sha256').update(userId).digest('hex').slice(0, 12)
+    : 'anonymous';
+}
 
 export function askLogRecord(input: {
   userId?: string | null;
   status: number;
   latencyMs: number;
   provider?: AskProvider;
+  marketcheck?: 'search_active_cars' | 'none';
+  listings?: number;
 }): AskLogRecord {
-  const user = input.userId
-    ? createHash('sha256').update(input.userId).digest('hex').slice(0, 12)
-    : 'anonymous';
   return {
     event: 'consumer_ask',
-    user,
+    user: askLogId(input.userId),
     status: input.status,
     latencyMs: Math.max(0, Math.round(input.latencyMs)),
     provider: input.provider ?? 'parser',
+    marketcheck: input.marketcheck ?? 'none',
+    listings: Math.max(0, Math.round(input.listings ?? 0)),
   };
 }
 
@@ -715,6 +727,13 @@ function sameDisplayedModel(left: string, right: string): boolean {
   return a === b || a.startsWith(`${b} `) || b.startsWith(`${a} `);
 }
 
+function powertrainSpeech(filters: Record<string, string | number>): string | undefined {
+  if (filters.powertrainType === 'PHEV') return 'plug-in hybrid';
+  if (filters.powertrainType === 'HEV' || filters.powertrainType === 'MHEV') return 'hybrid';
+  if (filters.powertrainType === 'BEV') return 'electric';
+  return undefined;
+}
+
 function fallbackReply(
   total: number,
   location: string | undefined,
@@ -746,9 +765,15 @@ function fallbackReply(
   delete qualifierFilters.model;
   delete qualifierFilters.trim;
   const qualifiers = describeAskSearch(qualifierFilters, place, new Set(unverified));
+  const powertrain = powertrainSpeech(filters);
+  const withPowertrain = (sentence: string | null): string | null => {
+    if (!powertrain) return sentence;
+    if (sentence && sentence.toLowerCase().includes(powertrain)) return sentence;
+    return sentence ? `${powertrain} ${sentence}` : powertrain;
+  };
   const lead = modelsMatchCards
-    ? described
-    : [qualifiers, cardNames].filter(Boolean).join(qualifiers ? ': ' : '');
+    ? withPowertrain(described)
+    : [withPowertrain(qualifiers), cardNames].filter(Boolean).join(qualifiers || powertrain ? ': ' : '');
   const sentence = `Found ${total.toLocaleString('en-US')} ${lead}.`;
   const example = listingExample(listings);
   const span = priceSpan(listings);
@@ -831,13 +856,30 @@ function replyGroundedInListings(
   return true;
 }
 
+const MODEL_YEAR = /\b(?:19|20)\d{2}\b/g;
+
+function yearsIn(text: string): number[] {
+  const years: number[] = [];
+  for (const match of text.matchAll(MODEL_YEAR)) {
+    const year = Number(match[0]);
+    if (year >= 1990 && year <= 2035) years.push(year);
+  }
+  return years;
+}
+
+function cardPrices(listings: readonly PublicListing[]): number[] {
+  return listings.map((listing) => Math.round(listing.price)).filter((price) => price > 0);
+}
+
 /**
- * Every model the reply names is on a returned card, every card model is
- * named, and a price sitting next to a model is that model's card price.
+ * Every model, year, and dollar amount in the reply belongs to a returned
+ * card. A year or price next to a model has to be that model's card. A
+ * "high" or "low" is the max or min price on the cards. Every card model
+ * is named.
  */
 function replyCitesDisplayedModels(text: string, listings: readonly PublicListing[]): boolean {
   const cards = distinctDisplayedModels(listings);
-  if (cards.length === 0) return modelsNamedInText(text).length === 0;
+  if (cards.length === 0) return modelsNamedInText(text).length === 0 && yearsIn(text).length === 0;
   const named = modelsNamedInText(text);
   if (named.length === 0) return false;
   for (const card of cards) {
@@ -846,15 +888,33 @@ function replyCitesDisplayedModels(text: string, listings: readonly PublicListin
   for (const model of named) {
     if (!cards.some((card) => sameDisplayedModel(model, card.model))) return false;
   }
+  for (const match of text.matchAll(MODEL_YEAR)) {
+    const year = Number(match[0]);
+    if (year < 1990 || year > 2035) continue;
+    const index = match.index ?? 0;
+    const window = text.slice(Math.max(0, index - 48), index + match[0].length + 48);
+    const nearby = modelsNamedInText(window);
+    const pool = nearby.length === 0
+      ? listings
+      : listings.filter((listing) => nearby.some((model) => sameDisplayedModel(model, listing.build.model)));
+    if (!pool.some((listing) => listing.build.year === year)) return false;
+  }
+  const prices = cardPrices(listings);
   for (const match of text.matchAll(new RegExp(MONEY_AMOUNT, 'g'))) {
     const amount = scaledAmount(match[1] ?? '', match[2]);
+    if (!Number.isFinite(amount) || !prices.includes(amount)) return false;
     const index = match.index ?? 0;
-    const window = text.slice(Math.max(0, index - 80), index);
+    const around = text.slice(Math.max(0, index - 24), index + (match[0]?.length ?? 0) + 24);
+    if (/\bhigh\b/i.test(around) && amount !== Math.max(...prices)) return false;
+    if (/\blow\b/i.test(around) && amount !== Math.min(...prices)) return false;
+    const window = text.slice(Math.max(0, index - 80), index + (match[0]?.length ?? 0));
     const nearby = modelsNamedInText(window);
-    if (nearby.length === 0) continue;
+    const nearbyYears = yearsIn(window);
+    if (nearby.length === 0 && nearbyYears.length === 0) continue;
     const paired = listings.some((listing) => (
       Math.round(listing.price) === amount
-      && nearby.some((model) => sameDisplayedModel(model, listing.build.model))
+      && (nearby.length === 0 || nearby.some((model) => sameDisplayedModel(model, listing.build.model)))
+      && (nearbyYears.length === 0 || nearbyYears.includes(listing.build.year))
     ));
     if (!paired) return false;
   }
@@ -1069,6 +1129,9 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
   let status = 503;
   let userId: string | null = null;
   let provider: AskProvider = 'parser';
+  let marketcheck: 'search_active_cars' | 'none' = 'none';
+  let searchedMarketCheck = false;
+  let listingCount = 0;
   const write = deps.log ?? ((line: string) => {
     console.log(line);
   });
@@ -1079,6 +1142,8 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       status,
       latencyMs: Date.now() - started,
       provider,
+      marketcheck,
+      listings: listingCount,
     })));
     return response;
   };
@@ -1231,8 +1296,19 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
     }
 
     // A make or model in this message replaces a carried vehicle and an
-    // ordinal. "the second one" names no model, so the list pick stands.
+    // ordinal. "I like the Soul" is that path. "the second one" names no
+    // model, so the list pick stands.
     applyNamedVehicle(parsed, ask.message);
+    if (!messageResetsAskFilters(ask.message) && !messageStatesPrice(ask.message) && carried) {
+      if (carried.minPrice != null && parsed.filters.minPrice == null) {
+        parsed.filters.minPrice = carried.minPrice;
+        if (!parsed.explicitFields.includes('minPrice')) parsed.explicitFields.push('minPrice');
+      }
+      if (carried.maxPrice != null && parsed.filters.maxPrice == null) {
+        parsed.filters.maxPrice = carried.maxPrice;
+        if (!parsed.explicitFields.includes('maxPrice')) parsed.explicitFields.push('maxPrice');
+      }
+    }
 
     if (messageResetsAskFilters(ask.message) && !askHasSearchTarget(parsed.filters)) {
       const where = parsed.filters.locationText ?? ask.zip;
@@ -1285,15 +1361,21 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
         : undefined,
       search: async (params) => {
         const wire = { ...params, filters: filtersForAskSearch(params.filters) };
-        logAppliedAskFilters(
-          marketCheckFilterArgs({
-            latitude: wire.latitude,
-            longitude: wire.longitude,
-            radiusMiles: wire.radiusMiles,
-            filters: wire.filters,
-          }),
-          write,
-        );
+        const sent = marketCheckFilterArgs({
+          latitude: wire.latitude,
+          longitude: wire.longitude,
+          radiusMiles: wire.radiusMiles,
+          filters: wire.filters,
+        });
+        marketcheck = 'search_active_cars';
+        searchedMarketCheck = true;
+        logAppliedAskFilters(sent, write);
+        write(JSON.stringify({
+          event: 'ask_marketcheck_search',
+          user: askLogId(auth.userId),
+          endpoint: 'search_active_cars',
+          filters: sent,
+        }));
         const result = await (deps.search ?? searchActiveCarsMcp)(wire);
         return {
           vehicles: result.vehicles,
@@ -1315,9 +1397,17 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
 
     const place = locationLabel(searched.location, ask.zip);
     const filters = publicAskFilters(searched.canonicalFilters, place ?? parsed.filters.locationText);
+    const priceBounds = {
+      minPrice: searched.searchFilters.minPrice ?? searched.canonicalFilters.minPrice,
+      maxPrice: searched.searchFilters.maxPrice ?? searched.canonicalFilters.maxPrice,
+    };
+    const pricedVehicles = (priceBounds.minPrice == null && priceBounds.maxPrice == null)
+      ? searched.liveVehicles
+      : searched.liveVehicles.filter((vehicle) => priceInsideBudget(vehicle.price, priceBounds));
+    const priceDropped = pricedVehicles.length !== searched.liveVehicles.length;
     let listings: PublicListing[];
     try {
-      listings = searched.liveVehicles
+      listings = pricedVehicles
         .map((vehicle) => publicListingFromSearchVehicle(vehicle, searched.center, {
           searchedPowertrain: searched.canonicalFilters.powertrainType,
         }))
@@ -1326,21 +1416,38 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
     } catch {
       return finish(askErrorResponse(new AskError(UNAVAILABLE, 503, 'ask_unavailable')));
     }
+    if (!searchedMarketCheck) {
+      listings = [];
+    }
 
     const answered = await groundedReply({
       total: searched.total,
-      numFoundQuotable: searched.numFoundQuotable,
+      numFoundQuotable: searched.numFoundQuotable && !priceDropped,
       location: place,
       filters,
       unverified: searched.unverifiedFilters,
       listings,
-      vehicles: searched.liveVehicles,
+      vehicles: pricedVehicles,
       env: deps.env,
       complete: deps.reply,
       askModel: deps.askModel,
     });
     provider = answered.provider;
-    const reply = replyForArchetype(archetype, answered.text);
+    const quotedTotal = listings.length === 0
+      ? 0
+      : ((searched.numFoundQuotable && !priceDropped) ? searched.total : listings.length);
+    const allowedCounts = new Set<number>();
+    if (listings.length > 0) allowedCounts.add(quotedTotal);
+    let reply = replyForArchetype(archetype, answered.text);
+    // The lifestyle sentence is fixed copy ("no charger"). Check the listing
+    // sentence, which is the part that names cars, years, and prices.
+    if (!replyGroundedInListings(listingReply(archetype, reply), listings, allowedCounts, place)) {
+      reply = replyForArchetype(
+        archetype,
+        fallbackReply(quotedTotal, place, filters, searched.unverifiedFilters, listings),
+      );
+    }
+    listingCount = listings.length;
 
     const payload = {
       reply,
@@ -1348,7 +1455,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       filters,
       appliedFilters: appliedFilterChips(filters),
       listings,
-      total: searched.total,
+      total: priceDropped ? quotedTotal : searched.total,
     };
     if (payloadContainsSecret(payload)) {
       return finish(askErrorResponse(new AskError(UNAVAILABLE, 503, 'ask_unavailable')));
@@ -1379,6 +1486,12 @@ function replyForArchetype(archetype: AskArchetype | null, text: string): string
     return `${archetype.advice} I don't see a matching hybrid in the cars that came back.`;
   }
   return `${archetype.advice} ${text}`;
+}
+
+function listingReply(archetype: AskArchetype | null, text: string): string {
+  const advice = archetype?.advice;
+  if (advice && text.startsWith(advice)) return text.slice(advice.length).trim();
+  return text;
 }
 
 function mapSearchFailure(failure: InventorySearchFailure): AskError {

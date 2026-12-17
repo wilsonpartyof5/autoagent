@@ -116,6 +116,34 @@ test('anonymous search returns allow-listed listings without an API key', async 
   assert.equal(response.headers.get('RateLimit-Limit'), '20');
 });
 
+test('see all drops a card outside the price floor and ceiling', async () => {
+  const under = vehicle();
+  under.id = 'under-floor';
+  under.price = 23655;
+  const over = { ...vehicle(), id: 'over-ceiling', vin: '4T1B11HK5JU123457', price: 24710 };
+  const inside = { ...vehicle(), id: 'inside', vin: '4T1B11HK5JU123458', price: 24100 };
+  const response = await handleDiscoverSearch(
+    searchRequest({
+      latitude: 35.2271,
+      longitude: -80.8431,
+      filters: { make: 'Toyota', model: 'RAV4', price_min: 24000, price_max: 24500 },
+    }),
+    {
+      rateLimitStore: new MemoryRateLimitStore(),
+      search: async (params) => {
+        assert.equal(params.filters?.minPrice, 24000);
+        assert.equal(params.filters?.maxPrice, 24500);
+        return { ...searchResult(), vehicles: [under, over, inside], numFound: 3, returned: 3 };
+      },
+    },
+  );
+  const { status, body } = await readJson(response);
+  assert.equal(status, 200);
+  const data = body.data as { listings: Array<{ id: string; price: number }> };
+  assert.deepEqual(data.listings.map((listing) => listing.id), ['inside']);
+  assert.equal(data.listings[0]?.price, 24100);
+});
+
 test('search ranks a photo-less car behind a photo at the same distance', async () => {
   const store = new MemoryRateLimitStore();
   const near = {

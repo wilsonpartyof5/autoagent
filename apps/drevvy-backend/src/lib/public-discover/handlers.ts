@@ -12,7 +12,7 @@ import { ListingCarRateLimited } from '../marketcheck/listing-car-limit';
 import { payloadContainsSecret, redactSecrets } from '../marketcheck/secrets';
 
 import { appliedFilterChips, discoverSearchPlan } from '@/lib/shopper/ask-market-filters';
-import { matchListingsToFilters } from '@/lib/query/listing-filter';
+import { matchListingsToFilters, priceInsideBudget } from '@/lib/query/listing-filter';
 
 import { publicListingFromDetail, publicListingFromSearchVehicle, publicListingsContainForbiddenKey, assertPublicListing, rankPhotoLessListingsLast } from './allowlist';
 import { discoverClientIp, hashIpForLogs } from './client-ip';
@@ -166,6 +166,11 @@ export async function handleDiscoverSearch(request: Request, deps: DiscoverHandl
     });
     const listings = await withMarketCheckContext({ origin }, async () => rankPhotoLessListingsLast(
       checked.vehicles
+        .filter((vehicle) => (
+          filters.minPrice == null && filters.maxPrice == null
+            ? true
+            : priceInsideBudget(vehicle.price, filters)
+        ))
         .map((vehicle) => publicListingFromSearchVehicle(vehicle, body, {
           searchedPowertrain: filters.powertrainType,
         }))
