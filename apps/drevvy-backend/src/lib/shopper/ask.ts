@@ -628,13 +628,6 @@ function describeAskSearch(
   if (typeof filters.bodyType === 'string' && typeof filters.model !== 'string') {
     parts.push(pluralWord(filters.bodyType.toLowerCase()));
   }
-  if (!skip('price') && typeof filters.minPrice === 'number' && typeof filters.maxPrice === 'number') {
-    parts.push(`between ${money(filters.minPrice)} and ${money(filters.maxPrice)}`);
-  } else if (!skip('price') && typeof filters.maxPrice === 'number') parts.push(`under ${money(filters.maxPrice)}`);
-  else if (!skip('price') && typeof filters.minPrice === 'number') parts.push(`over ${money(filters.minPrice)}`);
-  if (!skip('maxMiles') && typeof filters.maxMiles === 'number') {
-    parts.push(`under ${filters.maxMiles.toLocaleString('en-US')} miles`);
-  }
   if (typeof filters.radiusMiles === 'number') parts.push(`within ${filters.radiusMiles} miles`);
   const place = (location ?? (typeof filters.location === 'string' ? filters.location : ''))
     .replace(/^near\s+/i, '')
@@ -642,7 +635,10 @@ function describeAskSearch(
   if (place) parts.push(`near ${place}`);
   const vehicleKeys = Object.keys(filters).filter((key) => key !== 'location');
   if (vehicleKeys.length === 0) return null;
-  return parts.join(' ');
+  // Budget and mileage caps are the shopper's bounds, not a car's price or
+  // odometer. Those figures are stated only when they are on a returned listing.
+  const spoken = parts.join(' ').trim();
+  return spoken || 'matching cars';
 }
 
 function honestyNote(unverified: readonly string[]): string {
@@ -650,11 +646,33 @@ function honestyNote(unverified: readonly string[]): string {
   return notes.join(' ');
 }
 
+function listingName(listing: PublicListing): string {
+  return [listing.build.year, listing.build.make, listing.build.model, listing.build.trim]
+    .filter((part) => part != null && String(part).trim() !== '')
+    .join(' ');
+}
+
+function listingFact(listing: PublicListing): string {
+  const price = listing.price > 0 ? ` at ${money(listing.price)}` : '';
+  const miles = typeof listing.miles === 'number'
+    ? ` with ${Math.round(listing.miles).toLocaleString('en-US')} miles`
+    : '';
+  return `${listingName(listing)}${price}${miles}`;
+}
+
+function listingExample(listings: readonly PublicListing[]): string {
+  const shown = listings.slice(0, 2).map(listingFact).filter((fact) => fact.trim() !== '');
+  if (shown.length === 0) return '';
+  if (shown.length === 1) return `For example, a ${shown[0]}.`;
+  return `For example, a ${shown[0]}, and a ${shown[1]}.`;
+}
+
 function fallbackReply(
   total: number,
   location: string | undefined,
   filters: Record<string, string | number>,
   unverified: readonly string[] = [],
+  listings: readonly PublicListing[] = [],
 ): string {
   const place = location?.replace(/^near\s+/i, '').trim();
   const described = describeAskSearch(filters, place, new Set(unverified));
@@ -663,11 +681,94 @@ function fallbackReply(
     const where = place ? ` near ${place}` : '';
     return `What make or model should I look for${where}?`;
   }
-  if (total === 0) {
-    return `No ${described} matched. Try a wider budget or a nearby city.`;
+  if (listings.length === 0) {
+    return 'No matching cars. Try a wider budget or a nearby city.';
   }
   const sentence = `Found ${total} ${described}.`;
-  return note ? `${sentence} ${note}` : sentence;
+  const example = listingExample(listings);
+  const body = example ? `${sentence} ${example}` : sentence;
+  return note ? `${body} ${note}` : body;
+}
+
+const MONEY_AMOUNT = String.raw`\$\s*(\d[\d,]*(?:\.\d+)?)\s*([kK])?`;
+const RADIUS_MILES = String.raw`\bwithin\s+\d[\d,]*(?:\.\d+)?\s*[kK]?\s*miles?\b`;
+const ODOMETER_AMOUNT = String.raw`(\d[\d,]*(?:\.\d+)?)\s*([kK])?\s*(?:miles|mile|mi)\b`;
+
+function scaledAmount(raw: string, suffix: string | undefined): number {
+  const value = Number(raw.replace(/,/g, ''));
+  if (!Number.isFinite(value)) return Number.NaN;
+  return Math.round(suffix ? value * 1000 : value);
+}
+
+function amountsIn(text: string, source: string, flags: string, suffixGroup: number): number[] {
+  const found: number[] = [];
+  for (const match of text.matchAll(new RegExp(source, flags))) {
+    found.push(scaledAmount(match[1] ?? '', match[suffixGroup]));
+  }
+  return found;
+}
+
+/**
+ * Dollar amounts and odometer readings must be on the returned listings.
+ * A count may be the returned length, or MarketCheck numFound when the
+ * listing filter trusted that total. Search radius ("within N miles") is
+ * not an odometer reading.
+ */
+function replyGroundedInListings(
+  text: string,
+  listings: readonly PublicListing[],
+  allowedCounts: ReadonlySet<number>,
+  location?: string,
+): boolean {
+  const prices = new Set<number>();
+  const miles = new Set<number>();
+  const years = new Set<number>();
+  for (const listing of listings) {
+    if (listing.price > 0) prices.add(Math.round(listing.price));
+    if (typeof listing.miles === 'number' && Number.isFinite(listing.miles)) {
+      miles.add(Math.round(listing.miles));
+    }
+    if (Number.isFinite(listing.build.year)) years.add(listing.build.year);
+  }
+  if (amountsIn(text, MONEY_AMOUNT, 'g', 2).some((amount) => !Number.isFinite(amount) || !prices.has(amount))) {
+    return false;
+  }
+  const withoutRadius = text.replace(new RegExp(RADIUS_MILES, 'gi'), ' ');
+  if (amountsIn(withoutRadius, ODOMETER_AMOUNT, 'gi', 2).some((amount) => !Number.isFinite(amount) || !miles.has(amount))) {
+    return false;
+  }
+
+  let stripped = withoutRadius
+    .replace(new RegExp(MONEY_AMOUNT, 'g'), ' ')
+    .replace(new RegExp(ODOMETER_AMOUNT, 'gi'), ' ');
+  const place = location?.replace(/^near\s+/i, '').trim();
+  if (place) stripped = stripped.split(place).join(' ');
+  for (const match of stripped.matchAll(/\d[\d,]*(?:\.\d+)?/g)) {
+    const value = scaledAmount(match[0], undefined);
+    if (!Number.isFinite(value)) return false;
+    if (prices.has(value) || miles.has(value) || years.has(value) || allowedCounts.has(value)) continue;
+    return false;
+  }
+  return true;
+}
+
+function listingReplyContext(
+  listings: readonly PublicListing[],
+  quotedTotal: number,
+  location?: string,
+): string {
+  const lines = listings.map((listing) => {
+    const price = listing.price > 0 ? money(listing.price) : 'price unavailable';
+    const miles = typeof listing.miles === 'number'
+      ? `, ${Math.round(listing.miles).toLocaleString('en-US')} miles`
+      : '';
+    return `${listingName(listing)} ${price}${miles}`.trim();
+  });
+  return [
+    `Matches: ${quotedTotal}`,
+    location ? `Place: ${location}` : '',
+    lines.length ? `Listings:\n${lines.join('\n')}` : '',
+  ].filter(Boolean).join('\n');
 }
 
 const DEALER_CONTACT_REPLY = /\b(?:contact|call|e-?mail|text)(?:\/(?:call|e-?mail|text)){0,2}\b(?:\s+\w+){0,4}\s+dealers?\b/i;
@@ -690,31 +791,34 @@ function defaultAskModel<T>(
 
 async function groundedReply(input: {
   total: number;
+  /** #218 trusts MarketCheck numFound only when no row was dropped and every sent filter was visible. */
+  numFoundQuotable: boolean;
   location?: string;
   filters: Record<string, string | number>;
   unverified?: readonly string[];
+  /** Public listings returned on this response. The reply may not cite anything else. */
+  listings: readonly PublicListing[];
   vehicles: LiveVehicle[];
   env?: Record<string, string | undefined>;
   complete?: (context: string) => Promise<string>;
   askModel?: AskModelCaller;
 }): Promise<{ text: string; provider: AskProvider }> {
   const unverified = input.unverified ?? [];
-  const fallback = fallbackReply(input.total, input.location, input.filters, unverified);
-  if (unverified.length > 0) return { text: fallback, provider: 'parser' };
-  if (!describeAskSearch(input.filters, input.location)) {
+  const listings = input.listings;
+  const quotedTotal = listings.length === 0
+    ? 0
+    : (input.numFoundQuotable ? input.total : listings.length);
+  const allowedCounts = new Set<number>();
+  if (listings.length > 0) {
+    allowedCounts.add(listings.length);
+    if (input.numFoundQuotable) allowedCounts.add(input.total);
+  }
+  const fallback = fallbackReply(quotedTotal, input.location, input.filters, unverified, listings);
+  if (listings.length === 0 || unverified.length > 0 || !describeAskSearch(input.filters, input.location)) {
     return { text: fallback, provider: 'parser' };
   }
   const env = input.env ?? process.env;
-  const lines = input.vehicles.slice(0, 3).map((vehicle) => {
-    const price = vehicle.price > 0 ? `$${vehicle.price.toLocaleString('en-US')}` : 'price unavailable';
-    return `${vehicle.year} ${vehicle.make} ${vehicle.model} ${price}`;
-  });
-  const context = [
-    `Matches: ${input.total}`,
-    input.location ? `Place: ${input.location}` : '',
-    `Filters: ${JSON.stringify(input.filters)}`,
-    lines.length ? `Examples: ${lines.join('; ')}` : '',
-  ].filter(Boolean).join('\n');
+  const context = listingReplyContext(listings, quotedTotal, input.location);
   try {
     let text = '';
     let provider: AskProvider = 'parser';
@@ -742,6 +846,9 @@ async function groundedReply(input: {
       vehicles: input.vehicles,
     }).assistantMessage?.trim() ?? '';
     if (!scrubbed || !replyAllowed(scrubbed)) return { text: fallback, provider: 'parser' };
+    if (!replyGroundedInListings(scrubbed, listings, allowedCounts, input.location)) {
+      return { text: fallback, provider: 'parser' };
+    }
     return { text: scrubbed, provider };
   } catch {
     return { text: fallback, provider: 'parser' };
@@ -1065,9 +1172,11 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
 
     const answered = await groundedReply({
       total: searched.total,
+      numFoundQuotable: searched.numFoundQuotable,
       location: place,
       filters,
       unverified: searched.unverifiedFilters,
+      listings,
       vehicles: searched.liveVehicles,
       env: deps.env,
       complete: deps.reply,
