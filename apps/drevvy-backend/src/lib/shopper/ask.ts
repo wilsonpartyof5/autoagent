@@ -42,7 +42,12 @@ import { discoverClientIp } from '@/lib/public-discover/client-ip';
 import { DISCOVER_DAY_MS, DISCOVER_MINUTE_MS, DISCOVER_SEARCH_MAX_PAGE_SIZE } from '@/lib/public-discover/constants';
 import type { RateLimitStore } from '@/lib/public-discover/rate-limit';
 import { searchResolvedInventory, type InventorySearchFailure } from '@/lib/query/inventory-search';
-import { askTextNamesVehicle, parseAskQuery } from '@/lib/query/deterministic-parse';
+import {
+  askTextNamesMakeOrModel,
+  askTextNamesVehicle,
+  parseAskQuery,
+  stripAskUnitAmounts,
+} from '@/lib/query/deterministic-parse';
 import { canonicalBodyType, geocodeLocation, toMapboxPlace, type LocationData, type ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
 import { spokenSearchList } from '@/lib/query/vehicle-lexicon';
 import { completeShopperText, logParserFallback } from '@/lib/query/shopper-openai';
@@ -50,7 +55,7 @@ import type { CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 import { createAdminClient } from '@/lib/supabase/admin';
 
 import { ASK_FILTER_TEXT, isAskFuel, isAskPowertrain } from './ask-filter-bounds';
-import { discoverSafeFilters, filtersForAskSearch } from './ask-market-filters';
+import { clientDiscoverFilters, discoverSafeFilters, filtersForAskSearch } from './ask-market-filters';
 import { callAskModel, type AskModelContext, type AskModelResult } from './ask-model';
 import {
   mergeAskTurn,
@@ -62,10 +67,11 @@ import {
   type AskCarriedFilters,
 } from './ask-context';
 import {
+  applyArchetypeFilters,
+  archetypeForMessage,
   discoveryReply,
-  messageNeedsVehicleHelp,
   recommendationReference,
-  recommendationsForNeed,
+  type AskArchetype,
   type AskRecommendation,
 } from './ask-recommendations';
 import { DurableRateLimitUnavailable, takeDurableLimits, type DurableWindow } from './durable-rate-limit';
@@ -486,7 +492,7 @@ export function publicAskFilters(canonical: CanonicalFilters, location?: string)
   }
   const place = toMapboxPlace(location ?? '');
   if (place) filters.location = place.slice(0, ASK_LOCATION_MAX);
-  return filters;
+  return clientDiscoverFilters(filters);
 }
 
 /**
@@ -684,10 +690,20 @@ function fallbackReply(
   if (listings.length === 0) {
     return 'No matching cars. Try a wider budget or a nearby city.';
   }
-  const sentence = `Found ${total} ${described}.`;
+  const sentence = `Found ${total.toLocaleString('en-US')} ${described}.`;
   const example = listingExample(listings);
-  const body = example ? `${sentence} ${example}` : sentence;
+  const span = priceSpan(listings);
+  const body = [sentence, example, span].filter(Boolean).join(' ');
   return note ? `${body} ${note}` : body;
+}
+
+function priceSpan(listings: readonly PublicListing[]): string {
+  const prices = listings.map((listing) => listing.price).filter((price) => price > 0);
+  if (prices.length < 2) return '';
+  const low = Math.min(...prices);
+  const high = Math.max(...prices);
+  if (low === high) return '';
+  return `Prices on these run from ${money(low)} to ${money(high)}.`;
 }
 
 const MONEY_AMOUNT = String.raw`\$\s*(\d[\d,]*(?:\.\d+)?)\s*([kK])?`;
@@ -746,7 +762,7 @@ function replyGroundedInListings(
   for (const match of stripped.matchAll(/\d[\d,]*(?:\.\d+)?/g)) {
     const value = scaledAmount(match[0], undefined);
     if (!Number.isFinite(value)) return false;
-    if (prices.has(value) || miles.has(value) || years.has(value) || allowedCounts.has(value)) continue;
+    if (years.has(value) || allowedCounts.has(value)) continue;
     return false;
   }
   return true;
@@ -809,10 +825,7 @@ async function groundedReply(input: {
     ? 0
     : (input.numFoundQuotable ? input.total : listings.length);
   const allowedCounts = new Set<number>();
-  if (listings.length > 0) {
-    allowedCounts.add(listings.length);
-    if (input.numFoundQuotable) allowedCounts.add(input.total);
-  }
+  if (listings.length > 0) allowedCounts.add(quotedTotal);
   const fallback = fallbackReply(quotedTotal, input.location, input.filters, unverified, listings);
   if (listings.length === 0 || unverified.length > 0 || !describeAskSearch(input.filters, input.location)) {
     return { text: fallback, provider: 'parser' };
@@ -1018,16 +1031,15 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
     if (!prepared.ok) throw prepared.error;
     const { ask, conversationId } = prepared.value;
     const nowMs = deps.nowMs ?? Date.now();
-    const current = applyAskFilterGuards(
-      await (deps.parse ?? ((message: string) => parseAskQuery(message, {
-        env: deps.env,
-        askModel: deps.askModel,
-        onProvider: (next) => {
-          provider = next;
-        },
-      })))(messageForAskParse(ask.message))
-        ?? { filters: {}, explicitFields: [], confidence: 0 },
-    );
+    const parsedTurn = await (deps.parse ?? ((message: string) => parseAskQuery(message, {
+      env: deps.env,
+      askModel: deps.askModel,
+      onProvider: (next) => {
+        provider = next;
+      },
+    })))(messageForAskParse(ask.message))
+      ?? { filters: {}, explicitFields: [], confidence: 0 };
+    const current = applyAskFilterGuards(stripAskUnitAmounts(ask.message, parsedTurn));
     const verifiedConversationId = verifiedPresentedConversation(ask.conversationId, conversationId);
     let carried: AskCarriedFilters | undefined;
     if (ask.previousFilters) {
@@ -1056,23 +1068,32 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       return finish(NextResponse.json(payload));
     };
 
-    if (
-      messageNeedsVehicleHelp(ask.message)
-      && !askTextNamesVehicle(ask.message)
-      && !messageResetsAskFilters(ask.message)
-    ) {
+    const archetype = messageResetsAskFilters(ask.message) ? null : archetypeForMessage(ask.message);
+    if (archetype && !archetype.search && !askTextNamesVehicle(ask.message)) {
       stripUnnamedVehicle(parsed);
-      const cars = recommendationsForNeed(ask.message);
       const remembered = publicAskFilters(parsed.filters, parsed.filters.locationText);
-      return answerWithoutSearch(discoveryReply(cars), remembered, cars);
+      return answerWithoutSearch(discoveryReply(archetype.cars), remembered, archetype.cars);
+    }
+    if (archetype?.search) {
+      applyArchetypeFilters(
+        parsed,
+        archetype,
+        ask.message,
+        askTextNamesMakeOrModel(ask.message),
+        askTextNamesVehicle(ask.message) && !askTextNamesMakeOrModel(ask.message),
+      );
+      const guarded = applyAskFilterGuards(parsed);
+      parsed.filters = guarded.filters;
+      parsed.explicitFields = guarded.explicitFields;
     }
 
-    const pick = recommendationReference(ask.message);
+    const pick = archetype ? null : recommendationReference(ask.message);
     if (pick != null && !messageResetsAskFilters(ask.message)) {
       const remembered = verifiedConversationId
         ? readAskRecommendations(auth.userId, verifiedConversationId, nowMs)
         : [];
-      const chosen = remembered[pick];
+      const index = pick === 'last' ? remembered.length - 1 : pick;
+      const chosen = index >= 0 ? remembered[index] : undefined;
       if (chosen) applyRecommendation(parsed, chosen);
       else if (!askHasSearchTarget(parsed.filters)) {
         return answerWithoutSearch('Which make and model should I look for?', {});
@@ -1183,7 +1204,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       askModel: deps.askModel,
     });
     provider = answered.provider;
-    const reply = answered.text;
+    const reply = replyForArchetype(archetype, answered.text);
 
     const payload = {
       reply,
@@ -1195,18 +1216,34 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
     if (payloadContainsSecret(payload)) {
       return finish(askErrorResponse(new AskError(UNAVAILABLE, 503, 'ask_unavailable')));
     }
+    const listed = listings
+      .map((listing) => ({
+        make: listing.build.make,
+        model: listing.build.model,
+        year: listing.build.year,
+        ...(listing.build.trim ? { trim: listing.build.trim } : {}),
+      }))
+      .filter((car) => car.make && car.model);
     writeAskFilterCache(
       auth.userId,
       conversationId,
       filters,
       nowMs,
-      messageResetsAskFilters(ask.message) ? [] : undefined,
+      messageResetsAskFilters(ask.message) ? [] : (listed.length > 0 ? listed : undefined),
     );
     return finish(NextResponse.json(payload));
   } catch (error) {
     if (error instanceof AskError) return finish(askErrorResponse(error));
     return finish(askErrorResponse(new AskError(UNAVAILABLE, 503, 'ask_unavailable')));
   }
+}
+
+function replyForArchetype(archetype: AskArchetype | null, text: string): string {
+  if (!archetype?.advice) return text;
+  if (text.startsWith('No matching cars')) {
+    return `${archetype.advice} I don't see a matching hybrid in the cars that came back.`;
+  }
+  return `${archetype.advice} ${text}`;
 }
 
 function mapSearchFailure(failure: InventorySearchFailure): AskError {

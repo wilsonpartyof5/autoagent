@@ -55,15 +55,91 @@ function driveKey(value: string): string {
   return value.trim().toUpperCase();
 }
 
+function fuelText(vehicle: LiveVehicle): string {
+  return vehicle.fuelType?.trim().toLowerCase() ?? '';
+}
+
+function trimText(vehicle: LiveVehicle): string {
+  return vehicle.trim?.trim().toLowerCase() ?? '';
+}
+
+function powerText(vehicle: LiveVehicle): string {
+  return vehicle.powertrainType?.trim().toUpperCase() ?? '';
+}
+
+/** MarketCheck hybrid fuel_type is often "Electric / Unleaded" or "Hybrid", not the word hybrid. */
+function electricBlend(fuel: string): boolean {
+  return /electric\s*\//.test(fuel);
+}
+
+function hybridWord(fuel: string, trim: string): boolean {
+  return fuel.includes('hybrid') || trim.includes('hybrid');
+}
+
+function plugIn(fuel: string, trim: string, power: string): boolean {
+  return power === 'PHEV'
+    || fuel.includes('plug')
+    || /\bplug[\s-]?in\b|\bphev\b|\bprime\b/.test(trim);
+}
+
+function hevSignal(fuel: string, trim: string, power: string): boolean {
+  if (power === 'HEV' || power === 'MHEV') return true;
+  if (hybridWord(fuel, trim)) return true;
+  if (electricBlend(fuel)) return true;
+  return fuel === 'hybrid';
+}
+
 function fuelVerdict(filters: LiveSearchFilters, vehicle: LiveVehicle): Verdict {
-  const fuel = vehicle.fuelType?.trim().toLowerCase();
-  if (!fuel) return null;
-  if (filters.fuelType === 'Diesel') return fuel.includes('diesel');
-  if (filters.powertrainType === 'BEV') return fuel.includes('electric') && !fuel.includes('hybrid');
-  if (filters.powertrainType === 'PHEV') return fuel.includes('plug');
-  if (filters.powertrainType === 'HEV') return fuel.includes('hybrid') && !fuel.includes('plug');
-  if (filters.powertrainType === 'Combustion') return !fuel.includes('electric') && !fuel.includes('hybrid');
+  const fuel = fuelText(vehicle);
+  const trim = trimText(vehicle);
+  const power = powerText(vehicle);
+  if (filters.fuelType === 'Diesel') {
+    if (!fuel) return null;
+    return fuel.includes('diesel');
+  }
+  if (filters.powertrainType === 'BEV') {
+    if (!fuel && !power) return null;
+    if (power === 'BEV') return true;
+    if (power && power !== 'BEV') return false;
+    if (!fuel) return null;
+    if (plugIn(fuel, trim, power) || hybridWord(fuel, trim) || electricBlend(fuel) || fuel.includes('unleaded') || fuel.includes('diesel')) {
+      return false;
+    }
+    return fuel.includes('electric');
+  }
+  if (filters.powertrainType === 'PHEV') {
+    if (!fuel && !trim && !power) return null;
+    if (plugIn(fuel, trim, power)) return true;
+    if (power === 'HEV' || power === 'BEV' || power === 'COMBUSTION') return false;
+    return null;
+  }
+  if (filters.powertrainType === 'HEV') {
+    // A contradicting powertrain or a pure electric/plug-in row is not an HEV.
+    // Plain "Unleaded" with no hybrid mark is unknown: dropping it emptied
+    // MarketCheck hybrid pages (numFound > 0, zero rows kept).
+    if (hevSignal(fuel, trim, power) && !plugIn(fuel, trim, power)) return true;
+    if (plugIn(fuel, trim, power)) return false;
+    if (power === 'BEV' || power === 'COMBUSTION' || power === 'FCEV') return false;
+    if (fuel === 'electric') return false;
+    return null;
+  }
+  if (filters.powertrainType === 'Combustion') {
+    if (!fuel && !power) return null;
+    if (power === 'COMBUSTION') return true;
+    if (power && power !== 'COMBUSTION') return false;
+    if (!fuel) return null;
+    return !fuel.includes('electric') && !fuel.includes('hybrid') && !trim.includes('hybrid');
+  }
   return true;
+}
+
+function modelVerdict(filter: string | undefined, value: string | undefined): Verdict {
+  const exact = sameName(filter, value);
+  if (exact !== false) return exact;
+  if (!filter || !value) return exact;
+  const wanted = splitSearchValues(filter).map((part) => part.toLowerCase());
+  const got = value.trim().toLowerCase();
+  return wanted.some((part) => got.startsWith(`${part} `));
 }
 
 function applyDimension(
@@ -100,7 +176,7 @@ export function matchListingsToFilters(input: {
   };
 
   if (filters.make) run('make', (vehicle) => sameName(filters.make, vehicle.make));
-  if (filters.model) run('model', (vehicle) => sameName(filters.model, vehicle.model));
+  if (filters.model) run('model', (vehicle) => modelVerdict(filters.model, vehicle.model));
   if (filters.trim) {
     run('trim', (vehicle) => {
       if (!vehicle.trim) return null;
@@ -114,7 +190,13 @@ export function matchListingsToFilters(input: {
     });
   }
   if (filters.condition) {
-    run('condition', (vehicle) => vehicle.condition === filters.condition);
+    run('condition', (vehicle) => {
+      // MarketCheck used search includes CPO. Those rows are certified, not a miss.
+      if (filters.condition === 'used') {
+        return vehicle.condition === 'used' || vehicle.condition === 'certified';
+      }
+      return vehicle.condition === filters.condition;
+    });
   }
   if (filters.year != null) run('year', (vehicle) => vehicle.year === filters.year);
   if (filters.minYear != null) run('minYear', (vehicle) => vehicle.year >= filters.minYear!);

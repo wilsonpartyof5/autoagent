@@ -6,6 +6,7 @@
 import { DISCOVER_BODY_TYPES } from '@/lib/public-discover/constants';
 import { discoverFiltersSchema, type DiscoverFiltersInput } from '@/lib/public-discover/schema';
 import type { LiveSearchFilters } from '@/lib/marketcheck/mcp-adapter';
+import { toMapboxPlace } from '@/lib/query/parse-inventory-query';
 import { catalogMakeName, isCatalogModelName, joinSearchValues, splitSearchValues } from '@/lib/query/vehicle-lexicon';
 
 import {
@@ -143,6 +144,51 @@ export function filtersForAskSearch(filters: LiveSearchFilters | undefined): Liv
     delete safe.seatingCapacity;
   }
   return safe;
+}
+
+/**
+ * Filters Ask may hand to Discover. interiorColor and locationText are not
+ * in the strict schema; a location Discover cannot place is omitted.
+ */
+export function clientDiscoverFilters(
+  filters: Record<string, string | number>,
+): Record<string, string | number> {
+  const input: Record<string, unknown> = { ...filters };
+  const locationText = input.locationText;
+  delete input.locationText;
+  delete input.interiorColor;
+  if (typeof locationText === 'string' && typeof input.location !== 'string') {
+    const place = toMapboxPlace(locationText);
+    if (place) input.location = place.slice(0, 80);
+  }
+  if (typeof input.location === 'string') {
+    const place = toMapboxPlace(input.location);
+    if (!place) delete input.location;
+    else input.location = place.slice(0, 80);
+  }
+  let candidate: Record<string, unknown> = { ...input };
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const parsed = discoverFiltersSchema.safeParse(candidate);
+    if (parsed.success) {
+      const out: Record<string, string | number> = {};
+      for (const [key, value] of Object.entries(parsed.data)) {
+        if (typeof value === 'number' && Number.isFinite(value)) out[key] = value;
+        else if (typeof value === 'string' && value.trim()) out[key] = value.trim();
+        else if (value === true) out[key] = 1;
+      }
+      return out;
+    }
+    let removed = false;
+    for (const issue of parsed.error.issues) {
+      const key = issue.path[0];
+      if (typeof key === 'string' && key in candidate) {
+        delete candidate[key];
+        removed = true;
+      }
+    }
+    if (!removed) break;
+  }
+  return {};
 }
 
 /** Radius from the Ask filter when the handoff sent one, otherwise the request radius. */

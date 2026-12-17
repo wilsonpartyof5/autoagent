@@ -210,8 +210,24 @@ function issuePath(issue: z.ZodIssue): string {
   return issue.path.map(String).join('.');
 }
 
+/**
+ * A location hint Discover cannot place is ignored. Latitude and longitude
+ * still search. Every other unknown filter key stays a strict 400.
+ */
+function withoutUnresolvableLocation(body: unknown): unknown {
+  if (body == null || typeof body !== 'object' || Array.isArray(body)) return body;
+  const record = body as Record<string, unknown>;
+  const filters = record.filters;
+  if (filters == null || typeof filters !== 'object' || Array.isArray(filters)) return body;
+  const filterRecord = { ...(filters as Record<string, unknown>) };
+  if (typeof filterRecord.location !== 'string') return body;
+  if (toMapboxPlace(filterRecord.location)) return body;
+  delete filterRecord.location;
+  return { ...record, filters: filterRecord };
+}
+
 export function parseDiscoverSearchBody(body: unknown): DiscoverSearchInput {
-  const parsed = discoverSearchSchema.safeParse(body);
+  const parsed = discoverSearchSchema.safeParse(withoutUnresolvableLocation(body));
   if (parsed.success) return parsed.data;
 
   const issue = parsed.error.issues[0];

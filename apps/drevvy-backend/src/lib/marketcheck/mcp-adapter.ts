@@ -77,6 +77,7 @@ interface MCListing {
     drivetrain?: string;
     drive_train?: string;
     fuel_type?: string;
+    powertrain_type?: string;
     std_seating?: string | number;
     transmission?: string;
   };
@@ -195,6 +196,8 @@ export interface LiveVehicle {
   baseExteriorColor?: string;
   drivetrain?: string;
   fuelType?: string;
+  /** MarketCheck build.powertrain_type when the search row includes it. */
+  powertrainType?: string;
   seatingCapacity?: number;
   thumbnailUrl?: string;
   primaryPhotoUrl?: string;
@@ -559,6 +562,7 @@ function normalizeListing(listing: MCListing): LiveVehicle | null {
     baseExteriorColor: listing.base_ext_color,
     drivetrain: listing.build?.drivetrain ?? listing.build?.drive_train,
     fuelType: listing.build?.fuel_type,
+    powertrainType: listing.build?.powertrain_type,
     seatingCapacity: listingSeats(listing.build?.std_seating),
     thumbnailUrl: photos.thumbnailUrl,
     primaryPhotoUrl: photos.primaryPhotoUrl,

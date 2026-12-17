@@ -142,6 +142,29 @@ test('Ask see-all filters pass, and values outside the Ask allowlists are 400', 
   }
 });
 
+test('an unresolvable location hint is ignored and other unknown keys stay invalid', () => {
+  const kept = parseDiscoverSearchBody({
+    latitude: 35.01,
+    longitude: -80.95,
+    filters: { make: 'Toyota', model: 'RAV4', location: '123 Main Street' },
+  });
+  assert.equal(kept.filters.make, 'Toyota');
+  assert.equal(kept.filters.model, 'RAV4');
+  assert.equal(kept.filters.location, undefined);
+
+  for (const filters of [
+    { interiorColor: 'Black' },
+    { locationText: 'Fort Mill, SC' },
+    { make: 'Toyota', interiorColor: 'Black' },
+  ]) {
+    assert.throws(
+      () => parseDiscoverSearchBody({ latitude: 35, longitude: -80, filters }),
+      (error: unknown) => error instanceof DiscoverApiError && error.code === 'INVALID_FILTERS',
+      JSON.stringify(filters),
+    );
+  }
+});
+
 test('listing ids must be 4-64 url-safe characters', () => {
   assert.equal(parseListingId('mc-listing-1'), 'mc-listing-1');
   assert.throws(
