@@ -15,6 +15,7 @@ class ChatMessages extends StatelessWidget {
     required this.thread,
     required this.isLoading,
     required this.onShopTap,
+    this.onSeeAll,
     this.memoryItems,
     this.enabledMemoryIds,
     this.onMemoryItemsChanged,
@@ -25,6 +26,9 @@ class ChatMessages extends StatelessWidget {
   final ChatThread thread;
   final bool isLoading;
   final ValueChanged<String> onShopTap;
+
+  /// See all replaces Shop filters with this message's Ask filters.
+  final ValueChanged<ChatMessage>? onSeeAll;
   final List<MemoryItem>? memoryItems;
   final Set<String>? enabledMemoryIds;
   final ValueChanged<Set<String>>? onMemoryItemsChanged;
@@ -34,6 +38,17 @@ class ChatMessages extends StatelessWidget {
 
   /// Opens a car shown under an Ask reply.
   final ValueChanged<Listing>? onListingTap;
+
+  bool _showSeeAll(ChatMessage message) {
+    final total = message.resultTotal;
+    final filters = message.searchFilters;
+    if (onSeeAll == null || total == null || total <= 0 || filters == null || filters.isEmpty) {
+      return false;
+    }
+    return total > (message.listings?.length ?? 0);
+  }
+
+  String _seeAllLabel(int total) => total == 1 ? 'See all 1 car' : 'See all $total cars';
 
   void _showMemorySheet(BuildContext context) {
     if (memoryItems == null || memoryItems!.isEmpty) return;
@@ -95,17 +110,38 @@ class ChatMessages extends StatelessWidget {
                     onTap: () => onListingTap?.call(car),
                   ),
                 ),
+              if (_showSeeAll(message))
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton(
+                    onPressed: () => onSeeAll?.call(message),
+                    child: Text(_seeAllLabel(message.resultTotal!)),
+                  ),
+                ),
             ],
           );
         }
 
-        return _AgentMessage(
-          text: message.text ?? '',
-          sourcesCount: thread.sourcesCount,
-          usedMemory: message.usedMemory,
-          onMemoryChipTap: memoryItems != null && memoryItems!.isNotEmpty
-              ? () => _showMemorySheet(context)
-              : null,
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _AgentMessage(
+              text: message.text ?? '',
+              sourcesCount: thread.sourcesCount,
+              usedMemory: message.usedMemory,
+              onMemoryChipTap: memoryItems != null && memoryItems!.isNotEmpty
+                  ? () => _showMemorySheet(context)
+                  : null,
+            ),
+            if (_showSeeAll(message))
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: () => onSeeAll?.call(message),
+                  child: Text(_seeAllLabel(message.resultTotal!)),
+                ),
+              ),
+          ],
         );
       },
     );

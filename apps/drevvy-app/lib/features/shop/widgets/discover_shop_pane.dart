@@ -96,6 +96,18 @@ class DiscoverShopPane extends StatelessWidget {
                 ],
               ),
             ),
+            if (controller.resultTitle != null &&
+                (controller.phase == DiscoverShopPhase.results ||
+                    controller.phase == DiscoverShopPhase.empty))
+              Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  DrevvySpace.gutter,
+                  DrevvySpace.s2,
+                  DrevvySpace.gutter,
+                  0,
+                ),
+                child: Text(controller.resultTitle!, style: text.title),
+              ),
             if (controller.errorMessage != null &&
                 controller.phase == DiscoverShopPhase.results)
               Padding(

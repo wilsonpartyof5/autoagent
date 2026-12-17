@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { currentSubjectHash } from '../marketcheck/context';
-import { MarketCheckQuotaError } from '../marketcheck/mcp-adapter';
-import type { DetailResponse, LiveSearchResult, LiveVehicle } from '../marketcheck/mcp-adapter';
+import { marketCheckFilterArgs, MarketCheckQuotaError } from '../marketcheck/mcp-adapter';
+import type { DetailResponse, LiveSearchFilters, LiveSearchResult, LiveVehicle } from '../marketcheck/mcp-adapter';
+import { discoverSearchPlan, filtersForAskSearch } from '../shopper/ask-market-filters';
 
 import { handleDiscoverListing, handleDiscoverSearch } from './handlers';
 import { MemoryRateLimitStore, type RateLimitStore } from './rate-limit';
@@ -163,6 +164,155 @@ test('search ranks a photo-less car behind a photo at the same distance', async 
   assert.deepEqual(data.listings[1]?.media.photo_links, []);
   assert.equal(JSON.stringify(body).includes('Hidden Motors'), false);
   assert.equal(JSON.stringify(body).includes('http://'), false);
+});
+
+test('see-all uses the same MarketCheck args as Ask and one search call', async () => {
+  const store = new MemoryRateLimitStore();
+  const calls: Array<{ filters?: LiveSearchFilters; radiusMiles: number; rows?: number; start?: number }> = [];
+  const payload = {
+    latitude: 35.2271,
+    longitude: -80.8431,
+    radius_miles: 40,
+    page: 1,
+    page_size: 10,
+    filters: {
+      make: 'Honda,Toyota',
+      model: 'CR-V,RAV4',
+      maxPrice: 40000,
+      bodyType: 'Minivan',
+      condition: 'certified',
+      exteriorColor: 'Blue',
+      drivetrain: 'AWD',
+      seatingCapacity: 7,
+      thirdRow: 1,
+      radiusMiles: 40,
+      powertrainType: 'HEV',
+      fuelType: 'Diesel',
+      location: 'Fort Mill, SC',
+    },
+  };
+  const response = await handleDiscoverSearch(searchRequest(payload), {
+    rateLimitStore: store,
+    search: async (params) => {
+      calls.push({
+        filters: params.filters,
+        radiusMiles: params.radiusMiles,
+        rows: params.rows,
+        start: params.start,
+      });
+      return { ...searchResult(), numFound: 191, returned: 1, rows: 10 };
+    },
+  });
+  const { status, body } = await readJson(response);
+  assert.equal(status, 200);
+  assert.equal(calls.length, 1);
+  const askFilters: LiveSearchFilters = {
+    make: 'Honda,Toyota',
+    model: 'CR-V,RAV4',
+    maxPrice: 40000,
+    bodyType: 'Minivan',
+    condition: 'certified',
+    exteriorColor: 'Blue',
+    drivetrain: 'AWD',
+    seatingCapacity: 7,
+    thirdRow: true,
+    powertrainType: 'HEV',
+    fuelType: 'Diesel',
+  };
+  const expectedFilters = filtersForAskSearch(askFilters);
+  assert.deepEqual(calls[0]?.filters, expectedFilters);
+  assert.equal(calls[0]?.radiusMiles, 40);
+  assert.equal(calls[0]?.rows, 10);
+  assert.equal(calls[0]?.start, 0);
+  const sent = marketCheckFilterArgs({
+    latitude: 35.2271,
+    longitude: -80.8431,
+    radiusMiles: calls[0]?.radiusMiles ?? 0,
+    filters: calls[0]?.filters,
+  });
+  const askArgs = marketCheckFilterArgs({
+    latitude: 35.2271,
+    longitude: -80.8431,
+    radiusMiles: 40,
+    filters: expectedFilters,
+  });
+  assert.deepEqual(sent, askArgs);
+  assert.equal(sent.make, 'Honda,Toyota');
+  assert.equal(sent.model, 'CR-V,RAV4');
+  assert.equal(sent.body_type, 'Minivan');
+  assert.equal(sent.base_ext_color, 'Blue');
+  assert.equal(sent.drivetrain, 'AWD');
+  assert.equal(sent.powertrain_type, 'HEV');
+  assert.equal(sent.fuel_type, 'Diesel');
+  assert.equal(sent.seating_capacity, '7,8');
+  assert.equal(sent.car_type, 'certified');
+  assert.equal(sent.radius, 40);
+  const planned = discoverSearchPlan({
+    filters: {
+      make: 'Honda,Toyota',
+      maxPrice: 40000,
+      bodyType: 'Minivan',
+      radiusMiles: 40,
+    },
+    radiusMiles: 25,
+  });
+  assert.equal(planned.radiusMiles, 40);
+  const pagination = (body.data as { pagination: { total: number; title: string } }).pagination;
+  assert.equal(pagination.total, 191);
+  assert.equal(pagination.title, 'Showing 100 of 191');
+});
+
+test('a 288-car search titles the capped page honestly', async () => {
+  const store = new MemoryRateLimitStore();
+  let calls = 0;
+  const response = await handleDiscoverSearch(
+    searchRequest({ latitude: 35.2271, longitude: -80.8431, page_size: 10, filters: { make: 'Toyota', model: 'RAV4', condition: 'used' } }),
+    {
+      rateLimitStore: store,
+      search: async () => {
+        calls += 1;
+        const vehicles = Array.from({ length: 10 }, (_, index) => ({
+          ...vehicle(),
+          id: `listing-live-${index}`,
+          vin: `4T1B11HK5JU12340${index}`,
+        }));
+        return { ...searchResult(), vehicles, numFound: 288, returned: 10, rows: 10 };
+      },
+    },
+  );
+  const { status, body } = await readJson(response);
+  assert.equal(status, 200);
+  assert.equal(calls, 1);
+  const pagination = (body.data as {
+    pagination: { total: number; total_pages: number; has_next_page: boolean; title: string };
+  }).pagination;
+  assert.equal(pagination.total, 288);
+  assert.equal(pagination.total_pages, 10);
+  assert.equal(pagination.has_next_page, true);
+  assert.equal(pagination.title, 'Showing 100 of 288');
+});
+
+test('invalid see-all filters are 400 and do not call MarketCheck', async () => {
+  const store = new MemoryRateLimitStore();
+  let calls = 0;
+  const response = await handleDiscoverSearch(
+    searchRequest({
+      latitude: 35.2271,
+      longitude: -80.8431,
+      filters: { make: 'Honda,Toyota', drivetrain: '2WD', exteriorColor: 'Blue' },
+    }),
+    {
+      rateLimitStore: store,
+      search: async () => {
+        calls += 1;
+        return searchResult();
+      },
+    },
+  );
+  const { status, body } = await readJson(response);
+  assert.equal(status, 400);
+  assert.equal(calls, 0);
+  assert.equal((body.error as { code: string }).code, 'INVALID_FILTERS');
 });
 
 test('validation errors are 400 before MarketCheck is called', async () => {

@@ -58,10 +58,11 @@ Invalid requests still consume a token (abuse control). MarketCheck is not calle
 
 Search cost caps (enforced before MarketCheck):
 
-- `radius_miles` default 25, max 50
+- `radius_miles` default 25, integer 1–100 (same bounds as Ask `radiusMiles`)
 - `page_size` default 10, max 20
 - `page` default 1, max 10
 - Filters are allow-listed and `.strict()` (unknown keys → 400)
+- Ask may hand its public `filters` object to this route. Comma-separated `make` and `model` are one search. `exteriorColor`, `drivetrain` (`AWD|4WD|FWD|RWD`), `seatingCapacity` (1–15), `thirdRow` (`1` or `true`), `powertrainType`, `fuelType` (`Diesel`), and camelCase price/year/miles/body aliases use the same allowlists as Ask. A value outside those lists is 400. `filters.radiusMiles` (1–100), when present, is the search radius.
 - Detail loads the **listing shell only** (no VIN decode, no history, no MarketCheck Price)
 
 MarketCheck sales terms forbid caching inventory search and listing detail. These routes do not store those payloads. Simultaneous identical in-flight calls are coalesced by the existing MarketCheck client; that is not a cache.
@@ -96,16 +97,17 @@ MarketCheck sales terms forbid caching inventory search and listing detail. Thes
 | Field | Rules |
 | --- | --- |
 | `latitude`, `longitude` | Required. Finite numbers. Lat `[-90, 90]`, lng `[-180, 180]`. `(0, 0)` is rejected. |
-| `radius_miles` | Integer 5–50. Default 25. |
+| `radius_miles` | Integer 1–100. Default 25. Ask uses the same bounds. |
 | `page` | Integer 1–10. Default 1. |
 | `page_size` | Integer 1–20. Default 10. |
-| `filters.make` / `model` / `trim` | Optional strings, length-capped, printable. |
+| `filters.make` / `model` / `trim` | Optional strings. One name matches the printable pattern. `make` and `model` may be a comma list of catalog names (`Honda,Toyota`), which is one MarketCheck search. |
 | `filters.year` | Integer 1990–(current year + 1). Do not send with `year_min`/`year_max`. |
 | `filters.year_min` / `year_max` | Same year range. `year_min` ≤ `year_max`. |
 | `filters.price_min` / `price_max` | Integers 0–500000. `price_min` ≤ `price_max`. |
 | `filters.miles_max` | Integer 0–400000. |
 | `filters.condition` | `new` \| `used` \| `certified` |
-| `filters.body_type` | One of: `Pickup`, `SUV`, `Sedan`, `Minivan`, `Cargo Van`, `Passenger Van`, `Coupe`, `Hatchback`, `Wagon`, `Convertible` |
+| `filters.body_type` / `bodyType` | One of: `Pickup`, `SUV`, `Sedan`, `Minivan`, `Cargo Van`, `Passenger Van`, `Coupe`, `Hatchback`, `Wagon`, `Convertible` |
+| Ask aliases | `minPrice`, `maxPrice`, `minYear`, `maxYear`, `maxMiles` match the snake_case fields. `exteriorColor` is short color text. `drivetrain` is `AWD`, `4WD`, `FWD`, or `RWD`. `seatingCapacity` is an integer 1–15. `thirdRow` is `1` or `true` (searched as 7 or 8 seats). `powertrainType` is `BEV`, `HEV`, `PHEV`, `MHEV`, `FCEV`, `EREV`, or `Combustion`. `fuelType` is `Diesel`. `radiusMiles` is an integer 1–100. `location` is a place name and is not sent to MarketCheck. |
 
 Unknown fields, ZIP geocoding, filter arrays, and `bounds` are not accepted. Send device GPS (or a city centroid the app already has). ZIP → lat/lng is a later client concern.
 
@@ -160,6 +162,8 @@ Unknown fields, ZIP geocoding, filter arrays, and `bounds` are not accepted. Sen
 ```
 
 `inventory_type` is `new`, `used`, or `cpo` (certified). `dist` is miles from the request lat/lng. Listings without a VIN or id are dropped. Empty `listings` with `success: true` means no matches — not an error, and not demo data.
+
+`pagination.total` is the real match count, not the page cap. `pagination.total_pages` only counts pages this route will serve (`page` max 10, `page_size` max 20, one MarketCheck call per request). When that window is shorter than the match count, `pagination.title` is `Showing 100 of 288` (the reachable count, then the real total). Otherwise it is `288 cars`. Use `title` for the list heading.
 
 Photo URLs never include `api_key`. Credentialed MarketCheck image hosts are rewritten to the signed proxy `/api/inventory/photo`. Those links last 24 hours and accept only `u`, `e`, and `s`. The proxy is limited per IP (240/minute, 4,000/day). When the database reports the rate-limit table or function is missing (`42P01`, `42883`, `PGRST202`, `PGRST205`), that route uses the per-instance memory limiter with the same caps and logs `photo_rate_limit_missing_relation`. Missing Supabase env and every other limiter error still return `503` without fetching. Discover search and detail do not use this fallback. IPv6 clients share a /64.
 

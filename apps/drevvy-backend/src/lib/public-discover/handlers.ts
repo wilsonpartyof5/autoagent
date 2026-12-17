@@ -11,11 +11,14 @@ import {
 import { ListingCarRateLimited } from '../marketcheck/listing-car-limit';
 import { payloadContainsSecret, redactSecrets } from '../marketcheck/secrets';
 
+import { discoverSearchPlan } from '@/lib/shopper/ask-market-filters';
+
 import { publicListingFromDetail, publicListingFromSearchVehicle, publicListingsContainForbiddenKey, assertPublicListing, rankPhotoLessListingsLast } from './allowlist';
 import { discoverClientIp, hashIpForLogs } from './client-ip';
-import { CORS_HEADERS, DISCOVER_SEARCH_MAX_PAGE } from './constants';
+import { CORS_HEADERS } from './constants';
 import { DiscoverApiError, discoverErrorBody, type DiscoverErrorCode } from './errors';
 import { enforceDiscoverRateLimit, type RateLimitStore } from './rate-limit';
+import { discoverResultWindow } from './results';
 import { parseDiscoverSearchBody, parseJsonBody, parseListingId } from './schema';
 
 export type DiscoverSearchPort = (params: {
@@ -62,22 +65,6 @@ function jsonResponse(status: number, body: unknown, extra?: Record<string, stri
     );
   }
   return new Response(JSON.stringify(body), { status, headers: mergeHeaders(extra) });
-}
-
-function toLiveFilters(input: ReturnType<typeof parseDiscoverSearchBody>['filters']): LiveSearchFilters {
-  const filters: LiveSearchFilters = {};
-  if (input.make) filters.make = input.make;
-  if (input.model) filters.model = input.model;
-  if (input.trim) filters.trim = input.trim;
-  if (input.year) filters.year = input.year;
-  if (input.year_min) filters.minYear = input.year_min;
-  if (input.year_max) filters.maxYear = input.year_max;
-  if (input.price_min) filters.minPrice = input.price_min;
-  if (input.price_max) filters.maxPrice = input.price_max;
-  if (input.miles_max) filters.maxMiles = input.miles_max;
-  if (input.condition) filters.condition = input.condition;
-  if (input.body_type) filters.bodyType = input.body_type;
-  return filters;
 }
 
 async function readJson(request: Request): Promise<unknown> {
@@ -140,7 +127,8 @@ export async function handleDiscoverSearch(request: Request, deps: DiscoverHandl
     rateHeaders = limited.headers;
 
     const body = parseDiscoverSearchBody(await readJson(request));
-    const filters = toLiveFilters(body.filters);
+    const planned = discoverSearchPlan({ filters: body.filters, radiusMiles: body.radius_miles });
+    const filters = planned.filters;
     const start = (body.page - 1) * body.page_size;
     const origin = deps.origin ?? new URL(request.url).origin;
 
@@ -149,7 +137,7 @@ export async function handleDiscoverSearch(request: Request, deps: DiscoverHandl
       ipHash: hashIpForLogs(ip),
       page: body.page,
       pageSize: body.page_size,
-      radiusMiles: body.radius_miles,
+      radiusMiles: planned.radiusMiles,
       hasFilters: Object.keys(filters).length > 0,
     }));
 
@@ -157,7 +145,7 @@ export async function handleDiscoverSearch(request: Request, deps: DiscoverHandl
       const found = await (deps.search ?? defaultSearch)({
         latitude: body.latitude,
         longitude: body.longitude,
-        radiusMiles: body.radius_miles,
+        radiusMiles: planned.radiusMiles,
         filters,
         rows: body.page_size,
         start,
@@ -176,8 +164,12 @@ export async function handleDiscoverSearch(request: Request, deps: DiscoverHandl
         .map(assertPublicListing),
     ));
 
-    const total = Math.min(result.numFound > 0 ? result.numFound : listings.length, DISCOVER_SEARCH_MAX_PAGE * body.page_size);
-    const totalPages = Math.max(1, Math.ceil(total / body.page_size));
+    const window = discoverResultWindow({
+      found: result.numFound > 0 ? result.numFound : listings.length,
+      returned: listings.length,
+      page: body.page,
+      pageSize: body.page_size,
+    });
 
     return jsonResponse(200, {
       success: true,
@@ -186,10 +178,11 @@ export async function handleDiscoverSearch(request: Request, deps: DiscoverHandl
         pagination: {
           page: body.page,
           page_size: body.page_size,
-          total,
-          total_pages: totalPages,
-          has_next_page: body.page < totalPages && listings.length >= body.page_size,
+          total: window.total,
+          total_pages: window.totalPages,
+          has_next_page: window.hasNextPage,
           has_previous_page: body.page > 1,
+          title: window.title,
         },
       },
     }, rateHeaders);

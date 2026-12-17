@@ -153,5 +153,66 @@ void main() {
       final filters = base.withQuery('   ');
       expect(identical(filters, base), isTrue);
     });
+    test('a follow-up keeps color, drivetrain, and powertrain', () {
+      const base = DiscoverFilters(
+        make: 'Toyota',
+        exteriorColor: 'Blue',
+        drivetrain: 'AWD',
+        powertrainType: 'HEV',
+        fuelType: 'Diesel',
+      );
+      final filters = base.withQuery('under \$30k');
+      expect(filters.make, 'Toyota');
+      expect(filters.priceMax, 30000);
+      expect(filters.exteriorColor, 'Blue');
+      expect(filters.drivetrain, 'AWD');
+      expect(filters.powertrainType, 'HEV');
+      expect(filters.fuelType, 'Diesel');
+    });
+  });
+
+  test('Ask filters replace the previous shop filters', () {
+    const previous = DiscoverFilters(
+      make: 'Toyota',
+      model: 'RAV4',
+      priceMax: 40000,
+      milesMax: 30000,
+      condition: 'used',
+    );
+    final next = DiscoverFilters.fromAskFilters({
+      'make': 'Honda,Toyota',
+      'bodyType': 'Minivan',
+      'maxPrice': 40000,
+      'exteriorColor': 'Blue',
+      'drivetrain': 'AWD',
+      'powertrainType': 'HEV',
+      'fuelType': 'Diesel',
+      'thirdRow': 1,
+      'radiusMiles': 40,
+      'drivetrainExtra': 'secret',
+    });
+    expect(next.make, 'Honda,Toyota');
+    expect(next.model, isNull);
+    expect(next.milesMax, isNull);
+    expect(next.condition, isNull);
+    expect(previous.make, 'Toyota');
+    expect(next.bodyType, 'Minivan');
+    expect(next.priceMax, 40000);
+    expect(next.exteriorColor, 'Blue');
+    expect(next.drivetrain, 'AWD');
+    expect(next.powertrainType, 'HEV');
+    expect(next.fuelType, 'Diesel');
+    expect(next.thirdRow, isTrue);
+    expect(next.radiusMiles, 40);
+    expect(next.toJson(), {
+      'make': 'Honda,Toyota',
+      'price_max': 40000,
+      'body_type': 'Minivan',
+      'exteriorColor': 'Blue',
+      'drivetrain': 'AWD',
+      'powertrainType': 'HEV',
+      'fuelType': 'Diesel',
+      'thirdRow': 1,
+    });
   });
 }

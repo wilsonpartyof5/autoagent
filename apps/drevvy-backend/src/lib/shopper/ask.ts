@@ -39,17 +39,18 @@ import { marketCheckFilterArgs, searchActiveCarsMcp, type LiveSearchFilters, typ
 import { payloadContainsSecret } from '@/lib/marketcheck/secrets';
 import { assertPublicListing, publicListingFromSearchVehicle, type PublicListing } from '@/lib/public-discover/allowlist';
 import { discoverClientIp } from '@/lib/public-discover/client-ip';
-import { DISCOVER_BODY_TYPES, DISCOVER_DAY_MS, DISCOVER_MINUTE_MS, DISCOVER_SEARCH_MAX_PAGE_SIZE } from '@/lib/public-discover/constants';
+import { DISCOVER_DAY_MS, DISCOVER_MINUTE_MS, DISCOVER_SEARCH_MAX_PAGE_SIZE } from '@/lib/public-discover/constants';
 import type { RateLimitStore } from '@/lib/public-discover/rate-limit';
-import { discoverFiltersSchema, type DiscoverFiltersInput } from '@/lib/public-discover/schema';
 import { searchResolvedInventory, type InventorySearchFailure } from '@/lib/query/inventory-search';
 import { askTextNamesVehicle, parseAskQuery } from '@/lib/query/deterministic-parse';
 import { canonicalBodyType, geocodeLocation, toMapboxPlace, type LocationData, type ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
-import { catalogMakeName, isCatalogModelName, joinSearchValues, splitSearchValues, spokenSearchList } from '@/lib/query/vehicle-lexicon';
+import { spokenSearchList } from '@/lib/query/vehicle-lexicon';
 import { completeShopperText, logParserFallback } from '@/lib/query/shopper-openai';
 import type { CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 import { createAdminClient } from '@/lib/supabase/admin';
 
+import { ASK_FILTER_TEXT, isAskFuel, isAskPowertrain } from './ask-filter-bounds';
+import { discoverSafeFilters, filtersForAskSearch } from './ask-market-filters';
 import { callAskModel, type AskModelContext, type AskModelResult } from './ask-model';
 import {
   mergeAskTurn,
@@ -371,7 +372,6 @@ function parseZip(value: unknown): string {
   return match[1];
 }
 
-const ASK_FILTER_TEXT = /^[A-Za-z0-9][A-Za-z0-9 .,'-]{0,79}$/;
 const ASK_TEXT_FIELDS = [
   'make', 'model', 'trim', 'bodyType', 'exteriorColor', 'interiorColor',
   'drivetrain', 'fuelType', 'powertrainType', 'condition',
@@ -458,67 +458,6 @@ export function roundAskCoordinate(value: number): number {
   return Number(value.toFixed(2));
 }
 
-function acceptedNameList(value: string | undefined, known: (part: string) => boolean): string | undefined {
-  if (!value || !value.includes(',')) return undefined;
-  const parts = splitSearchValues(value);
-  if (parts.length < 2 || parts.some((part) => !known(part))) return undefined;
-  return joinSearchValues(parts);
-}
-
-function discoverSafeFilters(filters: LiveSearchFilters | undefined): LiveSearchFilters {
-  if (!filters) return {};
-  const makeList = acceptedNameList(filters.make, (part) => catalogMakeName(part) != null);
-  const modelList = acceptedNameList(filters.model, isCatalogModelName);
-  const candidate: Record<string, unknown> = {};
-  if (filters.make && !filters.make.includes(',')) candidate.make = filters.make;
-  if (filters.model && !filters.model.includes(',')) candidate.model = filters.model;
-  if (filters.trim) candidate.trim = filters.trim;
-  if (filters.year != null) candidate.year = filters.year;
-  if (filters.year == null && filters.minYear != null) candidate.year_min = filters.minYear;
-  if (filters.year == null && filters.maxYear != null) candidate.year_max = filters.maxYear;
-  if (filters.minPrice != null) candidate.price_min = filters.minPrice;
-  if (filters.maxPrice != null) candidate.price_max = filters.maxPrice;
-  if (filters.maxMiles != null) candidate.miles_max = filters.maxMiles;
-  if (filters.condition) candidate.condition = filters.condition;
-  if (filters.bodyType && (DISCOVER_BODY_TYPES as readonly string[]).includes(filters.bodyType)) {
-    candidate.body_type = filters.bodyType;
-  }
-  const kept: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(candidate)) {
-    const one = discoverFiltersSchema.safeParse({ [key]: value });
-    if (one.success) kept[key] = value;
-  }
-  let parsed = discoverFiltersSchema.safeParse(kept);
-  if (!parsed.success) {
-    for (const issue of parsed.error.issues) {
-      const key = issue.path[0];
-      if (typeof key === 'string') delete kept[key];
-    }
-    parsed = discoverFiltersSchema.safeParse(kept);
-  }
-  if (!parsed.success) return {};
-  const safe = liveFiltersFromDiscover(parsed.data);
-  if (makeList) safe.make = makeList;
-  if (modelList) safe.model = modelList;
-  return safe;
-}
-
-function liveFiltersFromDiscover(input: DiscoverFiltersInput): LiveSearchFilters {
-  const filters: LiveSearchFilters = {};
-  if (input.make) filters.make = input.make;
-  if (input.model) filters.model = input.model;
-  if (input.trim) filters.trim = input.trim;
-  if (input.year != null) filters.year = input.year;
-  if (input.year_min != null) filters.minYear = input.year_min;
-  if (input.year_max != null) filters.maxYear = input.year_max;
-  if (input.price_min != null) filters.minPrice = input.price_min;
-  if (input.price_max != null) filters.maxPrice = input.price_max;
-  if (input.miles_max != null) filters.maxMiles = input.miles_max;
-  if (input.condition) filters.condition = input.condition;
-  if (input.body_type) filters.bodyType = input.body_type;
-  return filters;
-}
-
 export function publicAskFilters(canonical: CanonicalFilters, location?: string): Record<string, string | number> {
   const filters: Record<string, string | number> = {};
   const entries: Array<[string, string | number | undefined]> = [
@@ -549,9 +488,6 @@ export function publicAskFilters(canonical: CanonicalFilters, location?: string)
   if (place) filters.location = place.slice(0, ASK_LOCATION_MAX);
   return filters;
 }
-
-const ASK_POWERTRAINS = new Set(['BEV', 'HEV', 'PHEV', 'MHEV', 'FCEV', 'EREV', 'Combustion']);
-const ASK_FUELS = new Set(['Diesel']);
 
 /**
  * Keep only canonical public filter keys, and only values that would survive
@@ -602,9 +538,9 @@ export function sanitizeCarriedAskFilters(input: object): AskCarriedFilters {
   const color = carriedFilterText(ownValue(input, 'exteriorColor'));
   if (color) filters.exteriorColor = color;
   const powertrain = carriedFilterText(ownValue(input, 'powertrainType'));
-  if (powertrain && ASK_POWERTRAINS.has(powertrain)) filters.powertrainType = powertrain;
+  if (powertrain && isAskPowertrain(powertrain)) filters.powertrainType = powertrain;
   const fuel = carriedFilterText(ownValue(input, 'fuelType'));
-  if (fuel && ASK_FUELS.has(fuel)) filters.fuelType = fuel;
+  if (fuel && isAskFuel(fuel)) filters.fuelType = fuel;
   const drive = carriedFilterText(ownValue(input, 'drivetrain'));
   if (drive === 'AWD' || drive === '4WD' || drive === 'FWD' || drive === 'RWD') filters.drivetrain = drive;
   const radius = carriedFiniteNumber(ownValue(input, 'radiusMiles'));
@@ -1086,24 +1022,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
         })
         : undefined,
       search: async (params) => {
-        const safe = discoverSafeFilters(params.filters);
-        const powertrain = params.filters?.powertrainType;
-        if (powertrain && ASK_POWERTRAINS.has(powertrain)) safe.powertrainType = powertrain;
-        const fuel = params.filters?.fuelType;
-        if (fuel && ASK_FUELS.has(fuel)) safe.fuelType = fuel;
-        const color = params.filters?.exteriorColor;
-        if (typeof color === 'string' && ASK_FILTER_TEXT.test(color)) safe.exteriorColor = color;
-        const seats = params.filters?.seatingCapacity;
-        if (typeof seats === 'number' && Number.isInteger(seats) && seats >= 1 && seats <= 15) {
-          safe.seatingCapacity = seats;
-        }
-        const drive = params.filters?.drivetrain;
-        if (drive === 'AWD' || drive === '4WD' || drive === 'FWD' || drive === 'RWD') safe.drivetrain = drive;
-        if (params.filters?.thirdRow) {
-          safe.thirdRow = true;
-          delete safe.seatingCapacity;
-        }
-        const wire = { ...params, filters: safe };
+        const wire = { ...params, filters: filtersForAskSearch(params.filters) };
         logAppliedAskFilters(
           marketCheckFilterArgs({
             latitude: wire.latitude,
