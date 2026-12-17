@@ -12,7 +12,6 @@ import {
   DEAL_PHOTO_GLOBAL_PER_DAY,
   DEAL_PHOTO_LIST_CAP,
   DEAL_PHOTO_LOOKUP_CONCURRENCY,
-  DEAL_PHOTO_USER_PER_DAY,
   DEAL_PHOTO_USER_PER_MINUTE,
   dealPhotoLimitWindows,
   enrichShopperDealReads,
@@ -475,14 +474,13 @@ function limitHit(allowed: boolean, limit: number) {
 
 test('durable photo limits are checked before MarketCheck and a block or outage is photoUrl null', async () => {
   const windows = dealPhotoLimitWindows(SHOPPER);
+  assert.equal(windows.length, 2);
   assert.equal(windows[0]?.limit, DEAL_PHOTO_USER_PER_MINUTE);
   assert.equal(windows[0]?.bucket.startsWith('mc:photo:u:'), true);
   assert.equal(windows[0]?.bucket.endsWith(':m'), true);
-  assert.equal(windows[1]?.limit, DEAL_PHOTO_USER_PER_DAY);
-  assert.equal(windows[1]?.bucket.startsWith('mc:photo:u:'), true);
-  assert.equal(windows[1]?.bucket.endsWith(':d'), true);
-  assert.equal(windows[2]?.bucket, 'mc:photo:global:d');
-  assert.equal(windows[2]?.limit, DEAL_PHOTO_GLOBAL_PER_DAY);
+  assert.equal(windows.some((window) => window.bucket.startsWith('mc:photo:u:') && window.bucket.endsWith(':d')), false);
+  assert.equal(windows[1]?.bucket, 'mc:photo:global:d');
+  assert.equal(windows[1]?.limit, DEAL_PHOTO_GLOBAL_PER_DAY);
   for (const window of windows) {
     assert.equal(window.bucket.includes(SHOPPER), false);
     assert.equal(window.bucket.length >= 8 && window.bucket.length <= 180, true);
@@ -504,12 +502,12 @@ test('durable photo limits are checked before MarketCheck and a block or outage 
       return { photoUrls: [PHOTO] };
     },
   });
-  assert.deepEqual(events, ['limit', 'limit', 'limit', 'lookup']);
+  assert.deepEqual(events, ['limit', 'limit', 'lookup']);
   assert.equal(allowed[0]?.photoUrl, PHOTO);
   assert.equal(allowed[0]?.listingId, 'mc-photo-ok');
   assert.equal(allowed[0]?.vehicle.vin, VIN);
 
-  async function blocked(kind: 'minute' | 'day' | 'global') {
+  async function blocked(kind: 'minute' | 'global') {
     let lookups = 0;
     const enriched = await enrichShopperDealReads([openDeal('mc-photo-blocked', VIN)], {
       mode: 'list',
@@ -518,9 +516,8 @@ test('durable photo limits are checked before MarketCheck and a block or outage 
       store: {
         async hit(bucket, _windowStart, _windowMs, limit) {
           const minute = bucket.startsWith('mc:photo:u:') && bucket.endsWith(':m');
-          const day = bucket.startsWith('mc:photo:u:') && bucket.endsWith(':d');
           const global = bucket === 'mc:photo:global:d';
-          const deny = (kind === 'minute' && minute) || (kind === 'day' && day) || (kind === 'global' && global);
+          const deny = (kind === 'minute' && minute) || (kind === 'global' && global);
           return limitHit(!deny, limit);
         },
       },
@@ -537,8 +534,30 @@ test('durable photo limits are checked before MarketCheck and a block or outage 
     assert.equal(response.headers.get('cache-control'), 'private, no-store');
   }
   await blocked('minute');
-  await blocked('day');
   await blocked('global');
+
+  let dayLookups = 0;
+  const dayBuckets: string[] = [];
+  const dayAllowed = await enrichShopperDealReads([openDeal('mc-photo-no-user-day', VIN)], {
+    mode: 'detail',
+    subject: SHOPPER,
+    nowMs: LIMIT_NOW,
+    store: {
+      async hit(bucket, _windowStart, _windowMs, limit) {
+        dayBuckets.push(bucket);
+        const userDay = bucket.startsWith('mc:photo:u:') && bucket.endsWith(':d');
+        return limitHit(!userDay, limit);
+      },
+    },
+    lookup: async () => {
+      dayLookups += 1;
+      return { photoUrls: [PHOTO] };
+    },
+  });
+  assert.equal(dayLookups, 1);
+  assert.equal(dayAllowed[0]?.photoUrl, PHOTO);
+  assert.equal(dayBuckets.some((bucket) => bucket.startsWith('mc:photo:u:') && bucket.endsWith(':d')), false);
+  assert.equal(dayBuckets.includes('mc:photo:global:d'), true);
 
   let unavailableLookups = 0;
   const unavailable = await enrichShopperDealReads([openDeal('mc-photo-down', VIN)], {

@@ -9,7 +9,6 @@ import { MemoryRateLimitStore, type RateLimitStore } from '@/lib/public-discover
 import { DurableRateLimitUnavailable, takeDurableLimits } from '@/lib/shopper/durable-rate-limit';
 
 import {
-  LISTING_CAR_IP_PER_DAY,
   ListingCarRateLimited,
   enforceListingCarDailyCap,
   listingCarLimitWindows,
@@ -18,31 +17,54 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-test('listing car caps are global and per IP on the existing counter', () => {
+test('listing car caps keep the global day breaker and skip the per-IP day bucket', () => {
   const windows = listingCarLimitWindows('203.0.113.10');
+  assert.equal(windows.length, 1);
   assert.equal(windows[0]?.bucket, 'mc:car:shop:g:d');
-  assert.equal(windows[1]?.bucket.startsWith('mc:car:shop:ip:'), true);
   assert.equal(windows[0]?.limit, 2_000);
-  assert.equal(windows[1]?.limit, LISTING_CAR_IP_PER_DAY);
-  assert.equal((windows[1]?.bucket.length ?? 0) >= 8 && (windows[1]?.bucket.length ?? 0) <= 180, true);
-  assert.notEqual(listingCarLimitWindows('203.0.113.11')[1]?.bucket, windows[1]?.bucket);
+  assert.equal(windows.some((window) => window.bucket.includes(':ip:')), false);
+  assert.equal(listingCarLimitWindows('203.0.113.11')[0]?.bucket, windows[0]?.bucket);
   const listing = readFileSync(join(HERE, 'listing-car.ts'), 'utf8');
   const enforceAt = listing.indexOf('await enforceListingCarDailyCap()');
   const recordAt = listing.indexOf('recordMarketCheckCall(LISTING_CAR_ENDPOINT)');
   assert.equal(enforceAt > 0 && recordAt > enforceAt, true);
 });
 
-test('the per-IP listing cap stops the next paid call', async () => {
+test('the old per-IP listing cap does not stop the next paid call', async () => {
   const store = new MemoryRateLimitStore();
   const nowMs = Date.parse('2026-11-22T18:00:00.000Z');
-  for (let i = 0; i < LISTING_CAR_IP_PER_DAY; i += 1) {
-    await withListingCarLimits({ ip: '203.0.113.10', store, nowMs }, () => enforceListingCarDailyCap());
+  const buckets = new Set<string>();
+  const counting: RateLimitStore = {
+    async hit(bucket, windowStartMs, windowMs, limit, now) {
+      buckets.add(bucket);
+      return store.hit(bucket, windowStartMs, windowMs, limit, now);
+    },
+  };
+  for (let i = 0; i < 101; i += 1) {
+    await withListingCarLimits({ ip: '203.0.113.10', store: counting, nowMs }, () => enforceListingCarDailyCap());
   }
+  assert.equal([...buckets].some((bucket) => bucket.includes(':ip:')), false);
+  assert.equal(buckets.has('mc:car:shop:g:d'), true);
+
+  let globalHits = 0;
+  const blocking: RateLimitStore = {
+    async hit(bucket) {
+      assert.equal(bucket, 'mc:car:shop:g:d');
+      globalHits += 1;
+      return {
+        allowed: globalHits <= 1,
+        count: globalHits,
+        limit: 1,
+        remaining: 0,
+        resetAtMs: nowMs + 86_400_000,
+      };
+    },
+  };
+  await withListingCarLimits({ ip: '203.0.113.10', store: blocking, nowMs }, () => enforceListingCarDailyCap());
   await assert.rejects(
-    () => withListingCarLimits({ ip: '203.0.113.10', store, nowMs }, () => enforceListingCarDailyCap()),
+    () => withListingCarLimits({ ip: '198.51.100.10', store: blocking, nowMs }, () => enforceListingCarDailyCap()),
     (error: unknown) => error instanceof ListingCarRateLimited,
   );
-  await withListingCarLimits({ ip: '203.0.113.11', store, nowMs }, () => enforceListingCarDailyCap());
 });
 
 test('a listing lookup outside the cap context is not counted', async () => {
@@ -56,7 +78,7 @@ test('discover and inventory detail fetches do not spend the deal or OTD cap', a
   const counting: RateLimitStore = {
     async hit(bucket, windowStartMs, windowMs, limit, now) {
       hits += 1;
-      assert.equal(bucket.startsWith('mc:car:shop:'), true);
+      assert.equal(bucket, 'mc:car:shop:g:d');
       return store.hit(bucket, windowStartMs, windowMs, limit, now);
     },
   };
@@ -65,7 +87,7 @@ test('discover and inventory detail fetches do not spend the deal or OTD cap', a
     { ip: '198.51.100.10', store: counting, nowMs },
     () => enforceListingCarDailyCap(),
   );
-  assert.equal(hits, 2);
+  assert.equal(hits, 1);
 
   const root = join(HERE, '../..');
   const handlers = readFileSync(join(root, 'lib/public-discover/handlers.ts'), 'utf8');

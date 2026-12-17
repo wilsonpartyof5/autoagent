@@ -22,11 +22,9 @@ import type { CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 
 import {
   ASK_CONVERSATION_INFO,
-  ASK_PER_DAY,
-  ASK_PER_HOUR,
-  ASK_PER_IP_HOUR,
   askLimitWindows,
   allowAskFilterFields,
+  enforceAskLimit,
   handleConsumerAsk,
   issueAskConversationId,
   roundAskCoordinate,
@@ -379,22 +377,32 @@ test('a conversation id is signed for this shopper and is not stored', async () 
   assert.equal(route.includes('.insert('), false);
 });
 
-test('ask is limited to 20 an hour and 100 a day per shopper', async () => {
+test('authenticated ask is not blocked by the old hourly or daily caps', async () => {
   const windows = askLimitWindows(USER, '203.0.113.10', testEnv());
-  assert.equal(windows[0]?.limit, ASK_PER_HOUR);
-  assert.equal(windows[1]?.limit, ASK_PER_DAY);
-  assert.equal(windows[2]?.limit, ASK_PER_IP_HOUR);
-  assert.equal(windows[0]?.windowMs, 60 * 60 * 1000);
-  assert.equal(windows[2]?.bucket.includes('203.0.113.10'), false);
-  const store = new MemoryRateLimitStore();
-  const { deps } = harness({ store });
-  for (let i = 0; i < ASK_PER_HOUR; i += 1) {
+  assert.deepEqual(windows, []);
+  const hits: string[] = [];
+  const store = {
+    async hit(bucket: string) {
+      hits.push(bucket);
+      throw new Error(`ask bucket ${bucket} should not be counted`);
+    },
+  };
+  for (let i = 0; i < 101; i += 1) {
+    await enforceAskLimit({
+      userId: USER,
+      ip: '203.0.113.10',
+      nowMs: 1_700_000_000_000,
+      store,
+      env: testEnv(),
+    });
+  }
+  assert.deepEqual(hits, []);
+
+  const { deps } = harness({ store: new MemoryRateLimitStore() });
+  for (let i = 0; i < 21; i += 1) {
     const response = await handleConsumerAsk(askRequest({ message: FORT_MILL }), deps);
     assert.equal(response.status, 200);
   }
-  const limited = await handleConsumerAsk(askRequest({ message: FORT_MILL }), deps);
-  assert.equal(limited.status, 429);
-  assertConsumerError(await errorBody(limited), 'rate_limited');
 });
 
 test('ask logs a user hash, status, and latency only', async () => {
@@ -491,36 +499,23 @@ test('a dealer membership is the same user_dealerships check, and ask spends no 
   assert.match(search, /searchActiveCarsMcp/);
 });
 
-test('ask limits each IP to 60 an hour on the same counter', async () => {
+test('authenticated ask does not count the old per-IP hourly bucket', async () => {
   const ip = '203.0.113.50';
-  const windows = askLimitWindows(USER, ip, testEnv());
-  assert.equal(windows[2]?.limit, ASK_PER_IP_HOUR);
-  assert.equal(windows[2]?.windowMs, 60 * 60 * 1000);
-  assert.equal(windows[2]?.bucket.includes(ip), false);
-  const store = new MemoryRateLimitStore();
-  for (let i = 0; i < ASK_PER_IP_HOUR; i += 1) {
+  assert.deepEqual(askLimitWindows(USER, ip, testEnv()), []);
+  const hits: string[] = [];
+  const store = {
+    async hit(bucket: string) {
+      hits.push(bucket);
+      return { allowed: false, count: 61, limit: 60, remaining: 0, resetAtMs: 0 };
+    },
+  };
+  for (let i = 0; i < 3; i += 1) {
     const userId = `22222222-2222-4222-8222-${String(i).padStart(12, '0')}`;
     const { deps } = harness({ store, requireAuth: async () => ({ userId }) });
     const response = await handleConsumerAsk(askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', ip), deps);
     assert.equal(response.status, 200);
   }
-  const blocked = harness({
-    store,
-    requireAuth: async () => ({ userId: '33333333-3333-4333-8333-333333333333' }),
-  });
-  const limited = await handleConsumerAsk(askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', ip), blocked.deps);
-  assert.equal(limited.status, 429);
-  assertConsumerError(await errorBody(limited), 'rate_limited');
-
-  const other = harness({
-    store,
-    requireAuth: async () => ({ userId: '44444444-4444-4444-8444-444444444444' }),
-  });
-  const allowed = await handleConsumerAsk(
-    askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', '198.51.100.8'),
-    other.deps,
-  );
-  assert.equal(allowed.status, 200);
+  assert.deepEqual(hits, []);
 });
 
 test('the model reply and the listings omit dealer phone, email, and name', async () => {
@@ -817,44 +812,24 @@ test('ask checks content-length, then the rate limit, then the dealer, then the 
   assert.equal(calls.length, 0);
 });
 
-test('a rotated x-forwarded-for does not escape the IP cap', async () => {
-  const vercelIp = '203.0.113.77';
-  const store = new MemoryRateLimitStore();
-  for (let i = 0; i < ASK_PER_IP_HOUR; i += 1) {
-    const userId = `55555555-5555-4555-8555-${String(i).padStart(12, '0')}`;
-    const { deps } = harness({ store, requireAuth: async () => ({ userId }) });
-    const response = await handleConsumerAsk(
-      askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', vercelIp, `198.51.100.${i}`),
-      deps,
-    );
-    assert.equal(response.status, 200, `request ${i}`);
-  }
-  let lookups = 0;
-  const blocked = harness({
-    store,
-    dealerLookup: async () => {
-      lookups += 1;
-      return true;
+test('a rotated x-forwarded-for does not create an Ask IP bucket', async () => {
+  const hits: string[] = [];
+  const store = {
+    async hit(bucket: string) {
+      hits.push(bucket);
+      return { allowed: false, count: 1, limit: 1, remaining: 0, resetAtMs: 0 };
     },
-    requireAuth: async () => ({ userId: '66666666-6666-4666-8666-666666666666' }),
-  });
-  const limited = await handleConsumerAsk(
-    askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', vercelIp, '203.0.113.200'),
-    blocked.deps,
-  );
-  assert.equal(limited.status, 429);
-  assertConsumerError(await errorBody(limited), 'rate_limited');
-  assert.equal(lookups, 0);
-
-  const other = harness({
+  };
+  const { deps } = harness({
     store,
-    requireAuth: async () => ({ userId: '77777777-7777-4777-8777-777777777777' }),
+    requireAuth: async () => ({ userId: '55555555-5555-4555-8555-000000000001' }),
   });
-  const allowed = await handleConsumerAsk(
-    askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', '198.51.100.9', vercelIp),
-    other.deps,
+  const response = await handleConsumerAsk(
+    askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', '203.0.113.77', '198.51.100.4'),
+    deps,
   );
-  assert.equal(allowed.status, 200);
+  assert.equal(response.status, 200);
+  assert.deepEqual(hits, []);
 });
 
 test('discover schema drops one bad field before the resolver', async () => {

@@ -9,12 +9,9 @@ import { PGlite } from '@electric-sql/pglite';
 import { MemoryRateLimitStore, type RateLimitStore } from '@/lib/public-discover/rate-limit';
 
 import {
-  ASK_CHAT_DAY_COPY,
   ASK_CHAT_DELETE_PER_MINUTE,
   ASK_CHAT_MINUTE_COPY,
-  ASK_CHAT_READ_PER_DAY,
   ASK_CHAT_READ_PER_MINUTE,
-  ASK_CHAT_WRITE_PER_DAY,
   ASK_CHAT_WRITE_PER_MINUTE,
   askChatLimitWindows,
   enforceAskChatLimit,
@@ -652,16 +649,16 @@ test('the page filter selects older rows and the next chat id on a tie', () => {
 
 test('ask chat reads and writes are rate limited before the chat is stored', async () => {
   assert.equal(ASK_CHAT_READ_PER_MINUTE, 60);
-  assert.equal(ASK_CHAT_READ_PER_DAY, 2_000);
   assert.equal(ASK_CHAT_WRITE_PER_MINUTE, 30);
-  assert.equal(ASK_CHAT_WRITE_PER_DAY, 500);
   assert.equal(ASK_CHAT_DELETE_PER_MINUTE, 30);
   const read = askChatLimitWindows('shopper-1', 'read');
   const write = askChatLimitWindows('shopper-1', 'write');
   const remove = askChatLimitWindows('shopper-1', 'delete');
   for (const windows of [read, write, remove]) {
+    assert.equal(windows.length, 1);
     assert.equal(windows[0]?.windowMs, 60_000);
-    assert.equal(windows[1]?.windowMs, 86_400_000);
+    assert.equal(windows[0]?.bucket.endsWith(':m'), true);
+    assert.equal(windows.some((window) => window.bucket.endsWith(':d')), false);
     for (const window of windows) {
       assert.equal(window.bucket.length >= 8 && window.bucket.length <= 180, true);
       assert.equal(window.bucket.includes('shopper-1'), false);
@@ -695,30 +692,36 @@ test('ask chat reads and writes are rate limited before the chat is stored', asy
   assert.equal(repo.rows[0]?.title, `save ${ASK_CHAT_WRITE_PER_MINUTE - 1}`);
 
   const dayStore = new MemoryRateLimitStore();
-  let nowMs = Date.parse('2026-12-15T12:00:00.000Z');
-  for (let index = 0; index < ASK_CHAT_WRITE_PER_DAY; index += 1) {
-    if (index > 0 && index % ASK_CHAT_WRITE_PER_MINUTE === 0) nowMs += 60_000;
-    await enforceAskChatLimit({
-      userId: 'shopper-day',
-      kind: 'write',
-      nowMs,
-      store: dayStore,
-      env: { NODE_ENV: 'test' },
-    });
-  }
-  nowMs += 60_000;
-  await assert.rejects(
-    () => enforceAskChatLimit({
-      userId: 'shopper-day',
-      kind: 'write',
-      nowMs,
-      store: dayStore,
-      env: { NODE_ENV: 'test' },
-    }),
-    (error: unknown) => error instanceof ShopperDealError
-      && error.status === 429
-      && error.message === ASK_CHAT_DAY_COPY,
-  );
+  const nowMs = Date.parse('2026-12-15T12:00:00.000Z');
+  const dayHits: string[] = [];
+  const denyingDay: RateLimitStore = {
+    async hit(bucket, windowStartMs, windowMs, limit) {
+      dayHits.push(bucket);
+      const denied = bucket.endsWith(':d');
+      return {
+        allowed: !denied,
+        count: denied ? limit + 1 : 1,
+        limit,
+        remaining: denied ? 0 : limit - 1,
+        resetAtMs: windowStartMs + windowMs,
+      };
+    },
+  };
+  await enforceAskChatLimit({
+    userId: 'shopper-day',
+    kind: 'write',
+    nowMs,
+    store: denyingDay,
+    env: { NODE_ENV: 'test' },
+  });
+  assert.equal(dayHits.some((bucket) => bucket.endsWith(':d')), false);
+  await enforceAskChatLimit({
+    userId: 'shopper-day',
+    kind: 'write',
+    nowMs: nowMs + 60_000,
+    store: dayStore,
+    env: { NODE_ENV: 'test' },
+  });
 
   const failing: RateLimitStore = {
     async hit() {

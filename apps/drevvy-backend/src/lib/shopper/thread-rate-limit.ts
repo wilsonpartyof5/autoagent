@@ -7,7 +7,6 @@ import { ShopperDealError } from './deals';
 import { DurableRateLimitUnavailable, takeDurableLimits, type DurableWindow } from './durable-rate-limit';
 
 export const SHOPPER_MESSAGE_USER_PER_MINUTE = 20;
-export const SHOPPER_MESSAGE_USER_PER_DAY = 200;
 export const SHOPPER_MESSAGE_DEAL_PER_MINUTE = 10;
 
 export const SHOPPER_MESSAGE_MINUTE_COPY = 'Slow down a little. Try again in a minute.';
@@ -32,7 +31,6 @@ export function shopperMessageLimitWindows(userId: string, dealId: string): Dura
   const deal = subjectKey(dealId);
   return [
     { bucket: `msg:u:${user}:m`, windowMs: DISCOVER_MINUTE_MS, limit: SHOPPER_MESSAGE_USER_PER_MINUTE },
-    { bucket: `msg:u:${user}:d`, windowMs: DISCOVER_DAY_MS, limit: SHOPPER_MESSAGE_USER_PER_DAY },
     { bucket: `msg:d:${deal}:m`, windowMs: DISCOVER_MINUTE_MS, limit: SHOPPER_MESSAGE_DEAL_PER_MINUTE },
   ];
 }

@@ -13,14 +13,12 @@ import { listSavedCars, saveSavedCar, type SavedCarDeps, type SavedCarView } fro
  *
  * Each allowed list can live-read up to 50 listings, and MarketCheck forbids
  * caching that detail. 10 a minute covers opening Saved, a refresh, and a few
- * returns from a car. A client looping faster than that is refused. 200 a day
- * matches the shopper message day cap, so a normal day of browsing stays under
- * it while a client sitting on the minute cap is stopped after 20 minutes.
+ * returns from a car. A client looping faster than that is refused. Signed-in
+ * shoppers have no daily cap.
  *
  * Buckets are hashes of the shopper id. No new table or RPC.
  */
 export const SAVED_CAR_LIST_PER_MINUTE = 10;
-export const SAVED_CAR_LIST_PER_DAY = 200;
 
 export const SAVED_CAR_LIST_MINUTE_COPY = 'Slow down a little. Try again in a minute.';
 export const SAVED_CAR_LIST_DAY_COPY = 'Slow down a little. Try again tomorrow.';
@@ -29,13 +27,11 @@ export const SAVED_CAR_LIST_UNAVAILABLE_COPY = 'Saved cars are paused. Try again
 /**
  * POST /api/consumer/saved-cars. A new heart can live-read one listing.
  * 30 a minute covers tapping hearts through a results page, including a retry.
- * 200 a day matches the list cap, so a normal day of saving stays under it
- * while a client sitting on the minute cap stops after about seven minutes.
- * Separate buckets from GET, so opening Saved does not spend the save budget.
+ * Signed-in shoppers have no daily cap. Separate buckets from GET, so opening
+ * Saved does not spend the save budget.
  * The limiter fails closed when the counter is down, same as the list.
  */
 export const SAVED_CAR_SAVE_PER_MINUTE = 30;
-export const SAVED_CAR_SAVE_PER_DAY = 200;
 
 export const SAVED_CAR_SAVE_MINUTE_COPY = 'Slow down a little. Try again in a minute.';
 export const SAVED_CAR_SAVE_DAY_COPY = 'Slow down a little. Try again tomorrow.';
@@ -58,7 +54,6 @@ export function savedCarListLimitWindows(userId: string): DurableWindow[] {
   const user = subjectKey(userId);
   return [
     { bucket: `get:sav:u:${user}:m`, windowMs: DISCOVER_MINUTE_MS, limit: SAVED_CAR_LIST_PER_MINUTE },
-    { bucket: `get:sav:u:${user}:d`, windowMs: DISCOVER_DAY_MS, limit: SAVED_CAR_LIST_PER_DAY },
   ];
 }
 
@@ -66,7 +61,6 @@ export function savedCarSaveLimitWindows(userId: string): DurableWindow[] {
   const user = subjectKey(userId);
   return [
     { bucket: `post:sav:u:${user}:m`, windowMs: DISCOVER_MINUTE_MS, limit: SAVED_CAR_SAVE_PER_MINUTE },
-    { bucket: `post:sav:u:${user}:d`, windowMs: DISCOVER_DAY_MS, limit: SAVED_CAR_SAVE_PER_DAY },
   ];
 }
 

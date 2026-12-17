@@ -11,6 +11,7 @@ import {
 import { ListingCarRateLimited } from '../marketcheck/listing-car-limit';
 import { payloadContainsSecret, redactSecrets } from '../marketcheck/secrets';
 
+import { optionalVerifiedShopper } from '@/lib/consumer/auth';
 import { appliedFilterChips, discoverSearchPlan } from '@/lib/shopper/ask-market-filters';
 import { matchListingsToFilters, priceInsideBudget } from '@/lib/query/listing-filter';
 
@@ -40,7 +41,25 @@ export type DiscoverHandlerDeps = {
   search?: DiscoverSearchPort;
   detail?: DiscoverDetailPort;
   origin?: string;
+  /**
+   * Test seam. Production calls optionalVerifiedShopper, which uses
+   * verifyBearerToken and Supabase auth.getUser. A null result keeps
+   * anonymous per-IP limits and never 401s this route.
+   */
+  shopperAuth?: (request: Request) => Promise<{ userId: string } | null>;
 };
+
+/** Valid shopper JWT skips per-IP buckets. Missing or bad tokens stay anonymous. */
+async function discoverSkipsIpLimits(request: Request, deps: DiscoverHandlerDeps): Promise<boolean> {
+  try {
+    const verified = deps.shopperAuth
+      ? await deps.shopperAuth(request)
+      : await optionalVerifiedShopper(request);
+    return typeof verified?.userId === 'string' && verified.userId.length > 0;
+  } catch {
+    return false;
+  }
+}
 
 function mergeHeaders(...groups: Array<Record<string, string> | undefined>): Headers {
   const headers = new Headers();
@@ -124,6 +143,7 @@ export async function handleDiscoverSearch(request: Request, deps: DiscoverHandl
       nowMs: deps.nowMs,
       store: deps.rateLimitStore,
       env: deps.rateLimitEnv,
+      skipIpBuckets: await discoverSkipsIpLimits(request, deps),
     });
     rateHeaders = limited.headers;
 
@@ -220,14 +240,16 @@ export async function handleDiscoverListing(
       nowMs: deps.nowMs,
       store: deps.rateLimitStore,
       env: deps.rateLimitEnv,
+      skipIpBuckets: await discoverSkipsIpLimits(request, deps),
     });
     rateHeaders = limited.headers;
 
     const listingId = parseListingId(listingIdRaw);
     const origin = deps.origin ?? new URL(request.url).origin;
 
-    // Ignore client x-drevvy-subject. This route has no shopper session, so the
-    // header cannot be checked and would let a caller spoof usage attribution.
+    // Ignore client x-drevvy-subject. Optional Authorization is verified with
+    // Supabase auth.getUser and only skips per-IP buckets. This header is not
+    // a session and cannot attribute usage.
     const listing = await withMarketCheckContext({ origin }, async () => {
       const detail = await (deps.detail ?? defaultDetail)(listingId);
       if (!detail) return null;

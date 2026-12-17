@@ -11,25 +11,18 @@ import { DurableRateLimitUnavailable, takeDurableLimits, type DurableWindow } fr
  * No new table or RPC. The limiter fails closed when the counter is down,
  * same as other shopper routes.
  *
- * GET is 60 a minute and 2,000 a day. A sync opens the newest page and may
- * follow a few cursors. That covers a refresh and walking the account cap.
- * A client looping faster than once a second is refused. The day cap stops a
- * client that sits on the minute cap.
+ * Signed-in shoppers have no daily cap. The minute buckets stay so a client
+ * looping faster than the burst guard is refused.
  *
- * PUT is 30 a minute and 500 a day. Saving a chat while typing stays under
- * the minute cap. A client that keeps saving every second stops after a
- * minute, and the day cap stops that pattern from running all day.
- *
- * DELETE is 30 a minute and 200 a day, in its own buckets, so a delete burst
- * does not spend the save budget and a save does not block a delete.
+ * GET is 60 a minute. A sync opens the newest page and may follow a few
+ * cursors. PUT is 30 a minute. DELETE is 30 a minute, in its own bucket, so
+ * a delete burst does not spend the save budget and a save does not block
+ * a delete.
  */
 
 export const ASK_CHAT_READ_PER_MINUTE = 60;
-export const ASK_CHAT_READ_PER_DAY = 2_000;
 export const ASK_CHAT_WRITE_PER_MINUTE = 30;
-export const ASK_CHAT_WRITE_PER_DAY = 500;
 export const ASK_CHAT_DELETE_PER_MINUTE = 30;
-export const ASK_CHAT_DELETE_PER_DAY = 200;
 
 export const ASK_CHAT_MINUTE_COPY = 'Slow down a little. Try again in a minute.';
 export const ASK_CHAT_DAY_COPY = 'Slow down a little. Try again tomorrow.';
@@ -55,18 +48,15 @@ export function askChatLimitWindows(userId: string, kind: AskChatLimitKind): Dur
   if (kind === 'read') {
     return [
       { bucket: `get:ask:u:${user}:m`, windowMs: DISCOVER_MINUTE_MS, limit: ASK_CHAT_READ_PER_MINUTE },
-      { bucket: `get:ask:u:${user}:d`, windowMs: DISCOVER_DAY_MS, limit: ASK_CHAT_READ_PER_DAY },
     ];
   }
   if (kind === 'write') {
     return [
       { bucket: `put:ask:u:${user}:m`, windowMs: DISCOVER_MINUTE_MS, limit: ASK_CHAT_WRITE_PER_MINUTE },
-      { bucket: `put:ask:u:${user}:d`, windowMs: DISCOVER_DAY_MS, limit: ASK_CHAT_WRITE_PER_DAY },
     ];
   }
   return [
     { bucket: `del:ask:u:${user}:m`, windowMs: DISCOVER_MINUTE_MS, limit: ASK_CHAT_DELETE_PER_MINUTE },
-    { bucket: `del:ask:u:${user}:d`, windowMs: DISCOVER_DAY_MS, limit: ASK_CHAT_DELETE_PER_DAY },
   ];
 }
 

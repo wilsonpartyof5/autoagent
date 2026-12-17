@@ -5,20 +5,16 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { GET as getSavedCars } from '../../app/api/consumer/saved-cars/route';
-import { DISCOVER_DAY_MS, DISCOVER_MINUTE_MS } from '@/lib/public-discover/constants';
+import { DISCOVER_MINUTE_MS } from '@/lib/public-discover/constants';
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 
 import { McpQuotaError } from '../marketcheck/mcp-client';
 import { ShopperDealError, shopperPrivateError, shopperPrivateJson } from './deals';
 import {
-  SAVED_CAR_LIST_DAY_COPY,
   SAVED_CAR_LIST_MINUTE_COPY,
-  SAVED_CAR_LIST_PER_DAY,
   SAVED_CAR_LIST_PER_MINUTE,
   SAVED_CAR_LIST_UNAVAILABLE_COPY,
-  SAVED_CAR_SAVE_DAY_COPY,
   SAVED_CAR_SAVE_MINUTE_COPY,
-  SAVED_CAR_SAVE_PER_DAY,
   SAVED_CAR_SAVE_PER_MINUTE,
   SAVED_CAR_SAVE_UNAVAILABLE_COPY,
   readSavedCarList,
@@ -451,16 +447,14 @@ test('a heart save still looks up one car and does not spend a key', async () =>
 
 test('a tight saved-car refresh is 429 before any listing lookup', async () => {
   assert.equal(SAVED_CAR_LIST_PER_MINUTE, 10);
-  assert.equal(SAVED_CAR_LIST_PER_DAY, 200);
   const windows = savedCarListLimitWindows('shopper-1');
+  assert.equal(windows.length, 1);
   assert.equal(windows[0]?.limit, SAVED_CAR_LIST_PER_MINUTE);
   assert.equal(windows[0]?.windowMs, DISCOVER_MINUTE_MS);
-  assert.equal(windows[1]?.limit, SAVED_CAR_LIST_PER_DAY);
-  assert.equal(windows[1]?.windowMs, 86_400_000);
+  assert.equal(windows[0]?.bucket.endsWith(':d'), false);
   for (const window of windows) {
     assert.equal(window.bucket.length >= 8 && window.bucket.length <= 180, true);
   }
-  assert.notEqual(windows[0]?.bucket, windows[1]?.bucket);
   assert.notEqual(
     savedCarListLimitWindows('shopper-1')[0]?.bucket,
     savedCarListLimitWindows('shopper-2')[0]?.bucket,
@@ -515,12 +509,14 @@ test('a tight saved-car refresh is 429 before any listing lookup', async () => {
   assert.equal(later.length, 1);
 });
 
-test('the saved-car day cap returns 429 and does not read another listing', async () => {
-  const store = new MemoryRateLimitStore();
+test('a signed-in saved-car list does not consult a per-user day bucket', async () => {
+  const windows = savedCarListLimitWindows('shopper-1');
+  assert.equal(windows.some((window) => window.bucket.endsWith(':d')), false);
   const repo = memoryRepo();
   repo.rows.push(savedRow('shopper-1', 1));
   let lookups = 0;
-  const deps = {
+  const hits: string[] = [];
+  const listed = await readSavedCarList('shopper-1', {
     repo,
     ownsDeal: async () => false,
     lookup: async () => {
@@ -528,32 +524,25 @@ test('the saved-car day cap returns 429 and does not read another listing', asyn
       return null;
     },
     now: new Date(MINUTE),
-  };
-  const minutes = Math.ceil(SAVED_CAR_LIST_PER_DAY / SAVED_CAR_LIST_PER_MINUTE);
-  for (let minute = 0; minute < minutes; minute += 1) {
-    const slots = Math.min(
-      SAVED_CAR_LIST_PER_MINUTE,
-      SAVED_CAR_LIST_PER_DAY - minute * SAVED_CAR_LIST_PER_MINUTE,
-    );
-    for (let slot = 0; slot < slots; slot += 1) {
-      await readSavedCarList('shopper-1', deps, {
-        store,
-        nowMs: MINUTE + minute * DISCOVER_MINUTE_MS,
-      });
-    }
-  }
-  assert.equal(lookups, SAVED_CAR_LIST_PER_DAY);
-  await assert.rejects(
-    () => readSavedCarList('shopper-1', deps, {
-      store,
-      nowMs: MINUTE + minutes * DISCOVER_MINUTE_MS,
-    }),
-    (error: unknown) => error instanceof ShopperDealError
-      && error.status === 429
-      && error.code === 'rate_limited'
-      && error.message === SAVED_CAR_LIST_DAY_COPY,
-  );
-  assert.equal(lookups, SAVED_CAR_LIST_PER_DAY);
+  }, {
+    nowMs: MINUTE,
+    store: {
+      async hit(bucket, windowStartMs, windowMs, limit) {
+        hits.push(bucket);
+        const denied = bucket.endsWith(':d');
+        return {
+          allowed: !denied,
+          count: denied ? limit + 1 : 1,
+          limit,
+          remaining: denied ? 0 : limit - 1,
+          resetAtMs: windowStartMs + windowMs,
+        };
+      },
+    },
+  });
+  assert.equal(listed.length, 1);
+  assert.equal(lookups, 1);
+  assert.equal(hits.some((bucket) => bucket.endsWith(':d')), false);
 });
 
 test('a down saved-car limiter does not call MarketCheck', async () => {
@@ -641,16 +630,14 @@ test('a repeat save of the same car does not call MarketCheck again', async () =
 
 test('a tight heart-save loop is 429 before any listing lookup', async () => {
   assert.equal(SAVED_CAR_SAVE_PER_MINUTE, 30);
-  assert.equal(SAVED_CAR_SAVE_PER_DAY, 200);
   const windows = savedCarSaveLimitWindows('shopper-1');
+  assert.equal(windows.length, 1);
   assert.equal(windows[0]?.limit, SAVED_CAR_SAVE_PER_MINUTE);
   assert.equal(windows[0]?.windowMs, DISCOVER_MINUTE_MS);
-  assert.equal(windows[1]?.limit, SAVED_CAR_SAVE_PER_DAY);
-  assert.equal(windows[1]?.windowMs, DISCOVER_DAY_MS);
+  assert.equal(windows[0]?.bucket.endsWith(':d'), false);
   for (const window of windows) {
     assert.equal(window.bucket.length >= 8 && window.bucket.length <= 180, true);
   }
-  assert.notEqual(windows[0]?.bucket, windows[1]?.bucket);
   assert.notEqual(windows[0]?.bucket, savedCarListLimitWindows('shopper-1')[0]?.bucket);
   assert.notEqual(
     savedCarSaveLimitWindows('shopper-1')[0]?.bucket,
@@ -689,45 +676,38 @@ test('a tight heart-save loop is 429 before any listing lookup', async () => {
   assert.equal(lookups, SAVED_CAR_SAVE_PER_MINUTE + 1);
 });
 
-test('the saved-car save day cap returns 429 and does not read another listing', async () => {
-  const store = new MemoryRateLimitStore();
-  const repo = memoryRepo();
+test('a signed-in saved-car save does not consult a per-user day bucket', async () => {
+  const windows = savedCarSaveLimitWindows('shopper-1');
+  assert.equal(windows.some((window) => window.bucket.endsWith(':d')), false);
   let lookups = 0;
-  const deps = {
-    repo,
+  const hits: string[] = [];
+  const saved = await saveLimitedSavedCar('shopper-1', { listingId: 'mc-day-1' }, {
+    repo: memoryRepo(),
     ownsDeal: async () => false,
     lookup: async () => {
       lookups += 1;
       return null;
     },
     now: new Date(MINUTE),
-  };
-  const minutes = Math.ceil(SAVED_CAR_SAVE_PER_DAY / SAVED_CAR_SAVE_PER_MINUTE);
-  for (let minute = 0; minute < minutes; minute += 1) {
-    const slots = Math.min(
-      SAVED_CAR_SAVE_PER_MINUTE,
-      SAVED_CAR_SAVE_PER_DAY - minute * SAVED_CAR_SAVE_PER_MINUTE,
-    );
-    for (let slot = 0; slot < slots; slot += 1) {
-      const index = minute * SAVED_CAR_SAVE_PER_MINUTE + slot;
-      await saveLimitedSavedCar('shopper-1', { listingId: `mc-day-${index}` }, deps, {
-        store,
-        nowMs: MINUTE + minute * DISCOVER_MINUTE_MS,
-      });
-    }
-  }
-  assert.equal(lookups, SAVED_CAR_SAVE_PER_DAY);
-  await assert.rejects(
-    () => saveLimitedSavedCar('shopper-1', { listingId: 'mc-day-extra' }, deps, {
-      store,
-      nowMs: MINUTE + minutes * DISCOVER_MINUTE_MS,
-    }),
-    (error: unknown) => error instanceof ShopperDealError
-      && error.status === 429
-      && error.code === 'rate_limited'
-      && error.message === SAVED_CAR_SAVE_DAY_COPY,
-  );
-  assert.equal(lookups, SAVED_CAR_SAVE_PER_DAY);
+  }, {
+    nowMs: MINUTE,
+    store: {
+      async hit(bucket, windowStartMs, windowMs, limit) {
+        hits.push(bucket);
+        const denied = bucket.endsWith(':d');
+        return {
+          allowed: !denied,
+          count: denied ? limit + 1 : 1,
+          limit,
+          remaining: denied ? 0 : limit - 1,
+          resetAtMs: windowStartMs + windowMs,
+        };
+      },
+    },
+  });
+  assert.equal(saved.listingId, 'mc-day-1');
+  assert.equal(lookups, 1);
+  assert.equal(hits.some((bucket) => bucket.endsWith(':d')), false);
 });
 
 test('a down saved-car save limiter does not call MarketCheck', async () => {

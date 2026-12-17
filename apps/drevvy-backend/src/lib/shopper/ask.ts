@@ -21,7 +21,8 @@
  * The cache key is a sha256 of the user id and conversation id. Nothing is
  * written to the database.
  *
- * After auth, the checks run in this order: Content-Length, rate limit,
+ * After auth, the checks run in this order: Content-Length, then the Ask
+ * limiter (which no longer applies per-user or per-IP hourly or daily caps),
  * then dealer membership is resolved before a search. The membership lookup
  * overlaps reading the JSON body. parseAskQuery runs only after that lookup
  * resolves to a shopper, so a 403 dealer account or a 503 membership failure
@@ -39,7 +40,7 @@ import { marketCheckFilterArgs, searchActiveCarsMcp, type LiveSearchFilters, typ
 import { payloadContainsSecret } from '@/lib/marketcheck/secrets';
 import { assertPublicListing, publicListingFromSearchVehicle, type PublicListing } from '@/lib/public-discover/allowlist';
 import { discoverClientIp } from '@/lib/public-discover/client-ip';
-import { DISCOVER_DAY_MS, DISCOVER_MINUTE_MS, DISCOVER_SEARCH_MAX_PAGE_SIZE } from '@/lib/public-discover/constants';
+import { DISCOVER_SEARCH_MAX_PAGE_SIZE } from '@/lib/public-discover/constants';
 import type { RateLimitStore } from '@/lib/public-discover/rate-limit';
 import { searchResolvedInventory, type InventorySearchFailure } from '@/lib/query/inventory-search';
 import {
@@ -78,21 +79,14 @@ import {
   type AskArchetype,
   type AskRecommendation,
 } from './ask-recommendations';
-import { DurableRateLimitUnavailable, takeDurableLimits, type DurableWindow } from './durable-rate-limit';
-import { hashShopperIp } from './market-lookup-guard';
+import { type DurableWindow } from './durable-rate-limit';
 import { redactShopperDealerIdentity } from './redact-dealer';
 
 export const ASK_MESSAGE_MAX = 500;
-export const ASK_PER_HOUR = 20;
-export const ASK_PER_DAY = 100;
-export const ASK_PER_IP_HOUR = 60;
-export const ASK_HOUR_MS = DISCOVER_MINUTE_MS * 60;
 export const ASK_BODY_MAX_BYTES = 8192;
 export const ASK_UPSTREAM_TIMEOUT_MS = 8_000;
 export const ASK_LOCATION_MAX = 80;
 
-const HOUR_COPY = 'Slow down a little. Try again in an hour.';
-const DAY_COPY = 'Slow down a little. Try again tomorrow.';
 const UNAVAILABLE = 'Ask is unavailable right now. Try again in a minute.';
 const DEALER_COPY = 'Dealer accounts can\'t use Ask.';
 const SIGN_IN = 'Sign in is required.';
@@ -243,14 +237,17 @@ export function askErrorResponse(error: AskError): NextResponse {
   return NextResponse.json(askErrorBody(error.code, error.message), { status: error.status });
 }
 
-export function askLimitWindows(userId: string, ip: string, env?: NodeJS.ProcessEnv): DurableWindow[] {
-  const user = createHash('sha256').update(userId).digest('hex');
-  const ipHash = hashShopperIp(ip, env);
-  return [
-    { bucket: `ask:u:${user}:h`, windowMs: ASK_HOUR_MS, limit: ASK_PER_HOUR },
-    { bucket: `ask:u:${user}:d`, windowMs: DISCOVER_DAY_MS, limit: ASK_PER_DAY },
-    { bucket: `ask:ip:${ipHash}:h`, windowMs: ASK_HOUR_MS, limit: ASK_PER_IP_HOUR },
-  ];
+/**
+ * Signed-in Ask is not counted in ask:u:*:h, ask:u:*:d, or ask:ip:*:h.
+ * Those hourly and daily caps are off. This returns no windows, so the
+ * counter is not touched and a down limiter does not 503 Ask.
+ */
+export function askLimitWindows(
+  _userId: string,
+  _ip: string,
+  _env?: NodeJS.ProcessEnv,
+): DurableWindow[] {
+  return [];
 }
 
 export async function enforceAskLimit(input: {
@@ -260,29 +257,7 @@ export async function enforceAskLimit(input: {
   store?: RateLimitStore;
   env?: NodeJS.ProcessEnv;
 }): Promise<void> {
-  const windows = askLimitWindows(input.userId, input.ip, input.env);
-  for (const window of windows) {
-    if (window.bucket.length < 8 || window.bucket.length > 180) {
-      throw new AskError(UNAVAILABLE, 503, 'ask_unavailable');
-    }
-  }
-  let blocked: DurableWindow | null;
-  try {
-    blocked = await takeDurableLimits({
-      windows,
-      nowMs: input.nowMs ?? Date.now(),
-      store: input.store,
-      env: input.env,
-    });
-  } catch (error) {
-    if (error instanceof DurableRateLimitUnavailable) {
-      throw new AskError(UNAVAILABLE, 503, 'ask_unavailable');
-    }
-    throw error;
-  }
-  if (!blocked) return;
-  const copy = blocked.windowMs >= DISCOVER_DAY_MS ? DAY_COPY : HOUR_COPY;
-  throw new AskError(copy, 429, 'rate_limited');
+  if (askLimitWindows(input.userId, input.ip, input.env).length === 0) return;
 }
 
 /**
