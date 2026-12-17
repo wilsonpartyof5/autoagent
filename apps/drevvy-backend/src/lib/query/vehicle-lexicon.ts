@@ -425,6 +425,20 @@ export function canonicalMakeName(make: string): string {
   return MAKE_BY_KEY.get(key) ?? make;
 }
 
+/**
+ * True when `value` is already the catalog model for `make`.
+ * A unique model on a different make is not exact: the facet lookup still
+ * has to confirm it.
+ */
+export function isExactSearchModel(value: string, make: string): boolean {
+  if (!value || value.includes(',') || !make || make.includes(',')) return false;
+  const key = tokensOf(value).join(' ');
+  const hits = MODEL_BY_KEY.get(key) ?? [];
+  const wanted = canonicalMakeName(make);
+  const hit = hits.find((item) => item.make === wanted);
+  return hit?.model === value;
+}
+
 export function canonicalModelName(model: string, make?: string): string | undefined {
   const key = tokensOf(model).join(' ');
   const hits = MODEL_BY_KEY.get(key) ?? [];

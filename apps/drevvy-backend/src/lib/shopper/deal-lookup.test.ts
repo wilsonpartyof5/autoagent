@@ -265,7 +265,8 @@ test('the deal route pays for an uncached listing lookup, not getVehicleDetailMc
   assert.match(store, /fetchMarketCheckListing\(listingId\)/);
   assert.match(listing, /\/v2\/listing\/car\//);
   assert.match(listing, /cache: 'no-store'/);
-  assert.match(listing, /The response is not cached/);
+  assert.match(listing, /LISTING_DETAIL_DEDUPE_TTL_MS/);
+  assert.match(listing, /errors are not stored/);
   assert.equal(DEAL_POST_USER_PER_MINUTE, 10);
   assert.equal(DEAL_POST_USER_PER_DAY, 60);
   assert.equal(LISTING_IDENTITY_POSITIVE_TTL_MS, 15 * 60 * 1000);

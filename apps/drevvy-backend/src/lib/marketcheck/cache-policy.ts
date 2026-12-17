@@ -1,10 +1,20 @@
 /**
  * MarketCheck cache policy.
  *
- * Sales terms: inventory search, listing detail, VIN decode, and VIN history
+ * Sales terms: inventory search rows, VIN decode, and VIN history
  * must not be cached or stored. Only dealership inventory syndication, the
  * incentives API, and MarketCheck Price (fair price) may be cached, for at
- * most 24 hours.
+ * most 24 hours. Facet value lists and the two-minute listing dedupe are
+ * not inventory rows.
+ *
+ * Facet value lists are the allowed make, model, body, and powertrain
+ * strings. They are not listing rows. They are cached for six hours.
+ * The key is the facet names plus an optional make scope, with no
+ * coordinates, radius, or shopper id.
+ *
+ * Listing detail is kept for two minutes so one car open (the Discover
+ * page and the network lookup) pays for one GET. The HTTP fetch stays
+ * cache: 'no-store'. Errors are not stored.
  *
  * Non-cacheable endpoints still share one in-flight promise for simultaneous
  * identical requests. That dedupe is not storage: the promise is dropped as
@@ -12,16 +22,19 @@
  */
 
 export const MARKETCHECK_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const FACET_VALUE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+export const LISTING_DETAIL_DEDUPE_TTL_MS = 2 * 60 * 1000;
 
 export const MARKETCHECK_CACHE_POLICY = {
   search_active_cars: { allowed: false, ttlMs: 0 },
-  listing_detail: { allowed: false, ttlMs: 0 },
+  listing_detail: { allowed: true, ttlMs: LISTING_DETAIL_DEDUPE_TTL_MS },
   decode_vin_basic: { allowed: false, ttlMs: 0 },
   decode_vin_neovin: { allowed: false, ttlMs: 0 },
   get_car_history: { allowed: false, ttlMs: 0 },
   dealership_inventory: { allowed: true, ttlMs: MARKETCHECK_CACHE_TTL_MS },
   incentives: { allowed: true, ttlMs: MARKETCHECK_CACHE_TTL_MS },
   marketcheck_price: { allowed: true, ttlMs: MARKETCHECK_CACHE_TTL_MS },
+  facet_values: { allowed: true, ttlMs: FACET_VALUE_CACHE_TTL_MS },
 } as const;
 
 export type MarketCheckCacheEndpoint = keyof typeof MARKETCHECK_CACHE_POLICY;

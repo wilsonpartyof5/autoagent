@@ -8,6 +8,7 @@ import type { LiveSearchFilters, LiveVehicle } from '@/lib/marketcheck/mcp-adapt
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 import { deterministicParse, mergeAskParses, parseAskQuery } from '@/lib/query/deterministic-parse';
 import { parseQueryWithOpenAI, VEHICLE_FILTER_SCHEMA } from '@/lib/query/parse-inventory-query';
+import { resetMarketCheckCacheForTests } from '@/lib/marketcheck/cache-policy';
 import { resolveCanonicalFilters, type CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 
 import { handleConsumerAsk, type AskHandlerDeps } from './ask';
@@ -57,6 +58,7 @@ async function searchPhrase(
   mode: 'unavailable' | 'partial',
   numFound = 3,
   previousFilters?: Record<string, string | number>,
+  liveResolve = false,
 ): Promise<{ filters: LiveSearchFilters; location?: string; reply: string; total: number; searches: number }> {
   const calls: LiveSearchFilters[] = [];
   const deps: AskHandlerDeps = {
@@ -67,7 +69,9 @@ async function searchPhrase(
     nowMs: 1_700_000_000_000,
     uuid: () => GENERATED,
     geocode: async (text: string) => ({ raw: text, lat: 35.0076, lng: -80.945, source: 'geocode' }),
-    resolveCanonical: async (filters: CanonicalFilters) => ({ canonicalFilters: filters }),
+    ...(liveResolve ? {} : {
+      resolveCanonical: async (filters: CanonicalFilters) => ({ canonicalFilters: filters }),
+    }),
     search: async (params) => {
       calls.push(params.filters ?? {});
       return { vehicles: [vehicle()], numFound };
@@ -274,6 +278,9 @@ test('the model schema returns every named make and the text still wins', async 
 test('a multi-make filter is not split into extra MarketCheck facet calls', async () => {
   const original = globalThis.fetch;
   const calls: Array<Record<string, unknown>> = [];
+  const previousOpenAI = process.env.OPENAI_API_KEY;
+  delete process.env.OPENAI_API_KEY;
+  resetMarketCheckCacheForTests();
   process.env.MARKETCHECK_API_KEY = 'test-marketcheck-key';
   globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? '{}')) as { params?: { arguments?: Record<string, unknown> } };
@@ -302,13 +309,25 @@ test('a multi-make filter is not split into extra MarketCheck facet calls', asyn
       { make: 'Honda,Toyota', bodyType: 'SUV' },
       { latitude: 35.01, longitude: -80.95, radiusMiles: 25, quiet: true },
     );
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0]?.make, undefined);
+    assert.equal(calls.length, 0);
     assert.equal(withBody.canonicalFilters.make, 'Honda,Toyota');
     assert.equal(withBody.canonicalFilters.bodyType, 'SUV');
+
+    const oddBody = await resolveCanonicalFilters(
+      { make: 'Honda,Toyota', bodyType: 'sport-ute' },
+      { latitude: 41.5, longitude: -81.7, radiusMiles: 25, quiet: true },
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.make, undefined);
+    assert.equal(calls[0]?.rows, 1);
+    assert.equal(oddBody.canonicalFilters.make, 'Honda,Toyota');
+    assert.equal(oddBody.canonicalFilters.bodyType, 'sport-ute');
   } finally {
     globalThis.fetch = original;
     delete process.env.MARKETCHECK_API_KEY;
+    if (previousOpenAI === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousOpenAI;
+    resetMarketCheckCacheForTests();
   }
 });
 
@@ -547,6 +566,44 @@ test('merge keeps an OpenAI price when the text says something else', () => {
   assert.equal(merged?.filters.make, 'Ford');
   assert.equal(merged?.filters.model, 'F-150');
   assert.equal(merged?.filters.maxPrice, 1);
+});
+
+test('common ask phrases keep the same MarketCheck args and make one search call', async () => {
+  resetMarketCheckCacheForTests();
+  const previousKey = process.env.MARKETCHECK_API_KEY;
+  const previousOpenAI = process.env.OPENAI_API_KEY;
+  process.env.MARKETCHECK_API_KEY = 'test-marketcheck-key';
+  delete process.env.OPENAI_API_KEY;
+  const original = globalThis.fetch;
+  let facetCalls = 0;
+  globalThis.fetch = (async () => {
+    facetCalls += 1;
+    return new Response(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { content: [{ type: 'text', text: JSON.stringify({ data: { facets: { make: [{ item: 'WRONG', count: 1 }] } } }) }] },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+  try {
+    for (const mode of ['unavailable', 'partial'] as const) {
+      for (const item of PHRASES) {
+        const before = facetCalls;
+        const result = await searchPhrase(item.phrase, mode, 3, undefined, true);
+        assert.deepEqual(result.filters, item.filters, `${mode}: ${item.phrase}`);
+        assert.equal(result.location, item.location, `${mode}: ${item.phrase}`);
+        assert.equal(result.searches, 1, `${mode}: ${item.phrase}`);
+        assert.equal(facetCalls, before, `${mode}: ${item.phrase} made a facet lookup`);
+      }
+    }
+    assert.equal(facetCalls, 0);
+  } finally {
+    globalThis.fetch = original;
+    if (previousKey === undefined) delete process.env.MARKETCHECK_API_KEY;
+    else process.env.MARKETCHECK_API_KEY = previousKey;
+    if (previousOpenAI === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousOpenAI;
+    resetMarketCheckCacheForTests();
+  }
 });
 
 test('public Discover has no model call', () => {

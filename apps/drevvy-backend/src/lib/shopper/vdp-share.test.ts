@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { NextRequest } from 'next/server';
 
 import CarSharePage, { generateMetadata } from '@/app/(public)/cars/[listingId]/page';
+import { resetMarketCheckCacheForTests } from '@/lib/marketcheck/cache-policy';
 import { resetMarketCheckUsageForTests } from '@/lib/marketcheck/usage';
 import { MemoryRateLimitStore, type RateLimitStore } from '@/lib/public-discover/rate-limit';
 import { middleware } from '@/middleware';
@@ -95,6 +96,7 @@ async function withMarketCheck(
   const previousKey = process.env.MARKETCHECK_API_KEY;
   process.env.MARKETCHECK_API_KEY = API_KEY;
   resetMarketCheckUsageForTests();
+  resetMarketCheckCacheForTests();
   resetShareListingCacheForTests();
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -110,6 +112,7 @@ async function withMarketCheck(
     globalThis.fetch = originalFetch;
     console.error = originalError;
     resetMarketCheckUsageForTests();
+    resetMarketCheckCacheForTests();
     resetShareListingCacheForTests();
     if (previousKey === undefined) delete process.env.MARKETCHECK_API_KEY;
     else process.env.MARKETCHECK_API_KEY = previousKey;
