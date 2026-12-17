@@ -259,7 +259,8 @@ export function askErrorResponse(error: AskError): NextResponse {
  * does not increment the global buckets. Those global windows are the
  * MarketCheck and OpenAI cost breaker. Production and Vercel preview fail
  * closed when the durable counter is down, the same as other shopper routes.
- * `ask:g:m` is seven characters, so the bucket-length floor is 7.
+ * Bucket names are 8 to 180 characters, the same range as
+ * touch_public_discover_rate_limit. `ask:global:m` matches `mc:photo:global:d`.
  */
 export function askLimitWindows(
   userId: string,
@@ -269,8 +270,8 @@ export function askLimitWindows(
   const user = createHash('sha256').update(userId).digest('hex');
   return [
     { bucket: `ask:u:${user}:m`, windowMs: DISCOVER_MINUTE_MS, limit: ASK_USER_PER_MINUTE },
-    { bucket: 'ask:g:m', windowMs: DISCOVER_MINUTE_MS, limit: ASK_GLOBAL_PER_MINUTE },
-    { bucket: 'ask:g:d', windowMs: DISCOVER_DAY_MS, limit: ASK_GLOBAL_PER_DAY },
+    { bucket: 'ask:global:m', windowMs: DISCOVER_MINUTE_MS, limit: ASK_GLOBAL_PER_MINUTE },
+    { bucket: 'ask:global:d', windowMs: DISCOVER_DAY_MS, limit: ASK_GLOBAL_PER_DAY },
   ];
 }
 
@@ -283,7 +284,7 @@ export async function enforceAskLimit(input: {
 }): Promise<void> {
   const windows = askLimitWindows(input.userId, input.ip, input.env);
   for (const window of windows) {
-    if (window.bucket.length < 7 || window.bucket.length > 180) {
+    if (window.bucket.length < 8 || window.bucket.length > 180) {
       throw new AskError(UNAVAILABLE, 503, 'ask_unavailable');
     }
   }

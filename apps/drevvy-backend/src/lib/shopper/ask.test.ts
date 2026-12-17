@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import type OpenAI from 'openai';
 
 import { ConsumerAuthError } from '@/lib/consumer/auth';
+import { listingCarLimitWindows } from '@/lib/marketcheck/listing-car-limit';
 import type { LiveSearchFilters, LiveVehicle } from '@/lib/marketcheck/mcp-adapter';
 import { DiscoverApiError } from '@/lib/public-discover/errors';
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
@@ -35,6 +36,11 @@ import {
   shopperHasDealerMembership,
   type AskHandlerDeps,
 } from './ask';
+import { askChatLimitWindows } from './ask-chat-rate-limit';
+import { dealPhotoLimitWindows } from './deal-photos';
+import { dealPostLimitWindows, otdPostLimitWindows } from './off-network-lookup-limit';
+import { savedCarListLimitWindows, savedCarSaveLimitWindows } from './saved-car-rate-limit';
+import { shopperMessageLimitWindows, shopperReadLimitWindow } from './thread-rate-limit';
 import {
   ASK_OPENAI_BASE_URL,
   ASK_PARSE_MAX_TOKENS,
@@ -387,12 +393,19 @@ test('authenticated ask is not blocked by the old hourly or daily caps', async (
     windows.map((window) => [window.bucket.replace(/[0-9a-f]{64}/, '*'), window.limit]),
     [
       ['ask:u:*:m', ASK_USER_PER_MINUTE],
-      ['ask:g:m', ASK_GLOBAL_PER_MINUTE],
-      ['ask:g:d', ASK_GLOBAL_PER_DAY],
+      ['ask:global:m', ASK_GLOBAL_PER_MINUTE],
+      ['ask:global:d', ASK_GLOBAL_PER_DAY],
     ],
   );
   assert.equal(windows.some((window) => window.bucket.endsWith(':h') || window.bucket.startsWith('ask:ip:')), false);
   assert.equal(windows.some((window) => window.bucket.startsWith('ask:u:') && window.bucket.endsWith(':d')), false);
+  for (const window of windows) {
+    assert.equal(window.bucket.length >= 8 && window.bucket.length <= 180, true, window.bucket);
+  }
+  const limiter = readFileSync(join(HERE, 'ask.ts'), 'utf8');
+  assert.match(limiter, /window\.bucket\.length < 8/);
+  assert.equal(limiter.includes("'ask:g:m'"), false);
+  assert.equal(limiter.includes("'ask:g:d'"), false);
 
   const store = new MemoryRateLimitStore();
   const start = 1_700_000_060_000;
@@ -442,8 +455,8 @@ test('ask per-user minute burst trips at 31 and skips paid work', async () => {
     },
   );
   assert.equal(hits.filter((bucket) => bucket.startsWith('ask:u:')).length, ASK_USER_PER_MINUTE + 1);
-  assert.equal(hits.filter((bucket) => bucket === 'ask:g:m').length, ASK_USER_PER_MINUTE);
-  assert.equal(hits.filter((bucket) => bucket === 'ask:g:d').length, ASK_USER_PER_MINUTE);
+  assert.equal(hits.filter((bucket) => bucket === 'ask:global:m').length, ASK_USER_PER_MINUTE);
+  assert.equal(hits.filter((bucket) => bucket === 'ask:global:d').length, ASK_USER_PER_MINUTE);
 
   let searches = 0;
   const { deps } = harness({
@@ -482,7 +495,7 @@ test('ask global breaker counts authenticated traffic', async () => {
     },
   };
   await enforceAskLimit({ userId: USER, ip: '203.0.113.10', nowMs, store: counting, env });
-  assert.deepEqual(hits.filter((bucket) => bucket.startsWith('ask:g:')), ['ask:g:m', 'ask:g:d']);
+  assert.deepEqual(hits.filter((bucket) => bucket.startsWith('ask:global:')), ['ask:global:m', 'ask:global:d']);
   assert.equal(hits.some((bucket) => bucket.startsWith('ask:u:') && bucket.endsWith(':m')), true);
 
   const store = new MemoryRateLimitStore();
@@ -516,14 +529,14 @@ test('ask global breaker counts authenticated traffic', async () => {
   );
   assert.deepEqual(globalHits, [
     globalHits[0],
-    'ask:g:m',
+    'ask:global:m',
   ]);
   assert.match(globalHits[0] ?? '', /^ask:u:[0-9a-f]{64}:m$/);
-  assert.equal(globalHits.includes('ask:g:d'), false);
+  assert.equal(globalHits.includes('ask:global:d'), false);
 
   const dayStore = {
     async hit(bucket: string, windowStartMs: number, windowMs: number, limit: number) {
-      const blocked = bucket === 'ask:g:d';
+      const blocked = bucket === 'ask:global:d';
       return {
         allowed: !blocked,
         count: blocked ? limit + 1 : 1,
@@ -538,6 +551,41 @@ test('ask global breaker counts authenticated traffic', async () => {
   assert.equal(blocked.status, 429);
   assert.ok(Number(blocked.headers.get('Retry-After')) >= 1);
   assertConsumerError(await errorBody(blocked), 'rate_limited');
+});
+
+test('durable buckets touched by signed-in limits are 8 to 180 characters', () => {
+  const buckets = [
+    ...askLimitWindows(USER, '0.0.0.0', testEnv()).map((window) => window.bucket),
+    ...askChatLimitWindows(USER, 'read').map((window) => window.bucket),
+    ...askChatLimitWindows(USER, 'write').map((window) => window.bucket),
+    ...askChatLimitWindows(USER, 'delete').map((window) => window.bucket),
+    ...savedCarListLimitWindows(USER).map((window) => window.bucket),
+    ...savedCarSaveLimitWindows(USER).map((window) => window.bucket),
+    ...shopperMessageLimitWindows(USER, 'listing-1').map((window) => window.bucket),
+    shopperReadLimitWindow(USER, 'messages').bucket,
+    shopperReadLimitWindow(USER, 'chips').bucket,
+    ...dealPostLimitWindows(USER).map((window) => window.bucket),
+    ...otdPostLimitWindows(USER).map((window) => window.bucket),
+    ...listingCarLimitWindows('0.0.0.0').map((window) => window.bucket),
+    ...dealPhotoLimitWindows(USER).map((window) => window.bucket),
+    'disc:search:g:m',
+    'disc:search:g:d',
+    'disc:detail:g:m',
+    'disc:detail:g:d',
+    'disc:search:ip:0.0.0.0:m',
+    'disc:search:ip:0.0.0.0:d',
+    'disc:detail:ip:0.0.0.0:m',
+    'disc:detail:ip:0.0.0.0:d',
+    'photo:ip:0.0.0.0:m',
+    'photo:ip:0.0.0.0:d',
+  ];
+  for (const bucket of buckets) {
+    assert.equal(bucket.length >= 8 && bucket.length <= 180, true, bucket);
+  }
+  assert.equal(buckets.includes('ask:global:m'), true);
+  assert.equal(buckets.includes('ask:global:d'), true);
+  assert.equal(buckets.includes('ask:g:m'), false);
+  assert.equal(buckets.includes('ask:g:d'), false);
 });
 
 test('ask limiter fails closed in production and preview when the counter is down', async () => {
@@ -678,8 +726,8 @@ test('authenticated ask does not count the old per-IP hourly bucket', async () =
     assert.equal(response.status, 200);
   }
   assert.equal(hits.some((bucket) => bucket.startsWith('ask:ip:') || bucket.endsWith(':h')), false);
-  assert.equal(hits.filter((bucket) => bucket === 'ask:g:m').length, 3);
-  assert.equal(hits.filter((bucket) => bucket === 'ask:g:d').length, 3);
+  assert.equal(hits.filter((bucket) => bucket === 'ask:global:m').length, 3);
+  assert.equal(hits.filter((bucket) => bucket === 'ask:global:d').length, 3);
   const userBuckets = new Set(hits.filter((bucket) => bucket.startsWith('ask:u:')));
   assert.equal(userBuckets.size, 3);
 });
@@ -1003,8 +1051,8 @@ test('a rotated x-forwarded-for does not create an Ask IP bucket', async () => {
   assert.equal(response.status, 200);
   assert.equal(hits.some((bucket) => bucket.startsWith('ask:ip:')), false);
   assert.equal(hits.some((bucket) => bucket.includes('198.51.100.4') || bucket.includes('203.0.113.77')), false);
-  assert.equal(hits.includes('ask:g:m'), true);
-  assert.equal(hits.includes('ask:g:d'), true);
+  assert.equal(hits.includes('ask:global:m'), true);
+  assert.equal(hits.includes('ask:global:d'), true);
 });
 
 test('discover schema drops one bad field before the resolver', async () => {
