@@ -14,6 +14,14 @@ update or delete `shopper_credit_events`. A use counts as open only when that
 refund row is absent. The retry spend key is
 `use:market_save:<listing id>:after:<refund event id>`.
 
+`20261213012000_bundled_scale.sql` and
+`20261213012001_bundled_scale_concurrent_indexes.sql` are the unapplied
+scale bundle (indexes, rate-limit prune and batch RPC, dealer inbox
+columns, RLS initplan wraps). Apply the first file, then each statement in
+the second file outside a transaction. The second file is the only place
+`CONCURRENTLY` appears. Do not apply either until Security records a PASS
+on that file's SHA-256.
+
 `market_intel_call_ceiling.sql` is a later design for a durable price-call cap.
 Until it is applied, the process enforces `FAIR_PRICE_DAILY_CAP` (20 per user
 per UTC day) and `FAIR_PRICE_GLOBAL_DAILY_CAP` (200 per process per UTC day)
