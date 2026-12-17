@@ -623,7 +623,7 @@ function sealSearchArgs(args: Record<string, unknown>): Record<string, unknown> 
       if (typeof value === 'number' && Number.isFinite(value)) sealed[key] = value;
       continue;
     }
-    if (key === 'include_build_object' || key === 'include_dealer_object') {
+    if (key === 'include_build_object' || key === 'include_dealer_object' || key === 'exclude_certified') {
       if (value === true) sealed[key] = true;
       continue;
     }
@@ -657,7 +657,12 @@ function buildSearchArgs(params: LiveSearchParams, rows: number, start: number):
   };
   const f = params.filters ?? {};
   if (f.condition === 'new') args.car_type = 'new';
-  else if (f.condition === 'used') args.car_type = 'used';
+  else if (f.condition === 'used') {
+    args.car_type = 'used';
+    // car_type=used includes certified. Dropping those rows after this call
+    // shortens the page, and a second search is not allowed.
+    args.exclude_certified = true;
+  }
   // MarketCheck search accepts new, used, or certified. "cpo" is not a search value.
   else if (f.condition === 'certified') args.car_type = 'certified';
   // MarketCheck ORs comma-separated makes and models in one search.
@@ -673,11 +678,14 @@ function buildSearchArgs(params: LiveSearchParams, rows: number, start: number):
     const yMax = rounded(f.maxYear ?? (new Date().getFullYear() + 1));
     if (yMin != null && yMax != null) args.year_range = `${yMin}-${yMax}`;
   }
-  if (f.minPrice || f.maxPrice) {
-    // MCP uses "min-max" range string, not separate price_min/price_max params
-    const pMin = rounded(f.minPrice ?? 0);
+  if (f.minPrice != null || f.maxPrice != null) {
+    // MCP uses "min-max" range string, not separate price_min/price_max params.
+    // A non-positive price is dropped after the fetch. Start at 1 so a
+    // call-for-price row is not returned and then removed from the page.
+    const floor = f.minPrice != null && f.minPrice > 0 ? f.minPrice : 1;
+    const pMin = rounded(floor);
     const pMax = rounded(f.maxPrice ?? 9999999);
-    if (pMin != null && pMax != null) args.price_range = `${pMin}-${pMax}`;
+    if (pMin != null && pMax != null && pMin <= pMax) args.price_range = `${pMin}-${pMax}`;
   }
   if (f.maxMiles) {
     const miles = rounded(f.maxMiles);
@@ -717,13 +725,14 @@ const MARKETCHECK_META_ARGS = new Set([
  * Filter arguments actually sent to search_active_cars.
  * Latitude, longitude, and page fields are omitted so logs stay free of location.
  */
-export function marketCheckFilterArgs(params: LiveSearchParams): Record<string, string | number> {
+export function marketCheckFilterArgs(params: LiveSearchParams): Record<string, string | number | boolean> {
   const built = buildSearchArgs(params, params.rows ?? 25, params.start ?? 0);
-  const filters: Record<string, string | number> = {};
+  const filters: Record<string, string | number | boolean> = {};
   for (const [key, value] of Object.entries(built)) {
     if (MARKETCHECK_META_ARGS.has(key)) continue;
     if (typeof value === 'string' && value.trim()) filters[key] = value;
     if (typeof value === 'number' && Number.isFinite(value)) filters[key] = value;
+    if (value === true) filters[key] = true;
   }
   return filters;
 }

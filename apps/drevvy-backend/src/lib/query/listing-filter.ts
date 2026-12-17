@@ -226,10 +226,9 @@ export function matchListingsToFilters(input: {
     });
   }
   if (filters.condition === 'used') {
-    // MarketCheck used search includes CPO. A new row is a real miss.
-    // Certified rows are hidden afterwards without marking the page dropped,
-    // so the shared numFound stays the See-all total. A second search to
-    // subtract certified cars is not allowed.
+    // The search also sends exclude_certified. A certified row that still
+    // arrives is hidden here, without a second search and without marking
+    // the page dropped, so numFound stays the total for the next page.
     run('condition', (vehicle) => vehicle.condition === 'used' || vehicle.condition === 'certified');
     vehicles = vehicles.filter((vehicle) => vehicle.condition !== 'certified');
   } else if (filters.condition) {

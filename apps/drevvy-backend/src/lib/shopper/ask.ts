@@ -1052,7 +1052,7 @@ export type AskHandlerDeps = {
 };
 
 function logAppliedAskFilters(
-  filters: Record<string, string | number>,
+  filters: Record<string, string | number | boolean>,
   write: (line: string) => void,
 ): void {
   write(JSON.stringify({ event: 'ask_filters_applied', filters }));
