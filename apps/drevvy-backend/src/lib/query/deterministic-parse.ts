@@ -10,6 +10,7 @@ import type { ParsedFilters, ParseOpenAIResult } from './parse-inventory-query';
 import { canonicalBodyType, parseQueryWithOpenAI, scrubShopperMessage, toMapboxPlace } from './parse-inventory-query';
 import { logParserFallback } from './shopper-openai';
 import {
+  joinSearchValues,
   matchVehicle,
   sameCatalogMake,
   sameCatalogModel,
@@ -323,10 +324,52 @@ function llmHas(filters: ParsedFilters, explicit: Set<string>, field: string): b
   return value != null && value !== '';
 }
 
+/** "and Toyota" or "Toyotas too" adds a name. "Show me a Honda" replaces it. */
+export function askMessageAddsVehicle(message: string): boolean {
+  const trimmed = message.trim();
+  if (/^(?:and|or|also|plus|including|include|add|what about)\b/i.test(trimmed)) {
+    if (/^(?:or|and)\s+(?:newer|later|older|earlier)\b/i.test(trimmed)) return false;
+    return true;
+  }
+  return /(?:\btoo\b|\bas well\b)\s*[.!?]*$/i.test(trimmed);
+}
+
+function expandVehicleNames(value: string): string[] {
+  return value
+    .split(/\s*(?:,|&|\band\b|\bor\b)\s*/i)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function nameMatches(field: 'make' | 'model', left: string, right: string, make?: string): boolean {
+  return field === 'make' ? sameCatalogMake(left, right) : sameCatalogModel(left, right, make);
+}
+
+function sameNameList(field: 'make' | 'model', left: string[], right: string[], make?: string): boolean {
+  if (left.length !== right.length || left.length === 0) return false;
+  const used = new Set<number>();
+  return left.every((name) => {
+    const index = right.findIndex((other, item) => !used.has(item) && nameMatches(field, name, other, make));
+    if (index < 0) return false;
+    used.add(index);
+    return true;
+  });
+}
+
+function unionVehicleNames(field: 'make' | 'model', fromText: string[], fromModel: string[], make?: string): string {
+  const names = [...fromText];
+  for (const name of fromModel) {
+    if (names.some((have) => nameMatches(field, have, name, make))) continue;
+    names.push(name);
+  }
+  return joinSearchValues(names);
+}
+
 /**
  * OpenAI is the primary parse. Deterministic fields fill gaps and cover a
- * failed model. A make or model is replaced only when the text plainly names
- * a different vehicle.
+ * failed model. One make or model is replaced when the text plainly names a
+ * different vehicle. A list is never trimmed: every make or model from either
+ * parser stays.
  */
 export function mergeAskParses(
   deterministic: ParseOpenAIResult,
@@ -351,22 +394,37 @@ export function mergeAskParses(
       explicit.add('bodyType');
       continue;
     }
+    if (field === 'make' || field === 'model') {
+      const fromText = expandVehicleNames(String(value));
+      const fromModel = llmHas(filters, explicit, field) ? expandVehicleNames(String(filters[key] ?? '')) : [];
+      const makeForModel = field === 'model' ? String(filters.make ?? value) : undefined;
+      if (fromModel.length === 0) {
+        filters[key] = joinSearchValues(fromText) as never;
+        explicit.add(field);
+        continue;
+      }
+      if (sameNameList(field, fromText, fromModel, makeForModel)) {
+        filters[key] = joinSearchValues(fromText) as never;
+        explicit.add(field);
+        continue;
+      }
+      // The prod failure: the text parse kept Honda, the model had Honda and
+      // Toyota, and this branch used to replace the list with Honda.
+      if (fromText.length > 1 || fromModel.length > 1) {
+        filters[key] = unionVehicleNames(field, fromText, fromModel, makeForModel) as never;
+        explicit.add(field);
+        continue;
+      }
+      filters[key] = joinSearchValues(fromText) as never;
+      explicit.add(field);
+      conflicts.push(field);
+      continue;
+    }
     if (!llmHas(filters, explicit, field)) {
       filters[key] = value as never;
       explicit.add(field);
       continue;
     }
-    if (field !== 'make' && field !== 'model') continue;
-    const current = String(filters[key]);
-    const same = field === 'make'
-      ? sameCatalogMake(current, String(value))
-      : sameCatalogModel(current, String(value), String(filters.make ?? value));
-    if (same) {
-      filters[key] = value as never;
-      continue;
-    }
-    filters[key] = value as never;
-    conflicts.push(field);
   }
   if (conflicts.length > 0) {
     console.warn(JSON.stringify({

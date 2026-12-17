@@ -17,7 +17,7 @@ import {
   createShopperOpenAIClient,
   shopperOpenAIModel,
 } from './shopper-openai';
-import { canonicalModelName } from './vehicle-lexicon';
+import { canonicalModelName, joinSearchValues, splitSearchValues } from './vehicle-lexicon';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -139,11 +139,17 @@ const MAKE_ALIASES: Record<string, string> = {
   'alfa romeo': 'Alfa Romeo',
 };
 
-function normalizeMake(make: string): string {
+function normalizeOneMake(make: string): string {
   const lower = make.toLowerCase().trim();
   if (MAKE_ALIASES[lower]) return MAKE_ALIASES[lower];
   if (ALL_CAPS_MAKES.has(lower)) return lower.toUpperCase();
   return make.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
+}
+
+function normalizeMake(make: string): string {
+  const parts = splitSearchValues(make);
+  if (parts.length > 1) return joinSearchValues(parts.map(normalizeOneMake));
+  return normalizeOneMake(make);
 }
 
 // Ford F-series: "F150" → "F-150", "F250" → "F-250", etc.
@@ -189,6 +195,18 @@ const MODEL_ALIASES: Record<string, string> = {
 };
 
 function normalizeModel(model: string, make?: string): string {
+  const parts = splitSearchValues(model);
+  if (parts.length > 1) {
+    const makes = make ? splitSearchValues(make) : [];
+    return joinSearchValues(parts.map((part, index) => {
+      const partMake = makes[index] ?? (makes.length === 1 ? makes[0] : undefined);
+      return normalizeOneModel(part, partMake);
+    }));
+  }
+  return normalizeOneModel(model, make && !make.includes(',') ? make : undefined);
+}
+
+function normalizeOneModel(model: string, make?: string): string {
   const trimmed = model.trim();
   const lower = trimmed.toLowerCase();
 
@@ -514,6 +532,14 @@ function nullableType(type: 'string' | 'number', description: string): Record<st
   return { type: [type, 'null'], description };
 }
 
+function nullableStringList(description: string): Record<string, unknown> {
+  return {
+    type: ['array', 'null'],
+    items: { type: 'string' },
+    description,
+  };
+}
+
 /** Strict structured-output schema. `nullable` is rejected by the current API. */
 export const VEHICLE_FILTER_SCHEMA: Record<string, unknown> = {
   type: 'object',
@@ -525,8 +551,8 @@ export const VEHICLE_FILTER_SCHEMA: Record<string, unknown> = {
       properties: {
         minPrice: nullableType('number', 'Minimum price in USD. Return null if not mentioned.'),
         maxPrice: nullableType('number', 'Maximum price in USD. Return null if not mentioned.'),
-        make: nullableType('string', 'Vehicle make. Return null if not mentioned.'),
-        model: nullableType('string', 'Vehicle model. Return null if not mentioned.'),
+        make: nullableStringList('Every vehicle make the shopper named, in order. One make is a one-item array. Return null if not mentioned.'),
+        model: nullableStringList('Every vehicle model the shopper named, in order. One model is a one-item array. Return null if not mentioned.'),
         year: nullableType('number', 'Exact year. Return null if not mentioned.'),
         minYear: nullableType('number', 'Minimum year in a range. Return null if not mentioned.'),
         maxYear: nullableType('number', 'Maximum year in a range. Return null if not mentioned.'),
@@ -572,6 +598,7 @@ Rules for filters:
 - For years: "2023 or newer" -> minYear: 2023. "older than 2020" -> maxYear: 2019
 - For condition: "new" -> "new", "used" -> "used", "certified" or "CPO" -> "certified"
 - For miles: "under 50k miles" -> maxMiles: 50000
+- For make and model: return every named value as an array, in the shopper's order. "Honda and Toyota" or "Honda or Toyota" or "Hondas, Toyotas" -> make ["Honda", "Toyota"]. "CR-V or RAV4" -> model ["CR-V", "RAV4"]. One name is a one-item array. Return null when that name is absent.
 - For body types: Use SUV, Sedan, Pickup, Coupe, Hatchback, or Minivan. A pickup or truck is Pickup, never Truck.
 - For seatingCapacity: Extract the number from "7-seat", "seats 8", "fits 6 people", "8-passenger" etc.
 - For powertrainType: "electric"/"EV"/"all-electric" -> "BEV", "hybrid" -> "HEV", "plug-in hybrid"/"PHEV" -> "PHEV", "gas"/"gasoline" -> "Combustion"
@@ -595,11 +622,27 @@ class SchemaParseError extends Error {
   }
 }
 
+function namedList(field: unknown): string | undefined {
+  const parts = Array.isArray(field) ? field : [field];
+  const names = parts
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (names.length === 0) return undefined;
+  return joinSearchValues(names);
+}
+
 function definedFilters(value: unknown): ParsedFilters | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const filters: ParsedFilters = {};
   for (const [key, field] of Object.entries(value as Record<string, unknown>)) {
     if (field == null || field === '') continue;
+    if (key === 'make' || key === 'model') {
+      const named = namedList(field);
+      if (!named) continue;
+      filters[key] = named;
+      continue;
+    }
     filters[key as keyof ParsedFilters] = field as never;
   }
   return filters;

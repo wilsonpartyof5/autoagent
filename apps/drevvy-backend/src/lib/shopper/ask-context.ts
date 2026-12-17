@@ -21,8 +21,9 @@
 
 import { createHash } from 'node:crypto';
 
-import { askTextNamesVehicle } from '@/lib/query/deterministic-parse';
+import { askMessageAddsVehicle, askTextNamesVehicle } from '@/lib/query/deterministic-parse';
 import type { ParsedFilters, ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
+import { joinSearchValues, splitSearchValues } from '@/lib/query/vehicle-lexicon';
 
 export const ASK_FILTER_CACHE_MAX = 2_000;
 export const ASK_FILTER_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -101,6 +102,9 @@ export function mergeAskTurn(input: {
   const result: ParsedFilters = { ...priorFilters };
   const nextMake = explicitValue(input.current, 'make');
   const nextModel = explicitValue(input.current, 'model');
+  const additive = askMessageAddsVehicle(input.message);
+  const makeUnion = addedName(additive, priorFilters.make, nextMake);
+  const modelUnion = addedName(additive, priorFilters.model, nextModel);
   const nextBody = explicitValue(input.current, 'bodyType');
   const nextPower = explicitValue(input.current, 'powertrainType');
   const nextFuel = explicitValue(input.current, 'fuelType');
@@ -138,7 +142,11 @@ export function mergeAskTurn(input: {
   }
 
   for (const field of PARSED_FIELDS) {
-    const value = explicitValue(input.current, field);
+    const value = field === 'make' && makeUnion
+      ? makeUnion
+      : field === 'model' && modelUnion
+        ? modelUnion
+        : explicitValue(input.current, field);
     if (value == null || value === '') continue;
     result[field] = value as never;
   }
@@ -180,6 +188,19 @@ function parsedFromCarried(prior: AskCarriedFilters): ParsedFilters {
   if (prior.seatingCapacity != null) filters.seatingCapacity = prior.seatingCapacity;
   if (prior.location) filters.locationText = prior.location;
   return filters;
+}
+
+/**
+ * A follow-up that adds one name keeps the names already in the search.
+ * A message that names the whole set, or that switches makes, replaces it.
+ */
+function addedName(additive: boolean, prior: string | undefined, next: string | number | undefined): string | undefined {
+  if (!additive || typeof next !== 'string' || !prior) return undefined;
+  const nextParts = splitSearchValues(next);
+  if (nextParts.length !== 1) return undefined;
+  const priorParts = splitSearchValues(prior);
+  if (priorParts.some((part) => part.toLowerCase() === nextParts[0].toLowerCase())) return prior;
+  return joinSearchValues([...priorParts, ...nextParts]);
 }
 
 function explicitValue<K extends keyof ParsedFilters>(

@@ -388,12 +388,20 @@ export async function resolveCanonicalFilters(
     pass1Intents['powertrainType'] = apiFilters.powertrainType;
     pass1Fields.push('powertrain_type');
   }
-  if (apiFilters.make) {
+  // A comma-separated make is already canonical. Facet matching would collapse
+  // it to one value, and a per-make lookup would add MarketCheck calls.
+  if (apiFilters.make && !apiFilters.make.includes(',')) {
     pass1Intents['make'] = apiFilters.make;
     pass1Fields.push('make');
   }
+  const resolveModel = Boolean(
+    apiFilters.model
+    && !apiFilters.model.includes(',')
+    && canonical.make
+    && !canonical.make.includes(','),
+  );
 
-  if (pass1Fields.length === 0 && !apiFilters.model) {
+  if (pass1Fields.length === 0 && !resolveModel) {
     // Nothing categorical to resolve — return passthrough immediately
     meta.latencyMs = Date.now() - t0;
     return { canonicalFilters: canonical, meta };
@@ -437,7 +445,7 @@ export async function resolveCanonicalFilters(
     }
 
     // ----- Pass 2: model (scoped by resolved make) -----
-    if (apiFilters.model && canonical.make) {
+    if (resolveModel && apiFilters.model && canonical.make) {
       const { data: pass2Facets, fromCache: p2Cache } = await fetchFacets(
         context.latitude,
         context.longitude,
