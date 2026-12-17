@@ -409,6 +409,45 @@ test('development keeps a memory limiter when the durable store errors', async (
   );
 });
 
+test('skipIpBuckets does not count or block on the per-IP day bucket', async () => {
+  const store = new MemoryRateLimitStore();
+  const nowMs = 1_700_000_300_000;
+  const ip = '203.0.113.44';
+  const buckets: string[] = [];
+  const wrapped: RateLimitStore = {
+    async hit(bucket, windowStartMs, windowMs, limit, now) {
+      buckets.push(bucket);
+      if (bucket.includes(':ip:') && bucket.endsWith(':d')) {
+        return {
+          allowed: false,
+          count: limit + 1,
+          limit,
+          remaining: 0,
+          resetAtMs: windowStartMs + windowMs,
+        };
+      }
+      return store.hit(bucket, windowStartMs, windowMs, limit, now);
+    },
+  };
+  await assert.rejects(
+    () => enforceDiscoverRateLimit({ ip, route: 'search', nowMs, store: wrapped }),
+    (error: unknown) => error instanceof DiscoverApiError && error.code === 'RATE_LIMITED',
+  );
+  assert.equal(buckets.some((bucket) => bucket.startsWith('disc:search:ip:') && bucket.endsWith(':d')), true);
+
+  buckets.length = 0;
+  const ok = await enforceDiscoverRateLimit({
+    ip,
+    route: 'search',
+    nowMs,
+    store: wrapped,
+    skipIpBuckets: true,
+  });
+  assert.equal(ok.headers['RateLimit-Limit'], String(DISCOVER_LIMITS.search.globalPerMinute));
+  assert.equal(buckets.some((bucket) => bucket.includes(':ip:')), false);
+  assert.deepEqual(buckets, ['disc:search:g:m', 'disc:search:g:d']);
+});
+
 test('Supabase store maps the RPC row onto remaining counts', async () => {
   const store = new SupabaseRateLimitStore(async () => ({
     allowed: true,

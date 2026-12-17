@@ -13,19 +13,19 @@ import {
   LISTING_IDENTITY_POSITIVE_TTL_MS,
   listingIdentityCacheSnapshotForTests,
 } from '@/lib/dealer/listing-rooftop-cache';
-import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
+import { MemoryRateLimitStore, type RateLimitStore } from '@/lib/public-discover/rate-limit';
 
 import { startDealerConversation } from './conversation';
 import type { DealDeps } from './deal-actions';
 import { ShopperDealError, type ShopperDealRepository, type ShopperDealRow } from './deals';
 import { createMemoryLifecycleRepository } from './lifecycle-store';
 import {
-  DEAL_POST_USER_PER_DAY,
   DEAL_POST_USER_PER_MINUTE,
   dealPostLimitWindows,
+  otdPostLimitWindows,
 } from './off-network-lookup-limit';
 import { suggestDealChips } from './chips';
-import { SHOPPER_MESSAGE_DAY_COPY, SHOPPER_MESSAGE_MINUTE_COPY, SHOPPER_READ_PER_MINUTE } from './thread-rate-limit';
+import { SHOPPER_MESSAGE_MINUTE_COPY, SHOPPER_READ_PER_MINUTE } from './thread-rate-limit';
 
 const HONDA: OnboardedRooftop = {
   id: 'roof-honda',
@@ -219,7 +219,7 @@ function directory(
 
 function deps(
   rooftops: RooftopDirectory,
-  store: MemoryRateLimitStore,
+  store: RateLimitStore,
   balance: number,
   deals = memoryDeals(),
   conversation: Record<string, unknown> | null = null,
@@ -227,7 +227,7 @@ function deps(
   charge: Parameters<typeof credits>[2] = 'ok',
 ): DealDeps & {
   rooftops: RooftopDirectory;
-  rateLimitStore: MemoryRateLimitStore;
+  rateLimitStore: RateLimitStore;
   deals: ReturnType<typeof memoryDeals>;
   book: ReturnType<typeof credits>;
 } {
@@ -267,7 +267,14 @@ test('the deal route pays for an uncached listing lookup, not getVehicleDetailMc
   assert.match(listing, /cache: 'no-store'/);
   assert.match(listing, /The response is not cached/);
   assert.equal(DEAL_POST_USER_PER_MINUTE, 10);
-  assert.equal(DEAL_POST_USER_PER_DAY, 60);
+  const dealWindows = dealPostLimitWindows('shopper-a');
+  const otdWindows = otdPostLimitWindows('shopper-a');
+  assert.equal(dealWindows.length, 1);
+  assert.equal(otdWindows.length, 1);
+  assert.equal(dealWindows[0]?.bucket.endsWith(':d'), false);
+  assert.equal(otdWindows[0]?.bucket.endsWith(':d'), false);
+  assert.match(dealWindows[0]?.bucket ?? '', /^deal:u:[0-9a-f]+:m$/);
+  assert.match(otdWindows[0]?.bucket ?? '', /^otd:u:[0-9a-f]+:m$/);
   assert.equal(LISTING_IDENTITY_POSITIVE_TTL_MS, 15 * 60 * 1000);
   assert.equal(LISTING_IDENTITY_NEGATIVE_TTL_MS, 6 * 60 * 60 * 1000);
   for (const window of dealPostLimitWindows('shopper-a')) {
@@ -563,29 +570,30 @@ test('a deal post over the per-user limit does not fetch', async () => {
   );
   assert.equal(lookups.fetches(), DEAL_POST_USER_PER_MINUTE);
 
-  const nextDay = new MemoryRateLimitStore();
+  const dayHits: string[] = [];
   const dayLookups = directory(async () => ({ status: 'found', identity: OFF_IDENTITY }));
-  for (let i = 0; i < DEAL_POST_USER_PER_DAY; i += 1) {
-    const minute = Math.floor(i / DEAL_POST_USER_PER_MINUTE);
-    await assert.rejects(
-      () => startDealerConversation('shopper-day', {
-        listingId: `mc-day-${i}`,
-        vehicle: VEHICLE,
-      }, deps(dayLookups, nextDay, 5, memoryDeals(), null, NOW + minute * 60_000)),
-      (error: unknown) => error instanceof ShopperDealError && error.code === 'off_network',
-    );
-  }
-  const before = dayLookups.fetches();
   await assert.rejects(
     () => startDealerConversation('shopper-day', {
-      listingId: 'mc-day-blocked',
+      listingId: 'mc-day-next',
       vehicle: VEHICLE,
-    }, deps(dayLookups, nextDay, 5, memoryDeals(), null, NOW + 6 * 60_000)),
-    (error: unknown) => error instanceof ShopperDealError
-      && error.status === 429
-      && error.message === SHOPPER_MESSAGE_DAY_COPY,
+    }, deps(dayLookups, {
+      async hit(bucket, windowStartMs, windowMs, limit) {
+        dayHits.push(bucket);
+        const denied = bucket.endsWith(':d');
+        return {
+          allowed: !denied,
+          count: denied ? limit + 1 : 1,
+          limit,
+          remaining: denied ? 0 : limit - 1,
+          resetAtMs: windowStartMs + windowMs,
+        };
+      },
+    }, 5, memoryDeals(), null, NOW + 60_000)),
+    (error: unknown) => error instanceof ShopperDealError && error.code === 'off_network',
   );
-  assert.equal(dayLookups.fetches(), before);
+  assert.equal(dayLookups.fetches(), 1);
+  assert.equal(dayHits.some((bucket) => bucket.endsWith(':m')), true);
+  assert.equal(dayHits.some((bucket) => bucket.endsWith(':d')), false);
 });
 
 test('listing identity stays cached 15 minutes when in network and 6 hours when off network', async () => {

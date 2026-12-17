@@ -6,7 +6,11 @@ import { marketCheckFilterArgs, MarketCheckQuotaError } from '../marketcheck/mcp
 import type { DetailResponse, LiveSearchFilters, LiveSearchResult, LiveVehicle } from '../marketcheck/mcp-adapter';
 import { discoverSearchPlan, filtersForAskSearch } from '../shopper/ask-market-filters';
 
-import { handleDiscoverListing, handleDiscoverSearch } from './handlers';
+import { optionalVerifiedShopper } from '@/lib/consumer/auth';
+import { VerifiedTokenCache } from '@/lib/auth/verified-token-cache';
+
+import { DISCOVER_LIMITS } from './constants';
+import { discoverOptionsResponse, handleDiscoverListing, handleDiscoverSearch } from './handlers';
 import { MemoryRateLimitStore, type RateLimitStore } from './rate-limit';
 
 const PRODUCTION_ENV: NodeJS.ProcessEnv = { NODE_ENV: 'production', VERCEL_ENV: 'production' };
@@ -699,4 +703,207 @@ test('invalid listing id is 400 and does not call detail', async () => {
   assert.equal(calls, 0);
   const body = await response.json() as { error: { code: string } };
   assert.equal(body.error.code, 'INVALID_ID');
+});
+
+const SHOPPER_TOKEN = 'signed-in-shopper-token';
+const INVENTORY_KEY = 'inventory-search-key';
+
+function shopperAuthProbe() {
+  const calls: string[] = [];
+  const cache = new VerifiedTokenCache();
+  return {
+    calls,
+    shopperAuth: (request: Request) => optionalVerifiedShopper(request, {
+      cache,
+      inventoryApiKey: INVENTORY_KEY,
+      getUser: async (token) => {
+        calls.push(token);
+        if (token === SHOPPER_TOKEN) return { user: { id: 'user-signed-in' }, error: null };
+        if (token === 'throws') throw new Error('auth down');
+        return { user: null, error: { message: 'expired', status: 401 } };
+      },
+    }),
+  };
+}
+
+function authedSearch(authorization: string | null, ip = '203.0.113.77'): Request {
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    'x-forwarded-for': ip,
+  };
+  if (authorization) headers.authorization = authorization;
+  return new Request('https://api.drevvy.com/api/public/discover/search', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ latitude: 35.2271, longitude: -80.8431, page_size: 10 }),
+  });
+}
+
+function ipDayDenyingStore(): { store: RateLimitStore; buckets: string[] } {
+  const buckets: string[] = [];
+  return {
+    buckets,
+    store: {
+      async hit(bucket, windowStartMs, windowMs, limit) {
+        buckets.push(bucket);
+        const denied = bucket.includes(':ip:') && bucket.endsWith(':d');
+        return {
+          allowed: !denied,
+          count: denied ? limit + 1 : 1,
+          limit,
+          remaining: denied ? 0 : Math.max(0, limit - 1),
+          resetAtMs: windowStartMs + windowMs,
+        };
+      },
+    },
+  };
+}
+
+test('a valid shopper bearer token skips the Discover per-IP day bucket', async () => {
+  const auth = shopperAuthProbe();
+  let calls = 0;
+  const { store, buckets } = ipDayDenyingStore();
+  const deps = {
+    rateLimitStore: store,
+    shopperAuth: auth.shopperAuth,
+    search: async () => {
+      calls += 1;
+      return searchResult();
+    },
+  };
+
+  const anonymous = await handleDiscoverSearch(authedSearch(null), deps);
+  const anonymousBody = await anonymous.json() as { error: { code: string } };
+  assert.equal(anonymous.status, 429);
+  assert.equal(anonymousBody.error.code, 'RATE_LIMITED');
+  assert.equal(calls, 0);
+  assert.deepEqual(auth.calls, []);
+  assert.equal(buckets.some((bucket) => bucket.startsWith('disc:search:ip:') && bucket.endsWith(':d')), true);
+  const anonymousCount = buckets.length;
+
+  const invalid = await handleDiscoverSearch(authedSearch('Bearer expired-token'), deps);
+  const invalidBody = await invalid.json() as { error: { code: string } };
+  assert.equal(invalid.status, 429);
+  assert.notEqual(invalid.status, 401);
+  assert.equal(invalidBody.error.code, 'RATE_LIMITED');
+  assert.equal(calls, 0);
+  assert.deepEqual(auth.calls, ['expired-token']);
+  assert.equal(buckets.length > anonymousCount, true);
+
+  const shared = await handleDiscoverSearch(authedSearch(`Bearer ${INVENTORY_KEY}`), deps);
+  assert.equal(shared.status, 429);
+  assert.deepEqual(auth.calls, ['expired-token']);
+
+  buckets.length = 0;
+  const signedIn = await handleDiscoverSearch(authedSearch(`Bearer ${SHOPPER_TOKEN}`), deps);
+  const signedBody = await readJson(signedIn);
+  assert.equal(signedBody.status, 200);
+  assert.equal(signedBody.body.success, true);
+  assert.equal(calls, 1);
+  assert.equal(buckets.some((bucket) => bucket.includes(':ip:')), false);
+  assert.deepEqual(buckets, ['disc:search:g:m', 'disc:search:g:d']);
+  assert.equal(signedIn.headers.get('RateLimit-Limit'), String(DISCOVER_LIMITS.search.globalPerMinute));
+  assert.match(signedIn.headers.get('access-control-allow-headers') ?? '', /Authorization/);
+
+  const memory = new MemoryRateLimitStore();
+  let ipDayHits = 0;
+  const counting: RateLimitStore = {
+    async hit(bucket, windowStartMs, windowMs, limit, nowMs) {
+      if (bucket.startsWith('disc:search:ip:') && bucket.endsWith(':d')) ipDayHits += 1;
+      return memory.hit(bucket, windowStartMs, windowMs, limit, nowMs);
+    },
+  };
+  const counted = { ...deps, rateLimitStore: counting };
+  await handleDiscoverSearch(authedSearch(null, '198.51.100.40'), counted);
+  assert.equal(ipDayHits, 1);
+  await handleDiscoverSearch(authedSearch(`Bearer ${SHOPPER_TOKEN}`, '198.51.100.40'), counted);
+  assert.equal(ipDayHits, 1);
+  await handleDiscoverSearch(authedSearch('Bearer not-a-session', '198.51.100.40'), counted);
+  assert.equal(ipDayHits, 2);
+  assert.equal(calls, 4);
+});
+
+test('a thrown shopper check stays anonymous and still loads Discover', async () => {
+  const auth = shopperAuthProbe();
+  let calls = 0;
+  const response = await handleDiscoverSearch(authedSearch('Bearer throws', '198.51.100.41'), {
+    rateLimitStore: new MemoryRateLimitStore(),
+    shopperAuth: auth.shopperAuth,
+    search: async () => {
+      calls += 1;
+      return searchResult();
+    },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(calls, 1);
+  assert.deepEqual(auth.calls, ['throws']);
+});
+
+test('discover detail skips per-IP buckets for a valid shopper token', async () => {
+  const auth = shopperAuthProbe();
+  const { store, buckets } = ipDayDenyingStore();
+  let calls = 0;
+  const denied = await handleDiscoverListing(detailRequest('listing-live-1', '198.51.100.42'), 'listing-live-1', {
+    rateLimitStore: store,
+    shopperAuth: auth.shopperAuth,
+    detail: async () => {
+      calls += 1;
+      return detail();
+    },
+  });
+  assert.equal(denied.status, 429);
+  assert.equal(calls, 0);
+
+  buckets.length = 0;
+  const allowed = await handleDiscoverListing(
+    new Request('https://api.drevvy.com/api/public/discover/listings/listing-live-1', {
+      headers: {
+        'x-forwarded-for': '198.51.100.42',
+        authorization: `Bearer ${SHOPPER_TOKEN}`,
+      },
+    }),
+    'listing-live-1',
+    {
+      rateLimitStore: store,
+      shopperAuth: auth.shopperAuth,
+      detail: async () => {
+        calls += 1;
+        return detail();
+      },
+    },
+  );
+  assert.equal(allowed.status, 200);
+  assert.equal(calls, 1);
+  assert.equal(buckets.some((bucket) => bucket.includes(':ip:')), false);
+  assert.equal(buckets.includes('disc:detail:g:d'), true);
+});
+
+test('discover search schema stays strict', async () => {
+  let calls = 0;
+  const store = new MemoryRateLimitStore();
+  const search = async () => {
+    calls += 1;
+    return searchResult();
+  };
+  const unknown = await handleDiscoverSearch(
+    searchRequest({ latitude: 35.2271, longitude: -80.8431, dealerId: 'secret' }),
+    { rateLimitStore: store, search },
+  );
+  const unknownBody = await unknown.json() as { error: { code: string } };
+  assert.equal(unknown.status, 400);
+  assert.equal(unknownBody.error.code, 'INVALID_REQUEST');
+  const oversize = await handleDiscoverSearch(
+    searchRequest({ latitude: 35.2271, longitude: -80.8431, page_size: 21 }),
+    { rateLimitStore: store, search },
+  );
+  const oversizeBody = await oversize.json() as { error: { code: string } };
+  assert.equal(oversize.status, 400);
+  assert.equal(oversizeBody.error.code, 'INVALID_PAGINATION');
+  assert.equal(calls, 0);
+});
+
+test('discover CORS allows the Authorization header', () => {
+  const options = discoverOptionsResponse();
+  assert.equal(options.status, 204);
+  assert.match(options.headers.get('access-control-allow-headers') ?? '', /Authorization/);
 });

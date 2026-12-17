@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import type OpenAI from 'openai';
 
 import { ConsumerAuthError } from '@/lib/consumer/auth';
+import { listingCarLimitWindows } from '@/lib/marketcheck/listing-car-limit';
 import type { LiveSearchFilters, LiveVehicle } from '@/lib/marketcheck/mcp-adapter';
 import { DiscoverApiError } from '@/lib/public-discover/errors';
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
@@ -22,17 +23,24 @@ import type { CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 
 import {
   ASK_CONVERSATION_INFO,
-  ASK_PER_DAY,
-  ASK_PER_HOUR,
-  ASK_PER_IP_HOUR,
+  ASK_GLOBAL_PER_DAY,
+  ASK_GLOBAL_PER_MINUTE,
+  ASK_USER_PER_MINUTE,
+  AskError,
   askLimitWindows,
   allowAskFilterFields,
+  enforceAskLimit,
   handleConsumerAsk,
   issueAskConversationId,
   roundAskCoordinate,
   shopperHasDealerMembership,
   type AskHandlerDeps,
 } from './ask';
+import { askChatLimitWindows } from './ask-chat-rate-limit';
+import { dealPhotoLimitWindows } from './deal-photos';
+import { dealPostLimitWindows, otdPostLimitWindows } from './off-network-lookup-limit';
+import { savedCarListLimitWindows, savedCarSaveLimitWindows } from './saved-car-rate-limit';
+import { shopperMessageLimitWindows, shopperReadLimitWindow } from './thread-rate-limit';
 import {
   ASK_OPENAI_BASE_URL,
   ASK_PARSE_MAX_TOKENS,
@@ -379,22 +387,225 @@ test('a conversation id is signed for this shopper and is not stored', async () 
   assert.equal(route.includes('.insert('), false);
 });
 
-test('ask is limited to 20 an hour and 100 a day per shopper', async () => {
+test('authenticated ask is not blocked by the old hourly or daily caps', async () => {
   const windows = askLimitWindows(USER, '203.0.113.10', testEnv());
-  assert.equal(windows[0]?.limit, ASK_PER_HOUR);
-  assert.equal(windows[1]?.limit, ASK_PER_DAY);
-  assert.equal(windows[2]?.limit, ASK_PER_IP_HOUR);
-  assert.equal(windows[0]?.windowMs, 60 * 60 * 1000);
-  assert.equal(windows[2]?.bucket.includes('203.0.113.10'), false);
+  assert.deepEqual(
+    windows.map((window) => [window.bucket.replace(/[0-9a-f]{64}/, '*'), window.limit]),
+    [
+      ['ask:u:*:m', ASK_USER_PER_MINUTE],
+      ['ask:global:m', ASK_GLOBAL_PER_MINUTE],
+      ['ask:global:d', ASK_GLOBAL_PER_DAY],
+    ],
+  );
+  assert.equal(windows.some((window) => window.bucket.endsWith(':h') || window.bucket.startsWith('ask:ip:')), false);
+  assert.equal(windows.some((window) => window.bucket.startsWith('ask:u:') && window.bucket.endsWith(':d')), false);
+  for (const window of windows) {
+    assert.equal(window.bucket.length >= 8 && window.bucket.length <= 180, true, window.bucket);
+  }
+  const limiter = readFileSync(join(HERE, 'ask.ts'), 'utf8');
+  assert.match(limiter, /window\.bucket\.length < 8/);
+  assert.equal(limiter.includes("'ask:g:m'"), false);
+  assert.equal(limiter.includes("'ask:g:d'"), false);
+
   const store = new MemoryRateLimitStore();
-  const { deps } = harness({ store });
-  for (let i = 0; i < ASK_PER_HOUR; i += 1) {
+  const start = 1_700_000_060_000;
+  // One request a minute for 101 minutes is over the old 100/day cap and
+  // never spends the 30/minute burst or the 300/minute global breaker.
+  for (let i = 0; i < 101; i += 1) {
+    await enforceAskLimit({
+      userId: USER,
+      ip: '203.0.113.10',
+      nowMs: start + i * 60_000,
+      store,
+      env: testEnv(),
+    });
+  }
+
+  const { deps } = harness({ store: new MemoryRateLimitStore() });
+  // 21 in one minute is over the old 20/hour cap and under the minute burst.
+  for (let i = 0; i < 21; i += 1) {
     const response = await handleConsumerAsk(askRequest({ message: FORT_MILL }), deps);
     assert.equal(response.status, 200);
   }
-  const limited = await handleConsumerAsk(askRequest({ message: FORT_MILL }), deps);
-  assert.equal(limited.status, 429);
-  assertConsumerError(await errorBody(limited), 'rate_limited');
+});
+
+test('ask per-user minute burst trips at 31 and skips paid work', async () => {
+  const nowMs = 1_700_000_060_000;
+  const env = testEnv();
+  const inner = new MemoryRateLimitStore();
+  const hits: string[] = [];
+  const store = {
+    async hit(bucket: string, windowStartMs: number, windowMs: number, limit: number, atMs: number) {
+      hits.push(bucket);
+      return inner.hit(bucket, windowStartMs, windowMs, limit, atMs);
+    },
+  };
+  for (let i = 0; i < ASK_USER_PER_MINUTE; i += 1) {
+    await enforceAskLimit({ userId: USER, ip: '203.0.113.10', nowMs, store, env });
+  }
+  await assert.rejects(
+    () => enforceAskLimit({ userId: USER, ip: '203.0.113.10', nowMs, store, env }),
+    (error: unknown) => {
+      assert.ok(error instanceof AskError);
+      assert.equal(error.status, 429);
+      assert.equal(error.code, 'rate_limited');
+      assert.equal(error.message, 'Slow down a little. Try again in a minute.');
+      assert.equal(error.retryAfter, 40);
+      return true;
+    },
+  );
+  assert.equal(hits.filter((bucket) => bucket.startsWith('ask:u:')).length, ASK_USER_PER_MINUTE + 1);
+  assert.equal(hits.filter((bucket) => bucket === 'ask:global:m').length, ASK_USER_PER_MINUTE);
+  assert.equal(hits.filter((bucket) => bucket === 'ask:global:d').length, ASK_USER_PER_MINUTE);
+
+  let searches = 0;
+  const { deps } = harness({
+    store: new MemoryRateLimitStore(),
+    nowMs,
+    search: async () => {
+      searches += 1;
+      return { vehicles: [vehicle()], numFound: 1 };
+    },
+  });
+  for (let i = 0; i < ASK_USER_PER_MINUTE; i += 1) {
+    const response = await handleConsumerAsk(askRequest({ message: FORT_MILL }), deps);
+    assert.equal(response.status, 200);
+  }
+  const blocked = await handleConsumerAsk(askRequest({ message: FORT_MILL }), deps);
+  assert.equal(blocked.status, 429);
+  assert.equal(blocked.headers.get('Retry-After'), '40');
+  assertConsumerError(await errorBody(blocked), 'rate_limited');
+  assert.equal(searches, ASK_USER_PER_MINUTE);
+});
+
+test('ask global breaker counts authenticated traffic', async () => {
+  const nowMs = 1_700_000_060_000;
+  const env = testEnv();
+  const hits: string[] = [];
+  const counting = {
+    async hit(bucket: string, windowStartMs: number, windowMs: number, limit: number) {
+      hits.push(bucket);
+      return {
+        allowed: true,
+        count: 1,
+        limit,
+        remaining: Math.max(0, limit - 1),
+        resetAtMs: windowStartMs + windowMs,
+      };
+    },
+  };
+  await enforceAskLimit({ userId: USER, ip: '203.0.113.10', nowMs, store: counting, env });
+  assert.deepEqual(hits.filter((bucket) => bucket.startsWith('ask:global:')), ['ask:global:m', 'ask:global:d']);
+  assert.equal(hits.some((bucket) => bucket.startsWith('ask:u:') && bucket.endsWith(':m')), true);
+
+  const store = new MemoryRateLimitStore();
+  for (let i = 0; i < ASK_GLOBAL_PER_MINUTE; i += 1) {
+    const userId = `aaaaaaaa-bbbb-4ccc-8ddd-${String(i).padStart(12, '0')}`;
+    await enforceAskLimit({ userId, ip: '203.0.113.10', nowMs, store, env });
+  }
+  const globalHits: string[] = [];
+  const wrapped = {
+    async hit(bucket: string, windowStartMs: number, windowMs: number, limit: number, atMs: number) {
+      globalHits.push(bucket);
+      return store.hit(bucket, windowStartMs, windowMs, limit, atMs);
+    },
+  };
+  await assert.rejects(
+    () => enforceAskLimit({
+      userId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      ip: '198.51.100.9',
+      nowMs,
+      store: wrapped,
+      env,
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof AskError);
+      assert.equal(error.status, 429);
+      assert.equal(error.code, 'rate_limited');
+      assert.equal(typeof error.retryAfter, 'number');
+      assert.ok((error.retryAfter ?? 0) >= 1);
+      return true;
+    },
+  );
+  assert.deepEqual(globalHits, [
+    globalHits[0],
+    'ask:global:m',
+  ]);
+  assert.match(globalHits[0] ?? '', /^ask:u:[0-9a-f]{64}:m$/);
+  assert.equal(globalHits.includes('ask:global:d'), false);
+
+  const dayStore = {
+    async hit(bucket: string, windowStartMs: number, windowMs: number, limit: number) {
+      const blocked = bucket === 'ask:global:d';
+      return {
+        allowed: !blocked,
+        count: blocked ? limit + 1 : 1,
+        limit,
+        remaining: blocked ? 0 : Math.max(0, limit - 1),
+        resetAtMs: windowStartMs + windowMs,
+      };
+    },
+  };
+  const { deps } = harness({ store: dayStore, nowMs });
+  const blocked = await handleConsumerAsk(askRequest({ message: FORT_MILL }), deps);
+  assert.equal(blocked.status, 429);
+  assert.ok(Number(blocked.headers.get('Retry-After')) >= 1);
+  assertConsumerError(await errorBody(blocked), 'rate_limited');
+});
+
+test('durable buckets touched by signed-in limits are 8 to 180 characters', () => {
+  const buckets = [
+    ...askLimitWindows(USER, '0.0.0.0', testEnv()).map((window) => window.bucket),
+    ...askChatLimitWindows(USER, 'read').map((window) => window.bucket),
+    ...askChatLimitWindows(USER, 'write').map((window) => window.bucket),
+    ...askChatLimitWindows(USER, 'delete').map((window) => window.bucket),
+    ...savedCarListLimitWindows(USER).map((window) => window.bucket),
+    ...savedCarSaveLimitWindows(USER).map((window) => window.bucket),
+    ...shopperMessageLimitWindows(USER, 'listing-1').map((window) => window.bucket),
+    shopperReadLimitWindow(USER, 'messages').bucket,
+    shopperReadLimitWindow(USER, 'chips').bucket,
+    ...dealPostLimitWindows(USER).map((window) => window.bucket),
+    ...otdPostLimitWindows(USER).map((window) => window.bucket),
+    ...listingCarLimitWindows('0.0.0.0').map((window) => window.bucket),
+    ...dealPhotoLimitWindows(USER).map((window) => window.bucket),
+    'disc:search:g:m',
+    'disc:search:g:d',
+    'disc:detail:g:m',
+    'disc:detail:g:d',
+    'disc:search:ip:0.0.0.0:m',
+    'disc:search:ip:0.0.0.0:d',
+    'disc:detail:ip:0.0.0.0:m',
+    'disc:detail:ip:0.0.0.0:d',
+    'photo:ip:0.0.0.0:m',
+    'photo:ip:0.0.0.0:d',
+  ];
+  for (const bucket of buckets) {
+    assert.equal(bucket.length >= 8 && bucket.length <= 180, true, bucket);
+  }
+  assert.equal(buckets.includes('ask:global:m'), true);
+  assert.equal(buckets.includes('ask:global:d'), true);
+  assert.equal(buckets.includes('ask:g:m'), false);
+  assert.equal(buckets.includes('ask:g:d'), false);
+});
+
+test('ask limiter fails closed in production and preview when the counter is down', async () => {
+  const store = {
+    async hit() {
+      throw new Error('connect ECONNREFUSED');
+    },
+  };
+  for (const vercel of ['production', 'preview'] as const) {
+    await assert.rejects(
+      () => enforceAskLimit({
+        userId: USER,
+        ip: '203.0.113.10',
+        nowMs: 1_700_000_060_000,
+        store,
+        env: testEnv({ NODE_ENV: 'production', VERCEL_ENV: vercel }),
+      }),
+      (error: unknown) => error instanceof AskError && error.status === 503 && error.code === 'ask_unavailable',
+    );
+  }
 });
 
 test('ask logs a user hash, status, and latency only', async () => {
@@ -491,36 +702,34 @@ test('a dealer membership is the same user_dealerships check, and ask spends no 
   assert.match(search, /searchActiveCarsMcp/);
 });
 
-test('ask limits each IP to 60 an hour on the same counter', async () => {
+test('authenticated ask does not count the old per-IP hourly bucket', async () => {
   const ip = '203.0.113.50';
   const windows = askLimitWindows(USER, ip, testEnv());
-  assert.equal(windows[2]?.limit, ASK_PER_IP_HOUR);
-  assert.equal(windows[2]?.windowMs, 60 * 60 * 1000);
-  assert.equal(windows[2]?.bucket.includes(ip), false);
-  const store = new MemoryRateLimitStore();
-  for (let i = 0; i < ASK_PER_IP_HOUR; i += 1) {
+  assert.equal(windows.some((window) => window.bucket.startsWith('ask:ip:') || window.bucket.endsWith(':h')), false);
+  const hits: string[] = [];
+  const store = {
+    async hit(bucket: string, windowStartMs: number, windowMs: number, limit: number) {
+      hits.push(bucket);
+      return {
+        allowed: true,
+        count: 1,
+        limit,
+        remaining: Math.max(0, limit - 1),
+        resetAtMs: windowStartMs + windowMs,
+      };
+    },
+  };
+  for (let i = 0; i < 3; i += 1) {
     const userId = `22222222-2222-4222-8222-${String(i).padStart(12, '0')}`;
     const { deps } = harness({ store, requireAuth: async () => ({ userId }) });
     const response = await handleConsumerAsk(askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', ip), deps);
     assert.equal(response.status, 200);
   }
-  const blocked = harness({
-    store,
-    requireAuth: async () => ({ userId: '33333333-3333-4333-8333-333333333333' }),
-  });
-  const limited = await handleConsumerAsk(askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', ip), blocked.deps);
-  assert.equal(limited.status, 429);
-  assertConsumerError(await errorBody(limited), 'rate_limited');
-
-  const other = harness({
-    store,
-    requireAuth: async () => ({ userId: '44444444-4444-4444-8444-444444444444' }),
-  });
-  const allowed = await handleConsumerAsk(
-    askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', '198.51.100.8'),
-    other.deps,
-  );
-  assert.equal(allowed.status, 200);
+  assert.equal(hits.some((bucket) => bucket.startsWith('ask:ip:') || bucket.endsWith(':h')), false);
+  assert.equal(hits.filter((bucket) => bucket === 'ask:global:m').length, 3);
+  assert.equal(hits.filter((bucket) => bucket === 'ask:global:d').length, 3);
+  const userBuckets = new Set(hits.filter((bucket) => bucket.startsWith('ask:u:')));
+  assert.equal(userBuckets.size, 3);
 });
 
 test('the model reply and the listings omit dealer phone, email, and name', async () => {
@@ -817,44 +1026,33 @@ test('ask checks content-length, then the rate limit, then the dealer, then the 
   assert.equal(calls.length, 0);
 });
 
-test('a rotated x-forwarded-for does not escape the IP cap', async () => {
-  const vercelIp = '203.0.113.77';
-  const store = new MemoryRateLimitStore();
-  for (let i = 0; i < ASK_PER_IP_HOUR; i += 1) {
-    const userId = `55555555-5555-4555-8555-${String(i).padStart(12, '0')}`;
-    const { deps } = harness({ store, requireAuth: async () => ({ userId }) });
-    const response = await handleConsumerAsk(
-      askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', vercelIp, `198.51.100.${i}`),
-      deps,
-    );
-    assert.equal(response.status, 200, `request ${i}`);
-  }
-  let lookups = 0;
-  const blocked = harness({
-    store,
-    dealerLookup: async () => {
-      lookups += 1;
-      return true;
+test('a rotated x-forwarded-for does not create an Ask IP bucket', async () => {
+  const hits: string[] = [];
+  const store = {
+    async hit(bucket: string, windowStartMs: number, windowMs: number, limit: number) {
+      hits.push(bucket);
+      return {
+        allowed: true,
+        count: 1,
+        limit,
+        remaining: Math.max(0, limit - 1),
+        resetAtMs: windowStartMs + windowMs,
+      };
     },
-    requireAuth: async () => ({ userId: '66666666-6666-4666-8666-666666666666' }),
-  });
-  const limited = await handleConsumerAsk(
-    askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', vercelIp, '203.0.113.200'),
-    blocked.deps,
-  );
-  assert.equal(limited.status, 429);
-  assertConsumerError(await errorBody(limited), 'rate_limited');
-  assert.equal(lookups, 0);
-
-  const other = harness({
+  };
+  const { deps } = harness({
     store,
-    requireAuth: async () => ({ userId: '77777777-7777-4777-8777-777777777777' }),
+    requireAuth: async () => ({ userId: '55555555-5555-4555-8555-000000000001' }),
   });
-  const allowed = await handleConsumerAsk(
-    askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', '198.51.100.9', vercelIp),
-    other.deps,
+  const response = await handleConsumerAsk(
+    askRequest({ message: FORT_MILL }, 'Bearer shopper-jwt', '203.0.113.77', '198.51.100.4'),
+    deps,
   );
-  assert.equal(allowed.status, 200);
+  assert.equal(response.status, 200);
+  assert.equal(hits.some((bucket) => bucket.startsWith('ask:ip:')), false);
+  assert.equal(hits.some((bucket) => bucket.includes('198.51.100.4') || bucket.includes('203.0.113.77')), false);
+  assert.equal(hits.includes('ask:global:m'), true);
+  assert.equal(hits.includes('ask:global:d'), true);
 });
 
 test('discover schema drops one bad field before the resolver', async () => {

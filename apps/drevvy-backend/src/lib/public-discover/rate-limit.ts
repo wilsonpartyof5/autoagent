@@ -203,22 +203,33 @@ export async function enforceDiscoverRateLimit(input: {
   /** Process-local counter used only when fail-closed is off. Tests pass their own. */
   fallbackStore?: RateLimitStore;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Verified shopper JWTs skip per-IP minute and day buckets and are not
+   * counted in them. Global buckets still run.
+   */
+  skipIpBuckets?: boolean;
 }): Promise<DiscoverRateLimitResult> {
   const nowMs = input.nowMs ?? Date.now();
   const limits = DISCOVER_LIMITS[input.route];
-  const ip = rateLimitIpKey(input.ip);
   const env = input.env ?? process.env;
   const failClosed = discoverLimiterFailsClosed(env);
   const fallback = input.fallbackStore ?? memoryFallback;
   const store = input.store ?? (await resolveDiscoverRateLimitStore(env));
 
-  // Per-IP windows run first. A rejected IP must not increment the global caps.
-  const windows: LimitWindow[] = [
-    { bucket: `disc:${input.route}:ip:${ip}:m`, windowMs: DISCOVER_MINUTE_MS, limit: limits.ipPerMinute },
-    { bucket: `disc:${input.route}:ip:${ip}:d`, windowMs: DISCOVER_DAY_MS, limit: limits.ipPerDay },
+  // Per-IP windows run first. A rejected anonymous IP must not increment the
+  // global caps. A verified shopper does not touch the per-IP buckets at all.
+  const windows: LimitWindow[] = [];
+  if (!input.skipIpBuckets) {
+    const ip = rateLimitIpKey(input.ip);
+    windows.push(
+      { bucket: `disc:${input.route}:ip:${ip}:m`, windowMs: DISCOVER_MINUTE_MS, limit: limits.ipPerMinute },
+      { bucket: `disc:${input.route}:ip:${ip}:d`, windowMs: DISCOVER_DAY_MS, limit: limits.ipPerDay },
+    );
+  }
+  windows.push(
     { bucket: `disc:${input.route}:g:m`, windowMs: DISCOVER_MINUTE_MS, limit: limits.globalPerMinute },
     { bucket: `disc:${input.route}:g:d`, windowMs: DISCOVER_DAY_MS, limit: limits.globalPerDay },
-  ];
+  );
 
   let hits: RateLimitHit[];
   try {
@@ -240,18 +251,23 @@ export async function enforceDiscoverRateLimit(input: {
     }
   }
 
-  const ipMinute = hits[0]!;
+  const primary = hits[0]!;
   const blocked = hits.find((hit) => !hit.allowed);
-  const resultHeaders = headersFrom(ipMinute);
+  const resultHeaders = headersFrom(primary);
   if (!blocked) return { headers: resultHeaders };
 
   const retryAfter = Math.max(1, Math.ceil((blocked.resetAtMs - nowMs) / 1000));
   throw new DiscoverApiError('RATE_LIMITED', 'Too many listing requests. Please wait and try again.', {
-    ...headersFrom(blocked.limit === ipMinute.limit ? ipMinute : blocked),
+    ...headersFrom(blocked.limit === primary.limit ? primary : blocked),
     'Retry-After': String(retryAfter),
   });
 }
 
+/**
+ * Photo proxy limiter. This is not enforceDiscoverRateLimit. Image requests
+ * do not carry a shopper JWT, so per-IP minute and day buckets stay for
+ * every caller. Signed-in Discover search and detail do not change these.
+ */
 export async function enforcePhotoRateLimit(input: {
   ip: string;
   nowMs?: number;

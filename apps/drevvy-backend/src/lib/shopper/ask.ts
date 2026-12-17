@@ -21,11 +21,12 @@
  * The cache key is a sha256 of the user id and conversation id. Nothing is
  * written to the database.
  *
- * After auth, the checks run in this order: Content-Length, rate limit,
- * then dealer membership is resolved before a search. The membership lookup
- * overlaps reading the JSON body. parseAskQuery runs only after that lookup
- * resolves to a shopper, so a 403 dealer account or a 503 membership failure
- * never starts a paid parse.
+ * After auth, the checks run in this order: Content-Length, then the Ask
+ * limiter (a per-user minute burst and a global cost breaker; no per-user
+ * or per-IP hourly or daily caps), then dealer membership is resolved
+ * before a search. The membership lookup overlaps reading the JSON body.
+ * parseAskQuery runs only after that lookup resolves to a shopper, so a
+ * 403 dealer account or a 503 membership failure never starts a paid parse.
  *
  * Ask does not spend shopper keys or call the market intel routes.
  */
@@ -79,19 +80,20 @@ import {
   type AskRecommendation,
 } from './ask-recommendations';
 import { DurableRateLimitUnavailable, takeDurableLimits, type DurableWindow } from './durable-rate-limit';
-import { hashShopperIp } from './market-lookup-guard';
 import { redactShopperDealerIdentity } from './redact-dealer';
 
 export const ASK_MESSAGE_MAX = 500;
-export const ASK_PER_HOUR = 20;
-export const ASK_PER_DAY = 100;
-export const ASK_PER_IP_HOUR = 60;
-export const ASK_HOUR_MS = DISCOVER_MINUTE_MS * 60;
 export const ASK_BODY_MAX_BYTES = 8192;
 export const ASK_UPSTREAM_TIMEOUT_MS = 8_000;
 export const ASK_LOCATION_MAX = 80;
 
-const HOUR_COPY = 'Slow down a little. Try again in an hour.';
+/** Per-shopper burst. Stops a client loop from calling OpenAI and MarketCheck. */
+export const ASK_USER_PER_MINUTE = 30;
+/** Global cost breaker, same shape as Discover's disc:*:g:m / disc:*:g:d. */
+export const ASK_GLOBAL_PER_MINUTE = 300;
+export const ASK_GLOBAL_PER_DAY = 20_000;
+
+const MINUTE_COPY = 'Slow down a little. Try again in a minute.';
 const DAY_COPY = 'Slow down a little. Try again tomorrow.';
 const UNAVAILABLE = 'Ask is unavailable right now. Try again in a minute.';
 const DEALER_COPY = 'Dealer accounts can\'t use Ask.';
@@ -115,6 +117,7 @@ export class AskError extends Error {
     message: string,
     readonly status: number,
     readonly code: AskErrorCode,
+    readonly retryAfter?: number,
   ) {
     super(message);
     this.name = 'AskError';
@@ -240,16 +243,35 @@ export function askErrorBody(code: AskErrorCode, message: string) {
 }
 
 export function askErrorResponse(error: AskError): NextResponse {
-  return NextResponse.json(askErrorBody(error.code, error.message), { status: error.status });
+  const headers: Record<string, string> = {};
+  if (error.status === 429 && error.retryAfter != null) {
+    headers['Retry-After'] = String(error.retryAfter);
+  }
+  return NextResponse.json(askErrorBody(error.code, error.message), {
+    status: error.status,
+    headers,
+  });
 }
 
-export function askLimitWindows(userId: string, ip: string, env?: NodeJS.ProcessEnv): DurableWindow[] {
+/**
+ * Signed-in Ask is not counted in ask:u:*:h, ask:u:*:d, or ask:ip:*:h.
+ * The per-user minute burst runs first. A shopper already over that burst
+ * does not increment the global buckets. Those global windows are the
+ * MarketCheck and OpenAI cost breaker. Production and Vercel preview fail
+ * closed when the durable counter is down, the same as other shopper routes.
+ * Bucket names are 8 to 180 characters, the same range as
+ * touch_public_discover_rate_limit. `ask:global:m` matches `mc:photo:global:d`.
+ */
+export function askLimitWindows(
+  userId: string,
+  _ip: string,
+  _env?: NodeJS.ProcessEnv,
+): DurableWindow[] {
   const user = createHash('sha256').update(userId).digest('hex');
-  const ipHash = hashShopperIp(ip, env);
   return [
-    { bucket: `ask:u:${user}:h`, windowMs: ASK_HOUR_MS, limit: ASK_PER_HOUR },
-    { bucket: `ask:u:${user}:d`, windowMs: DISCOVER_DAY_MS, limit: ASK_PER_DAY },
-    { bucket: `ask:ip:${ipHash}:h`, windowMs: ASK_HOUR_MS, limit: ASK_PER_IP_HOUR },
+    { bucket: `ask:u:${user}:m`, windowMs: DISCOVER_MINUTE_MS, limit: ASK_USER_PER_MINUTE },
+    { bucket: 'ask:global:m', windowMs: DISCOVER_MINUTE_MS, limit: ASK_GLOBAL_PER_MINUTE },
+    { bucket: 'ask:global:d', windowMs: DISCOVER_DAY_MS, limit: ASK_GLOBAL_PER_DAY },
   ];
 }
 
@@ -266,11 +288,12 @@ export async function enforceAskLimit(input: {
       throw new AskError(UNAVAILABLE, 503, 'ask_unavailable');
     }
   }
+  const nowMs = input.nowMs ?? Date.now();
   let blocked: DurableWindow | null;
   try {
     blocked = await takeDurableLimits({
       windows,
-      nowMs: input.nowMs ?? Date.now(),
+      nowMs,
       store: input.store,
       env: input.env,
     });
@@ -281,8 +304,10 @@ export async function enforceAskLimit(input: {
     throw error;
   }
   if (!blocked) return;
-  const copy = blocked.windowMs >= DISCOVER_DAY_MS ? DAY_COPY : HOUR_COPY;
-  throw new AskError(copy, 429, 'rate_limited');
+  const copy = blocked.windowMs >= DISCOVER_DAY_MS ? DAY_COPY : MINUTE_COPY;
+  const windowStartMs = nowMs - (nowMs % blocked.windowMs);
+  const retryAfter = Math.max(1, Math.ceil((windowStartMs + blocked.windowMs - nowMs) / 1000));
+  throw new AskError(copy, 429, 'rate_limited', retryAfter);
 }
 
 /**

@@ -1,8 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash } from 'node:crypto';
 
 import { DISCOVER_DAY_MS } from '@/lib/public-discover/constants';
-import { rateLimitIpKey } from '@/lib/public-discover/client-ip';
 import { discoverLimiterFailsClosed, type RateLimitStore } from '@/lib/public-discover/rate-limit';
 import { DurableRateLimitUnavailable, takeDurableLimits } from '@/lib/shopper/durable-rate-limit';
 
@@ -12,10 +10,10 @@ import { DurableRateLimitUnavailable, takeDurableLimits } from '@/lib/shopper/du
  * this context, so they keep their own limits. Buckets are separate from
  * those routes. No new table or RPC.
  *
- * 2,000 shopper calls is about $4 at $0.002. 100 per IP is about $0.20.
+ * 2,000 shopper calls is about $4 at $0.002. Signed-in deal and OTD
+ * lookups are not counted in a per-IP day bucket.
  */
 export const LISTING_CAR_GLOBAL_PER_DAY = 2_000;
-export const LISTING_CAR_IP_PER_DAY = 100;
 
 export class ListingCarRateLimited extends Error {
   constructor() {
@@ -47,19 +45,10 @@ export function withListingCarLimits<T>(
   return contexts.run(context, run);
 }
 
-export function listingCarLimitWindows(ip: string | null | undefined): { bucket: string; windowMs: number; limit: number }[] {
-  const windows = [
+export function listingCarLimitWindows(_ip?: string | null): { bucket: string; windowMs: number; limit: number }[] {
+  return [
     { bucket: 'mc:car:shop:g:d', windowMs: DISCOVER_DAY_MS, limit: LISTING_CAR_GLOBAL_PER_DAY },
   ];
-  if (ip && ip.trim()) {
-    const hashed = createHash('sha256').update(rateLimitIpKey(ip)).digest('hex');
-    windows.push({
-      bucket: `mc:car:shop:ip:${hashed}:d`,
-      windowMs: DISCOVER_DAY_MS,
-      limit: LISTING_CAR_IP_PER_DAY,
-    });
-  }
-  return windows;
 }
 
 /**

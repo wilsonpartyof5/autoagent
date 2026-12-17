@@ -6,15 +6,19 @@ Anonymous, unauthenticated listing search and detail for the Drevvy shopper app
 
 These routes are **not** the existing key-gated inventory API. The mobile app
 must **not** send `INVENTORY_SEARCH_API_KEY`, `x-api-key`, or a Bearer inventory
-key. No dart-define secret is required. Shopper JWT is optional and unused: it
-does not raise limits and does not unlock Market Intelligence or save.
+key. No dart-define secret is required. A shopper JWT is optional. When
+`Authorization: Bearer <supabase access token>` verifies with Supabase
+`auth.getUser`, the per-IP minute and day buckets are skipped and that
+request is not counted in them. A missing, invalid, or expired token keeps
+the anonymous per-IP limits and does not 401. The JWT does not unlock
+Market Intelligence or save. Global buckets still apply.
 
 Base path: `/api/public/discover`
 
 | Route | Auth | Upstream |
 | --- | --- | --- |
-| `POST /api/public/discover/search` | none (IP + global rate limits) | MarketCheck `search_active_cars` |
-| `GET /api/public/discover/listings/{id}` | none (IP + global rate limits) | MarketCheck listing shell only |
+| `POST /api/public/discover/search` | optional shopper JWT; anonymous IP + global limits | MarketCheck `search_active_cars` |
+| `GET /api/public/discover/listings/{id}` | optional shopper JWT; anonymous IP + global limits | MarketCheck listing shell only |
 | `POST /api/query/chat-search` | **not** exposed here | — |
 
 Ask / chat-search stays on the existing key-protected route. See [Ask / chat-search](#ask--chat-search-not-in-this-beta).
@@ -31,15 +35,15 @@ Request:
 
 - `Content-Type: application/json` on POST
 - No API key header
-- No `Authorization` required
+- `Authorization: Bearer <supabase access token>` optional. CORS allows `Authorization`. A verified shopper token skips per-IP limits. Anything else is anonymous.
 
 Every response includes:
 
 | Header | Meaning |
 | --- | --- |
-| `RateLimit-Limit` | Max hits in the advertised IP window |
+| `RateLimit-Limit` | Max hits in the first window checked (anonymous: per-IP minute; verified shopper: global minute) |
 | `RateLimit-Remaining` | Hits left in that window |
-| `RateLimit-Reset` | Unix seconds when the IP window resets |
+| `RateLimit-Reset` | Unix seconds when that window resets |
 | `RateLimit-Policy` | `ip;w=60, global;w=60, ip-day;w=86400, global-day;w=86400` |
 | `Retry-After` | Seconds to wait (429 only) |
 | `Access-Control-Allow-Origin` | `*` (Flutter web) |
@@ -53,6 +57,8 @@ Every response includes:
 | --- | --- | --- | --- | --- |
 | Search | 20 | 120 | 200 | 4,000 |
 | Detail | 40 | 240 | 400 | 8,000 |
+
+The per-IP columns apply to anonymous callers and to requests whose `Authorization` header is missing, invalid, or expired. A verified shopper JWT skips both per-IP windows and is not counted in them. Global windows still apply to signed-in and anonymous requests. At most one MarketCheck search runs per request.
 
 Invalid requests still consume a token (abuse control). MarketCheck is not called until the request is valid and under limit. A request rejected by its per-IP window does not increment the global counters; only allowed requests count toward those caps. If the durable counter is missing or errors in production or on Vercel preview, the route returns `503 RATE_LIMIT_UNAVAILABLE` and does not call MarketCheck. IPv6 clients are keyed by /64.
 
@@ -167,7 +173,7 @@ Search rows include `build.powertrain_type` (`Hybrid`, `Plug-in Hybrid`, `Electr
 
 `pagination.total` is the real match count, not the page cap. `pagination.total_pages` only counts pages this route will serve (`page` max 10, `page_size` max 20, one MarketCheck call per request). `has_next_page` is true when `page` is below `total_pages`, including when this page returns fewer than `page_size` listings. A `used` search sends `exclude_certified`, and a price bound starts at $1, so certified and zero-price rows are filtered by MarketCheck instead of removed after the fetch. When that window is shorter than the match count, `pagination.title` is `Showing 100 of 288` (the reachable count, then the real total). Otherwise it is `288 cars`. Use `title` for the list heading.
 
-Photo URLs never include `api_key`. Credentialed MarketCheck image hosts are rewritten to the signed proxy `/api/inventory/photo`. Those links last 24 hours and accept only `u`, `e`, and `s`. The proxy is limited per IP (240/minute, 4,000/day). When the database reports the rate-limit table or function is missing (`42P01`, `42883`, `PGRST202`, `PGRST205`), that route uses the per-instance memory limiter with the same caps and logs `photo_rate_limit_missing_relation`. Missing Supabase env and every other limiter error still return `503` without fetching. Discover search and detail do not use this fallback. IPv6 clients share a /64.
+Photo URLs never include `api_key`. Credentialed MarketCheck image hosts are rewritten to the signed proxy `/api/inventory/photo`. Those links last 24 hours and accept only `u`, `e`, and `s`. The proxy uses its own per-IP limiter (240/minute, 4,000/day), not the Discover search limiter, so a shopper JWT on search or detail does not change photo limits. When the database reports the rate-limit table or function is missing (`42P01`, `42883`, `PGRST202`, `PGRST205`), that route uses the per-instance memory limiter with the same caps and logs `photo_rate_limit_missing_relation`. Missing Supabase env and every other limiter error still return `503` without fetching. Discover search and detail do not use this fallback. IPv6 clients share a /64.
 
 ## GET `/api/public/discover/listings/{id}`
 
@@ -225,7 +231,9 @@ Messages are safe to show in the app. They never include secrets or upstream pay
 ## Flutter wiring (later PR)
 
 ```dart
-// No x-api-key. No Authorization. No dart-define inventory key.
+// No x-api-key. No dart-define inventory key.
+// Signed-in Home should also send Authorization: Bearer <supabase access token>
+// so Discover skips the per-IP buckets. Flutter DiscoverClient does not send it yet.
 final uri = Uri.parse('$apiBaseUrl/api/public/discover/search');
 final response = await http.post(
   uri,

@@ -8,10 +8,8 @@ import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 import { ShopperDealError } from './deals';
 import { postShopperThreadMessage, readShopperThread, SHOPPER_THREAD_MESSAGE_LIMIT } from './thread';
 import {
-  SHOPPER_MESSAGE_DAY_COPY,
   SHOPPER_MESSAGE_DEAL_PER_MINUTE,
   SHOPPER_MESSAGE_MINUTE_COPY,
-  SHOPPER_MESSAGE_USER_PER_DAY,
   SHOPPER_MESSAGE_USER_PER_MINUTE,
   SHOPPER_READ_PER_MINUTE,
   shopperMessageLimitWindows,
@@ -284,14 +282,14 @@ function post(
 
 test('shopper message limits are per user and per deal and do not insert when blocked', async () => {
   assert.equal(SHOPPER_MESSAGE_USER_PER_MINUTE, 20);
-  assert.equal(SHOPPER_MESSAGE_USER_PER_DAY, 200);
   assert.equal(SHOPPER_MESSAGE_DEAL_PER_MINUTE, 10);
   for (const window of shopperMessageLimitWindows(USER, DEAL)) {
     assert.equal(window.bucket.length >= 8 && window.bucket.length <= 180, true);
+    assert.equal(window.bucket.endsWith(':d'), false);
   }
   const userWindows = shopperMessageLimitWindows(USER, DEAL_B);
   assert.equal(userWindows[0]?.bucket, shopperMessageLimitWindows(USER, DEAL)[0]?.bucket);
-  assert.notEqual(userWindows[2]?.bucket, shopperMessageLimitWindows(USER, DEAL)[2]?.bucket);
+  assert.notEqual(userWindows[1]?.bucket, shopperMessageLimitWindows(USER, DEAL)[1]?.bucket);
   assert.notEqual(shopperMessageLimitWindows(USER_B, DEAL)[0]?.bucket, userWindows[0]?.bucket);
 
   const dana = messageClient(USER);
@@ -343,26 +341,37 @@ test('shopper message limits are per user and per deal and do not insert when bl
   assert.equal(other.inserts.length, SHOPPER_MESSAGE_DEAL_PER_MINUTE + 1);
 });
 
-test('a shopper message day limit stops the insert', async () => {
-  const store = new MemoryRateLimitStore();
+test('a signed-in shopper message does not consult the old user day bucket', async () => {
+  const windows = shopperMessageLimitWindows(USER, DEAL);
+  assert.equal(windows.some((window) => window.bucket === `msg:u:${USER}:d` || window.bucket.endsWith(':d')), false);
+  const hits: string[] = [];
   const dana = messageClient(USER);
-  let sent = 0;
-  for (let minute = 0; minute < SHOPPER_MESSAGE_USER_PER_DAY / SHOPPER_MESSAGE_USER_PER_MINUTE; minute += 1) {
-    for (let slot = 0; slot < SHOPPER_MESSAGE_USER_PER_MINUTE / SHOPPER_MESSAGE_DEAL_PER_MINUTE; slot += 1) {
-      for (let n = 0; n < SHOPPER_MESSAGE_DEAL_PER_MINUTE; n += 1) {
-        await post(dana, USER, `day-${minute}-${slot}`, store, MINUTE + minute * 60_000);
-        sent += 1;
-      }
-    }
-  }
-  assert.equal(sent, SHOPPER_MESSAGE_USER_PER_DAY);
-  await assert.rejects(
-    () => post(dana, USER, 'day-final', store, MINUTE + 10 * 60_000),
-    (error: unknown) => error instanceof ShopperDealError
-      && error.status === 429
-      && error.message === SHOPPER_MESSAGE_DAY_COPY,
+  const posted = await postShopperThreadMessage(
+    dana as unknown as SupabaseClient,
+    USER,
+    DEAL,
+    'Is the car still there?',
+    new Date(MINUTE),
+    {
+      nowMs: MINUTE,
+      store: {
+        async hit(bucket, windowStartMs, windowMs, limit) {
+          hits.push(bucket);
+          const denied = bucket.endsWith(':d');
+          return {
+            allowed: !denied,
+            count: denied ? limit + 1 : 1,
+            limit,
+            remaining: denied ? 0 : limit - 1,
+            resetAtMs: windowStartMs + windowMs,
+          };
+        },
+      },
+    },
   );
-  assert.equal(dana.inserts.length, SHOPPER_MESSAGE_USER_PER_DAY);
+  assert.equal(posted.messages.some((message) => message.body === 'Is the car still there?'), true);
+  assert.equal(hits.some((bucket) => bucket.endsWith(':d')), false);
+  assert.equal(dana.inserts.length, 1);
 });
 
 test('reading a thread allows sixty polls a minute and then says to wait', async () => {

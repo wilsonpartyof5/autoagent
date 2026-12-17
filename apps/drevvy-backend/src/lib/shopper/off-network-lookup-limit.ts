@@ -12,11 +12,9 @@ import { DurableRateLimitUnavailable, takeDurableLimits, type DurableWindow } fr
  * Over the limit, no MarketCheck listing lookup runs.
  */
 export const DEAL_POST_USER_PER_MINUTE = 10;
-export const DEAL_POST_USER_PER_DAY = 60;
 
 /** POST out-the-door requests. Separate buckets from deal start. */
 export const OTD_POST_USER_PER_MINUTE = 10;
-export const OTD_POST_USER_PER_DAY = 60;
 
 const MINUTE_COPY = 'Slow down a little. Try again in a minute.';
 const DAY_COPY = 'Slow down a little. Try again tomorrow.';
@@ -30,7 +28,6 @@ export function dealPostLimitWindows(userId: string): DurableWindow[] {
   const user = subjectKey(userId);
   return [
     { bucket: `deal:u:${user}:m`, windowMs: DISCOVER_MINUTE_MS, limit: DEAL_POST_USER_PER_MINUTE },
-    { bucket: `deal:u:${user}:d`, windowMs: DISCOVER_DAY_MS, limit: DEAL_POST_USER_PER_DAY },
   ];
 }
 
@@ -38,7 +35,6 @@ export function otdPostLimitWindows(userId: string): DurableWindow[] {
   const user = subjectKey(userId);
   return [
     { bucket: `otd:u:${user}:m`, windowMs: DISCOVER_MINUTE_MS, limit: OTD_POST_USER_PER_MINUTE },
-    { bucket: `otd:u:${user}:d`, windowMs: DISCOVER_DAY_MS, limit: OTD_POST_USER_PER_DAY },
   ];
 }
 

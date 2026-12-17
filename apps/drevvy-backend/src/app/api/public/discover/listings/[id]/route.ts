@@ -5,8 +5,11 @@ import { discoverOptionsResponse, handleDiscoverListing } from '@/lib/public-dis
 /**
  * GET /api/public/discover/listings/[id]
  *
- * Anonymous Discover listing detail for the Flutter shopper app.
+ * Discover listing detail for the Flutter shopper app.
  * Listing shell only. No VIN decode, history, MarketCheck Price, MI, or save.
+ * A verified shopper JWT in Authorization skips the per-IP minute and day
+ * buckets. Missing, invalid, and expired tokens keep anonymous per-IP limits
+ * and do not 401. Global MarketCheck buckets stay.
  * Contract: docs/discover-public-api.md
  */
 

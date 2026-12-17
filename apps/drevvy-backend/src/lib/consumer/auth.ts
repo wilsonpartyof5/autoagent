@@ -118,6 +118,46 @@ export async function requireConsumerAuth(
   return { token, userId: verified.userId, supabase };
 }
 
+/**
+ * Discover and other public routes use this when a shopper JWT is optional.
+ * No Authorization header returns null without calling auth.getUser.
+ * A present header is checked with the same verifyBearerToken + auth.getUser
+ * path as requireConsumerAuth. Invalid, expired, shared-key, or unverifiable
+ * tokens return null so the caller keeps anonymous limits. This never throws
+ * a 401.
+ */
+export async function optionalVerifiedShopper(
+  request: Request,
+  options: BearerAuthOptions & { inventoryApiKey?: string } = {},
+): Promise<{ userId: string } | null> {
+  const authorization = request.headers.get('authorization');
+  if (!authorization || !authorization.trim()) return null;
+  try {
+    const sharedKeyError = rejectSharedInventoryCredential(
+      authorization,
+      request.headers.get('x-api-key'),
+      options.inventoryApiKey ?? process.env.INVENTORY_SEARCH_API_KEY,
+    );
+    if (sharedKeyError) return null;
+    const token = parseBearerToken(authorization);
+    if (!token) return null;
+    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const publishableKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    if (!options.getUser && (!url || !publishableKey)) return null;
+    const verified = await verifyBearerToken({
+      token,
+      fresh: options.fresh === true,
+      nowMs: options.nowMs,
+      cache: options.cache,
+      getUser: options.getUser ?? ((value) => getConsumerUser(value, url!, publishableKey!)),
+    });
+    if (!verified?.userId) return null;
+    return { userId: verified.userId };
+  } catch {
+    return null;
+  }
+}
+
 /** Test seam only. Production returns 503 before this when sign-in is not configured. */
 function unconfiguredConsumerClient(): SupabaseClient {
   return new Proxy({} as SupabaseClient, {
