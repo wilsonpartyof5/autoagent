@@ -11,7 +11,8 @@ import {
 import { ListingCarRateLimited } from '../marketcheck/listing-car-limit';
 import { payloadContainsSecret, redactSecrets } from '../marketcheck/secrets';
 
-import { discoverSearchPlan } from '@/lib/shopper/ask-market-filters';
+import { appliedFilterChips, discoverSearchPlan } from '@/lib/shopper/ask-market-filters';
+import { matchListingsToFilters } from '@/lib/query/listing-filter';
 
 import { publicListingFromDetail, publicListingFromSearchVehicle, publicListingsContainForbiddenKey, assertPublicListing, rankPhotoLessListingsLast } from './allowlist';
 import { discoverClientIp, hashIpForLogs } from './client-ip';
@@ -157,9 +158,17 @@ export async function handleDiscoverSearch(request: Request, deps: DiscoverHandl
       throw new DiscoverApiError('UPSTREAM_ERROR', 'Inventory is temporarily unavailable. Please try again later.');
     }
 
+    const checked = matchListingsToFilters({
+      vehicles: result.vehicles,
+      filters,
+      center: { latitude: body.latitude, longitude: body.longitude },
+      radiusMiles: planned.radiusMiles,
+    });
     const listings = await withMarketCheckContext({ origin }, async () => rankPhotoLessListingsLast(
-      result.vehicles
-        .map((vehicle) => publicListingFromSearchVehicle(vehicle, body))
+      checked.vehicles
+        .map((vehicle) => publicListingFromSearchVehicle(vehicle, body, {
+          searchedPowertrain: filters.powertrainType,
+        }))
         .filter((listing): listing is NonNullable<typeof listing> => listing != null)
         .map(assertPublicListing),
     ));
@@ -175,6 +184,7 @@ export async function handleDiscoverSearch(request: Request, deps: DiscoverHandl
       success: true,
       data: {
         listings,
+        appliedFilters: appliedFilterChips(filters as Record<string, string | number | boolean | undefined>),
         pagination: {
           page: body.page,
           page_size: body.page_size,

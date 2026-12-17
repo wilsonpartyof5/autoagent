@@ -386,7 +386,7 @@ test('RAV4 mileage total stays on numFound, and hybrid fuel is not wiped', async
   assert.equal(first.calls[0]?.filters?.model, 'RAV4');
   assert.equal(first.calls[0]?.filters?.maxMiles, 60000);
   assert.equal(first.calls[0]?.filters?.condition, 'used');
-  assert.equal(first.listings.length, 20);
+  assert.equal(first.listings.length, 17);
   assert.equal(first.total, 288);
   assert.match(first.reply, /Found 288\b/);
   assert.equal(first.reply.includes('Found 17'), false);
@@ -466,7 +466,8 @@ test('the second one and the last one narrow to that returned vehicle', async ()
   assert.equal(second.calls.length, 1);
   assert.equal(second.calls[0]?.filters?.make, 'Toyota');
   assert.equal(second.calls[0]?.filters?.model, 'Camry');
-  assert.equal(second.calls[0]?.filters?.year, 2020);
+  assert.equal(second.calls[0]?.filters?.minYear, 2020);
+  assert.equal(second.calls[0]?.filters?.maxYear, 2020);
   assert.notEqual(second.reply, first.reply);
 
   const last = await askTurn({
@@ -507,5 +508,6 @@ test('the last one uses the previous list when it is still the latest list', asy
   });
   assert.equal(last.calls[0]?.filters?.make, 'Honda');
   assert.equal(last.calls[0]?.filters?.model, 'Accord');
-  assert.equal(last.calls[0]?.filters?.year, 2018);
+  assert.equal(last.calls[0]?.filters?.minYear, 2018);
+  assert.equal(last.calls[0]?.filters?.maxYear, 2018);
 });

@@ -460,3 +460,74 @@ export function sameCatalogModel(left: string, right: string, make?: string): bo
   const b = canonicalModelName(right, make) ?? right;
   return a.toLowerCase() === b.toLowerCase();
 }
+
+const VEHICLE_FILLER = new Set([
+  'i', 'im', 'like', 'the', 'a', 'an', 'me', 'find', 'show', 'want', 'looking',
+  'for', 'get', 'please', 'that', 'this', 'one', 'car', 'cars', 'vehicle', 'vehicles',
+  'my', 'some', 'just', 'it', 'make', 'those', 'these', 'near', 'also', 'too',
+  'oh', 'actually', 'give', 'need', 'needed',
+]);
+
+function bareModelTokens(message: string): string[] {
+  return tokensOf(message).filter((token) => {
+    if (VEHICLE_FILLER.has(token)) return false;
+    if (/^(?:19|20)\d{2}$/.test(token)) return false;
+    return true;
+  });
+}
+
+/**
+ * The vehicle the latest message names. A single catalog model wins even when
+ * the model word is ambiguous ("Soul"), as long as the message is that model
+ * and not a sentence that merely contains the word.
+ */
+export function namedVehicleFromMessage(message: string): VehicleMatch | null {
+  const direct = matchVehicle(message);
+  if (direct?.model && !direct.model.includes(',')) return direct;
+  if (direct?.make?.includes(',') || direct?.model?.includes(',')) return direct;
+  const source = bareModelTokens(message);
+  if (source.length === 0 || source.length > 4) return direct;
+  let best: { start: number; phrase: Phrase } | null = null;
+  for (let index = 0; index < source.length; index += 1) {
+    for (const phrase of MODEL_PHRASES) {
+      if (!phrase.model) continue;
+      if (best && phrase.tokens.length < best.phrase.tokens.length) break;
+      if (!matchAt(source, index, phrase.tokens)) continue;
+      const longer = !best || phrase.tokens.length > best.phrase.tokens.length;
+      const earlier = best && phrase.tokens.length === best.phrase.tokens.length && index < best.start;
+      if (longer || earlier || !best) best = { start: index, phrase };
+    }
+  }
+  if (!best?.phrase.model) return direct;
+  if (source.length !== best.start + best.phrase.tokens.length && best.start !== 0) return direct;
+  if (source.length - best.phrase.tokens.length !== 0) return direct;
+  const hits = MODEL_BY_KEY.get(best.phrase.tokens.join(' ')) ?? [];
+  const makes = new Set(hits.map((hit) => hit.make));
+  if (makes.size !== 1 || !hits[0]) return direct;
+  return {
+    make: hits[0].make,
+    model: hits[0].model,
+    bodyType: best.phrase.bodyType,
+    trim: findTrim(source, best.start + best.phrase.tokens.length),
+  };
+}
+
+/** Catalog model names that appear in text, including plurals ("Outbacks"). */
+export function modelsNamedInText(text: string): string[] {
+  const source = tokensOf(text);
+  const found: string[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < source.length; index += 1) {
+    for (const phrase of MODEL_PHRASES) {
+      if (!phrase.model) continue;
+      if (!matchAt(source, index, phrase.tokens)) continue;
+      const key = phrase.model.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        found.push(phrase.model);
+      }
+      break;
+    }
+  }
+  return found;
+}

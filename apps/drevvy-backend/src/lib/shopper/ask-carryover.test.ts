@@ -65,12 +65,12 @@ const CONVERSATIONS: Turn[][] = [
   [
     {
       message: 'Ford Explorers under $50k for 2024',
-      wire: { radius: 25, make: 'Ford', model: 'Explorer', year: 2024, price_range: '0-50000' },
+      wire: { radius: 25, make: 'Ford', model: 'Explorer', year_range: '2024-2024', price_range: '0-50000' },
     },
     {
       message: 'Oh, actually, give me the white ones',
       wire: {
-        radius: 25, make: 'Ford', model: 'Explorer', year: 2024,
+        radius: 25, make: 'Ford', model: 'Explorer', year_range: '2024-2024',
         price_range: '0-50000', base_ext_color: 'White',
       },
     },
@@ -102,7 +102,7 @@ const CONVERSATIONS: Turn[][] = [
     },
     {
       message: 'actually make it 2024',
-      wire: { radius: 25, make: 'Ford', model: 'Explorer', year: 2024 },
+      wire: { radius: 25, make: 'Ford', model: 'Explorer', year_range: '2024-2024' },
     },
   ],
   [
@@ -241,7 +241,7 @@ const CONVERSATIONS: Turn[][] = [
       message: '2022',
       wire: {
         radius: 25, make: 'Chevrolet', model: 'Silverado', body_type: 'Pickup',
-        fuel_type: 'Diesel', year: 2022,
+        fuel_type: 'Diesel', year_range: '2022-2022',
       },
     },
   ],
@@ -252,7 +252,7 @@ const CONVERSATIONS: Turn[][] = [
     },
     {
       message: '2021',
-      wire: { radius: 25, make: 'Honda', model: 'Civic', miles_range: '0-40000', year: 2021 },
+      wire: { radius: 25, make: 'Honda', model: 'Civic', miles_range: '0-40000', year_range: '2021-2021' },
     },
   ],
   [
@@ -324,7 +324,7 @@ const CONVERSATIONS: Turn[][] = [
     },
     {
       message: 'the second one',
-      wire: { radius: 25, make: 'Toyota', model: 'Highlander', year: 2024 },
+      wire: { radius: 25, make: 'Toyota', model: 'Highlander', year_range: '2024-2024' },
     },
   ],
   [
@@ -468,8 +468,12 @@ for (const mode of ['down', 'mock'] as const) {
         const label = `${mode}: ${turn.message}`;
         assert.deepEqual(logged[index], turn.wire ?? {}, label);
         const blob = JSON.stringify(logged[index]);
-        const echoed = Object.values(logged[index] ?? {}).some((value) => String(value).toLowerCase() === turn.message.toLowerCase());
-        if (!echoed) assert.equal(blob.includes(turn.message), false, label);
+        const values = Object.values(logged[index] ?? {});
+        const echoed = values.some((value) => String(value).toLowerCase() === turn.message.toLowerCase());
+        const yearRange = values.some((value) => (
+          typeof value === 'string' && /^\d{4}-\d{4}$/.test(value) && value.includes(turn.message)
+        ));
+        if (!echoed && !yearRange) assert.equal(blob.includes(turn.message), false, label);
         assert.equal(blob.includes(String(LAT)), false, label);
         assert.equal(blob.includes(String(LNG)), false, label);
         assert.equal(blob.includes('latitude'), false, label);

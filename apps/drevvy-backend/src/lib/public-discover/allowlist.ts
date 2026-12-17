@@ -3,6 +3,7 @@ import { clientPhotoUrlDropped, toClientPhotoUrl } from '../marketcheck/photos';
 import { payloadContainsSecret } from '../marketcheck/secrets';
 
 import { DiscoverApiError } from './errors';
+import { shopperPowertrainLabel } from './powertrain-label';
 
 const LISTING_KEYS = new Set([
   'id',
@@ -197,6 +198,7 @@ function milesBetween(lat1: number, lon1: number, lat2: number, lon2: number): n
 export function publicListingFromSearchVehicle(
   vehicle: LiveVehicle,
   origin: { latitude: number; longitude: number },
+  options?: { searchedPowertrain?: string },
 ): PublicListing | null {
   const vin = vehicle.vin?.trim().toUpperCase();
   const id = vehicle.id?.trim();
@@ -218,8 +220,25 @@ export function publicListingFromSearchVehicle(
 
   const trim = optionalText(vehicle.trim, 60);
   const bodyType = optionalText(vehicle.bodyType, 40);
+  const drivetrain = optionalText(vehicle.drivetrain, 40);
+  const powertrain = shopperPowertrainLabel({
+    powertrainType: vehicle.powertrainType,
+    fuelType: vehicle.fuelType,
+    trim: vehicle.trim,
+    searched: options?.searchedPowertrain,
+  });
   if (trim) listing.build.trim = trim;
   if (bodyType) listing.build.body_type = bodyType;
+  if (drivetrain) listing.build.drivetrain = drivetrain;
+  if (powertrain) listing.build.powertrain_type = powertrain;
+  if (
+    typeof vehicle.seatingCapacity === 'number'
+    && Number.isInteger(vehicle.seatingCapacity)
+    && vehicle.seatingCapacity >= 1
+    && vehicle.seatingCapacity <= 15
+  ) {
+    listing.build.seating_capacity = vehicle.seatingCapacity;
+  }
   if (typeof vehicle.miles === 'number') listing.miles = Math.max(0, Math.round(vehicle.miles));
   if (typeof vehicle.msrp === 'number') listing.msrp = Math.max(0, Math.round(vehicle.msrp));
 
@@ -262,7 +281,11 @@ export function publicListingFromDetail(detail: DetailResponse): PublicListing |
   const trim = optionalText(detail.trim, 60);
   const bodyType = optionalText(detail.bodyType, 40);
   const drivetrain = optionalText(detail.drivetrain, 40);
-  const powertrain = optionalText(detail.powertrainType, 40);
+  const powertrain = optionalText(shopperPowertrainLabel({
+    powertrainType: detail.powertrainType,
+    fuelType: detail.fuelType,
+    trim: detail.trim,
+  }) ?? detail.powertrainType, 40);
   const engine = optionalText(detail.engine, 80);
   if (trim) listing.build.trim = trim;
   if (bodyType) listing.build.body_type = bodyType;

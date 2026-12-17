@@ -146,7 +146,7 @@ function parsed(filters: ParsedFilters, explicitFields = Object.keys(filters)): 
 }
 
 function assertOk(json: AskJson) {
-  assert.deepEqual(Object.keys(json).sort(), ['conversationId', 'filters', 'listings', 'reply', 'total']);
+  assert.deepEqual(Object.keys(json).sort(), ['appliedFilters', 'conversationId', 'filters', 'listings', 'reply', 'total']);
   assert.equal(typeof json.reply, 'string');
   assert.equal(typeof json.conversationId, 'string');
   assert.equal(typeof json.total, 'number');
@@ -436,7 +436,7 @@ test('multi-turn Ask filter carry-over', { concurrency: false }, async (t) => {
       }),
     });
     assert.equal(inferred.status, 200);
-    assert.deepEqual(inferred.calls[0], { model: 'Civic', powertrainType: 'HEV' });
+    assert.deepEqual(inferred.calls[0], { make: 'Honda', model: 'Civic', powertrainType: 'HEV' });
   });
 
   await t.test('malformed previousFilters are rejected or stripped before search', async () => {

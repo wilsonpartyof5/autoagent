@@ -221,7 +221,17 @@ function parseMiles(text: string): { maxMiles?: number; masked: string } {
 }
 
 function parsePrices(text: string): { minPrice?: number; maxPrice?: number } {
-  const pattern = /(?:\b(under|below|less than|over|above|more than|at least)\s+)?\$?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(\s*[kK])?\b/gi;
+  const between = /\bbetween\s+\$?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(\s*[kK])?\s+and\s+\$?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(\s*[kK])?\b/i.exec(text);
+  if (between) {
+    const low = moneyAmount(between[1] ?? '', between[2]);
+    const high = moneyAmount(between[3] ?? '', between[4]);
+    if (low != null && high != null) {
+      return low <= high
+        ? { minPrice: low, maxPrice: high }
+        : { minPrice: high, maxPrice: low };
+    }
+  }
+  const pattern = /(?:\b(under|below|less than|over|above|more than|at least|no less than|minimum|min|starting at|from)\s+)?\$?\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(\s*[kK])?\b/gi;
   let minPrice: number | undefined;
   let maxPrice: number | undefined;
   for (const match of text.matchAll(pattern)) {
@@ -239,7 +249,9 @@ function parsePrices(text: string): { minPrice?: number; maxPrice?: number } {
     const amount = moneyAmount(raw, kilo);
     if (amount == null) continue;
     if (amount >= 1900 && amount <= 2035 && !kilo && !(match[0] ?? '').includes('$')) continue;
-    const isMin = direction === 'over' || direction === 'above' || direction === 'more than' || direction === 'at least';
+    const isMin = direction === 'over' || direction === 'above' || direction === 'more than'
+      || direction === 'at least' || direction === 'no less than' || direction === 'minimum'
+      || direction === 'min' || direction === 'starting at' || direction === 'from';
     if (isMin) {
       if (minPrice == null) minPrice = amount;
     } else if (maxPrice == null) {
@@ -407,9 +419,11 @@ const UNIT_AMOUNT = /(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(\s*[kK])?\s*(?:lbs?|poun
 const ODOMETER_CAP = /\b(?:under|below|less than|at most|up to|max(?:imum)?)\s+\$?\s*[\d,.]+\s*(?:k\s*)?(?:miles|mi)\b/i;
 const STATED_PRICE = /\$\s*\d|\d\s*[kK]\b/i;
 
-/** A dollar sign or a "25k" figure. "7,000 lb" and "60 miles a day" are not prices. */
+/** A dollar sign, a "25k" figure, or a parsed floor/ceiling such as "at least 37610". */
 export function messageStatesPrice(message: string): boolean {
-  return STATED_PRICE.test(message);
+  if (STATED_PRICE.test(message)) return true;
+  const prices = parsePrices(message);
+  return prices.minPrice != null || prices.maxPrice != null;
 }
 
 /** "under 60,000 miles" is an odometer cap. "commute 60 miles" is not. */

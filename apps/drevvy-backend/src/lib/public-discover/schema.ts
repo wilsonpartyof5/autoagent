@@ -216,6 +216,80 @@ function issuePath(issue: z.ZodIssue): string {
  * A location hint Discover cannot place is ignored. Latitude and longitude
  * still search. Every other unknown filter key stays a strict 400.
  */
+const POWERTRAIN_ALIASES: Record<string, string> = {
+  hybrid: 'HEV',
+  hev: 'HEV',
+  'plug-in hybrid': 'PHEV',
+  'plugin hybrid': 'PHEV',
+  'plug in hybrid': 'PHEV',
+  phev: 'PHEV',
+  electric: 'BEV',
+  ev: 'BEV',
+  bev: 'BEV',
+  mhev: 'MHEV',
+  fcev: 'FCEV',
+  erev: 'EREV',
+  gas: 'Combustion',
+  gasoline: 'Combustion',
+  combustion: 'Combustion',
+};
+
+/**
+ * Known values of known keys. Unknown keys stay a strict 400.
+ * "Hybrid" is a powertrain, not a fuelType. "cpo" is certified. "Truck" is Pickup.
+ */
+function coerceDiscoverFilterValues(filters: Record<string, unknown>): void {
+  const power = filters.powertrainType;
+  if (typeof power === 'string') {
+    const mapped = POWERTRAIN_ALIASES[power.trim().toLowerCase()];
+    if (mapped) filters.powertrainType = mapped;
+  }
+  const fuel = filters.fuelType;
+  if (typeof fuel === 'string') {
+    const key = fuel.trim().toLowerCase();
+    if (key === 'hybrid' || key === 'hev') {
+      delete filters.fuelType;
+      if (filters.powertrainType == null) filters.powertrainType = 'HEV';
+    } else if (key === 'plug-in hybrid' || key === 'plugin hybrid' || key === 'phev') {
+      delete filters.fuelType;
+      if (filters.powertrainType == null) filters.powertrainType = 'PHEV';
+    } else if (key === 'electric' || key === 'ev' || key === 'bev') {
+      delete filters.fuelType;
+      if (filters.powertrainType == null) filters.powertrainType = 'BEV';
+    } else if (key === 'unleaded' || key === 'gas' || key === 'gasoline') {
+      delete filters.fuelType;
+    } else if (key === 'diesel') {
+      filters.fuelType = 'Diesel';
+    }
+  }
+  const condition = filters.condition;
+  if (typeof condition === 'string') {
+    const key = condition.trim().toLowerCase();
+    if (key === 'cpo' || key === 'pre-owned' || key === 'preowned') filters.condition = 'certified';
+  }
+  for (const key of ['bodyType', 'body_type'] as const) {
+    const body = filters[key];
+    if (typeof body !== 'string') continue;
+    const normalized = body.trim().toLowerCase();
+    if (normalized === 'truck' || normalized === 'pickup truck' || normalized === 'pick-up') {
+      filters[key] = 'Pickup';
+    } else if (normalized === 'van' || normalized === 'mini van' || normalized === 'minivan') {
+      filters[key] = 'Minivan';
+    }
+  }
+}
+
+function coerceDiscoverSearchBody(body: unknown): unknown {
+  if (body == null || typeof body !== 'object' || Array.isArray(body)) return body;
+  const record = { ...(body as Record<string, unknown>) };
+  const filters = record.filters;
+  if (filters == null || typeof filters !== 'object' || Array.isArray(filters)) return record;
+  const next = { ...(filters as Record<string, unknown>) };
+  coerceDiscoverFilterValues(next);
+  record.filters = next;
+  return record;
+}
+
 function withoutUnresolvableLocation(body: unknown): unknown {
   if (body == null || typeof body !== 'object' || Array.isArray(body)) return body;
   const record = body as Record<string, unknown>;
@@ -229,7 +303,7 @@ function withoutUnresolvableLocation(body: unknown): unknown {
 }
 
 export function parseDiscoverSearchBody(body: unknown): DiscoverSearchInput {
-  const parsed = discoverSearchSchema.safeParse(withoutUnresolvableLocation(body));
+  const parsed = discoverSearchSchema.safeParse(withoutUnresolvableLocation(coerceDiscoverSearchBody(body)));
   if (parsed.success) return parsed.data;
 
   const issue = parsed.error.issues[0];

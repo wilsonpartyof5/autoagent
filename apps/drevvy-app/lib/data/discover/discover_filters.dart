@@ -203,12 +203,13 @@ class DiscoverFilters {
     final seats = whole(raw['seatingCapacity']);
     final radius = whole(raw['radiusMiles']);
     final third = raw['thirdRow'];
+    final exactYear = whole(raw['year']);
     return DiscoverFilters(
       make: text(raw['make']),
       model: text(raw['model']),
       trim: text(raw['trim']),
-      yearMin: whole(raw['minYear'] ?? raw['year_min']),
-      yearMax: whole(raw['maxYear'] ?? raw['year_max']),
+      yearMin: whole(raw['minYear'] ?? raw['year_min']) ?? exactYear,
+      yearMax: whole(raw['maxYear'] ?? raw['year_max']) ?? exactYear,
       priceMin: whole(raw['minPrice'] ?? raw['price_min']),
       priceMax: whole(raw['maxPrice'] ?? raw['price_max']),
       milesMax: whole(raw['maxMiles'] ?? raw['miles_max']),

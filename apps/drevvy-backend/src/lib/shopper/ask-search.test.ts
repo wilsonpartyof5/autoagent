@@ -132,7 +132,7 @@ const PHRASES: Expectation[] = [
   { phrase: 'subaru outback under 30k', filters: { make: 'Subaru', model: 'Outback', maxPrice: 30000 } },
   { phrase: 'toyota 4runner trd', filters: { make: 'Toyota', model: '4Runner', trim: 'TRD' } },
   { phrase: 'hyundai tucson near charlotte nc', filters: { make: 'Hyundai', model: 'Tucson' }, location: 'Charlotte, NC' },
-  { phrase: 'nissan rogue 2022', filters: { make: 'Nissan', model: 'Rogue', year: 2022 } },
+  { phrase: 'nissan rogue 2022', filters: { make: 'Nissan', model: 'Rogue', minYear: 2022, maxYear: 2022 } },
   { phrase: 'dodge ram 2500 diesel', filters: { make: 'RAM', model: '2500', fuelType: 'Diesel', bodyType: 'Pickup' } },
   { phrase: 'gmc sierra', filters: { make: 'GMC', model: 'Sierra', bodyType: 'Pickup' } },
   { phrase: 'lexus rx 350', filters: { make: 'Lexus', model: 'RX 350' } },
@@ -191,7 +191,8 @@ test('several makes and models are one MarketCheck search', async () => {
       assert.equal(result.searches, 1, `${mode}: ${item.phrase}`);
       assert.equal(result.total, 1683, `${mode}: ${item.phrase}`);
       assert.match(result.reply, /Honda/i, `${mode}: ${item.phrase}`);
-      assert.match(result.reply, /Toyota/i, `${mode}: ${item.phrase}`);
+      assert.match(result.reply, /CR-V/i, `${mode}: ${item.phrase}`);
+      assert.equal(/Toyota/i.test(result.reply), false, `${mode}: ${item.phrase}`);
       assert.match(result.reply, /1,683|1683/, `${mode}: ${item.phrase}`);
     }
   }

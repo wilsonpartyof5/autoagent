@@ -251,6 +251,7 @@ export function applyArchetypeFilters(
   message: string,
   namesMakeOrModel: boolean,
   namesBody: boolean,
+  carriedPrices?: { minPrice?: number; maxPrice?: number },
 ): void {
   if (!archetype.search) return;
   if (!namesMakeOrModel && !namesBody && archetype.cars.length > 0) {
@@ -267,8 +268,12 @@ export function applyArchetypeFilters(
     delete parsed.filters.fuelType;
   }
   if (archetype.search && !messageStatesPrice(message)) {
-    delete parsed.filters.minPrice;
-    delete parsed.filters.maxPrice;
+    // A tow rating the model copied into a price is dropped. A floor the
+    // shopper already set on an earlier turn stays.
+    if (carriedPrices?.minPrice == null) delete parsed.filters.minPrice;
+    else parsed.filters.minPrice = carriedPrices.minPrice;
+    if (carriedPrices?.maxPrice == null) delete parsed.filters.maxPrice;
+    else parsed.filters.maxPrice = carriedPrices.maxPrice;
   }
   resyncExplicit(parsed);
 }

@@ -25,6 +25,7 @@ import {
   McpQuotaError,
   McpRateLimitError,
 } from './mcp-client';
+import { shopperPowertrainLabel } from '@/lib/public-discover/powertrain-label';
 import { interpretSeating } from '@/lib/query/seating';
 
 import { fetchMarketCheckListing } from './listing-car';
@@ -81,6 +82,7 @@ interface MCListing {
     fuel_type?: string;
     powertrain_type?: string;
     std_seating?: string | number;
+    seating_capacity?: string | number;
     transmission?: string;
   };
   dealer?: {
@@ -934,12 +936,24 @@ export async function getVehicleDetailMcp(
   const detailId = typeof listing?.id === 'string' && listing.id.trim() ? listing.id : listingId;
   logListingPhotos(listing, detailId);
 
-  // Build features list — combine VIN decode + listing build info
+  // Build features list — combine VIN decode + listing build info.
+  // A hybrid whose fuel_type is plain "Unleaded" is labeled Hybrid instead of
+  // showing Unleaded as the fuel line.
   const buildFeatures: string[] = [];
   const buildSource = listing?.build ?? {};
-  for (const field of [buildSource.drivetrain, buildSource.drive_train, buildSource.transmission, buildSource.fuel_type, buildSource.trim]) {
+  const listingPower = typeof buildSource.powertrain_type === 'string' ? buildSource.powertrain_type : undefined;
+  const fuelLabel = typeof buildSource.fuel_type === 'string' ? buildSource.fuel_type : undefined;
+  const featurePowertrain = shopperPowertrainLabel({
+    powertrainType: listingPower,
+    fuelType: fuelLabel,
+    trim: typeof buildSource.trim === 'string' ? buildSource.trim : undefined,
+  });
+  if (featurePowertrain) buildFeatures.push(featurePowertrain);
+  for (const field of [buildSource.drivetrain, buildSource.drive_train, buildSource.transmission, buildSource.trim]) {
     if (field) buildFeatures.push(field);
   }
+  const plainUnleaded = Boolean(fuelLabel && /^unleaded$/i.test(fuelLabel.trim()));
+  if (fuelLabel && !(featurePowertrain && plainUnleaded)) buildFeatures.push(fuelLabel);
   // Guard against API returning features as object instead of array (causes spread TypeError)
   const safeArr = (v: unknown): string[] => Array.isArray(v) ? v as string[] : [];
   const listingFeatures = safeArr(listing?.features);
@@ -1004,8 +1018,12 @@ export async function getVehicleDetailMcp(
     engine: vinData?.engine,
     cityMpg: vinData?.cityMpg,
     highwayMpg: vinData?.highwayMpg,
-    seatingCapacity: vinData?.seatingCapacity,
-    powertrainType: vinData?.powertrainType,
+    seatingCapacity: listingSeats(listing?.build?.std_seating ?? listing?.build?.seating_capacity) ?? vinData?.seatingCapacity,
+    powertrainType: shopperPowertrainLabel({
+      powertrainType: listingPower ?? vinData?.powertrainType,
+      fuelType: listing?.build?.fuel_type ?? vinData?.fuelType,
+      trim,
+    }) ?? listingPower ?? vinData?.powertrainType,
     sellerComments: listing?.seller_comments,
     description: listing?.description,
     features: allFeatures.length > 0 ? allFeatures : undefined,
