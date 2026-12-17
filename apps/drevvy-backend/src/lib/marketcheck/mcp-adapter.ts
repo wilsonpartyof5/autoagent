@@ -50,8 +50,10 @@ interface MCListing {
   price?: number;
   msrp?: number;
   dom?: number;
-  inventory_type?: 'new' | 'used' | 'cpo';
+  inventory_type?: 'new' | 'used' | 'cpo' | 'certified';
   certified?: boolean;
+  is_certified?: number | boolean;
+  base_ext_color?: string;
   exterior_color?: string;
   interior_color?: string;
   miles?: number;
@@ -75,6 +77,7 @@ interface MCListing {
     drivetrain?: string;
     drive_train?: string;
     fuel_type?: string;
+    std_seating?: string | number;
     transmission?: string;
   };
   dealer?: {
@@ -158,6 +161,9 @@ export interface LiveSearchFilters {
   bodyType?: string;
   exteriorColor?: string;
   seatingCapacity?: number;
+  /** Third row is sent as seating_capacity 7,8. Exact seating wins when both are set. */
+  thirdRow?: boolean;
+  drivetrain?: string;
   powertrainType?: string;
   fuelType?: string;
 }
@@ -184,6 +190,12 @@ export interface LiveVehicle {
   msrp?: number;
   miles?: number;
   bodyType?: string;
+  exteriorColor?: string;
+  /** MarketCheck base color when the listing includes it. */
+  baseExteriorColor?: string;
+  drivetrain?: string;
+  fuelType?: string;
+  seatingCapacity?: number;
   thumbnailUrl?: string;
   primaryPhotoUrl?: string;
   photoUrls?: string[];
@@ -282,8 +294,22 @@ export function parseDetailSections(raw: string | null | undefined): DetailSecti
 
 function normalizeCondition(listing: MCListing): 'new' | 'used' | 'certified' {
   if (listing.inventory_type === 'new') return 'new';
-  if (listing.inventory_type === 'cpo' || listing.certified) return 'certified';
+  if (
+    listing.inventory_type === 'cpo'
+    || listing.inventory_type === 'certified'
+    || listing.certified
+    || listing.is_certified === 1
+    || listing.is_certified === true
+  ) return 'certified';
   return 'used';
+}
+
+function listingSeats(value: string | number | undefined): number | undefined {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 15) return value;
+  if (typeof value !== 'string') return undefined;
+  const seats = Number(value.trim());
+  if (Number.isInteger(seats) && seats >= 1 && seats <= 15) return seats;
+  return undefined;
 }
 
 /**
@@ -529,6 +555,11 @@ function normalizeListing(listing: MCListing): LiveVehicle | null {
     msrp: listing.msrp,
     miles: typeof miles === 'number' ? Math.max(miles, 0) : undefined,
     bodyType: listing.build?.body_type,
+    exteriorColor: listing.exterior_color,
+    baseExteriorColor: listing.base_ext_color,
+    drivetrain: listing.build?.drivetrain ?? listing.build?.drive_train,
+    fuelType: listing.build?.fuel_type,
+    seatingCapacity: listingSeats(listing.build?.std_seating),
     thumbnailUrl: photos.thumbnailUrl,
     primaryPhotoUrl: photos.primaryPhotoUrl,
     photoUrls: photos.photoUrls,
@@ -569,7 +600,8 @@ function buildSearchArgs(params: LiveSearchParams, rows: number, start: number):
   const f = params.filters ?? {};
   if (f.condition === 'new') args.car_type = 'new';
   else if (f.condition === 'used') args.car_type = 'used';
-  else if (f.condition === 'certified') args.car_type = 'cpo';
+  // MarketCheck search accepts new, used, or certified. "cpo" is not a search value.
+  else if (f.condition === 'certified') args.car_type = 'certified';
   // MarketCheck ORs comma-separated makes and models in one search.
   if (f.make) args.make = f.make;
   if (f.model) args.model = f.model;
@@ -597,13 +629,42 @@ function buildSearchArgs(params: LiveSearchParams, rows: number, start: number):
   // "Cargo Van", "Passenger Van", "Coupe", "Hatchback", "Wagon", "Convertible".
   // "Truck", "Van", and "Pickup Truck" all return 0 — they are not valid API values.
   if (f.bodyType) args.body_type = f.bodyType;
-  if (f.seatingCapacity) args.seating_capacity = f.seatingCapacity;
+  if (f.thirdRow) args.seating_capacity = '7,8';
+  else if (f.seatingCapacity) args.seating_capacity = f.seatingCapacity;
   if (f.powertrainType) args.powertrain_type = f.powertrainType;
   if (f.fuelType) args.fuel_type = f.fuelType;
-  // Broad color intent maps to base_ext_color (e.g. "Black", "White").
-  // Reserve exterior_color for exact paint names (e.g. "Agate Black Metallic").
-  if (f.exteriorColor) args.base_ext_color = f.exteriorColor;
+  if (f.drivetrain) args.drivetrain = f.drivetrain;
+  // "White" is a base color. base_ext_color matches Oxford White and Pearl White.
+  // exterior_color is the exact paint name and misses those listings.
+  if (f.exteriorColor) {
+    if (BASE_EXTERIOR_COLORS.has(f.exteriorColor.toLowerCase())) args.base_ext_color = f.exteriorColor;
+    else args.exterior_color = f.exteriorColor;
+  }
   return args;
+}
+
+const BASE_EXTERIOR_COLORS = new Set([
+  'black', 'white', 'silver', 'gray', 'grey', 'red', 'blue', 'green',
+  'brown', 'beige', 'orange', 'yellow', 'purple', 'gold', 'tan',
+]);
+
+const MARKETCHECK_META_ARGS = new Set([
+  'latitude', 'longitude', 'rows', 'start', 'include_build_object', 'include_dealer_object',
+]);
+
+/**
+ * Filter arguments actually sent to search_active_cars.
+ * Latitude, longitude, and page fields are omitted so logs stay free of location.
+ */
+export function marketCheckFilterArgs(params: LiveSearchParams): Record<string, string | number> {
+  const built = buildSearchArgs(params, params.rows ?? 25, params.start ?? 0);
+  const filters: Record<string, string | number> = {};
+  for (const [key, value] of Object.entries(built)) {
+    if (MARKETCHECK_META_ARGS.has(key)) continue;
+    if (typeof value === 'string' && value.trim()) filters[key] = value;
+    if (typeof value === 'number' && Number.isFinite(value)) filters[key] = value;
+  }
+  return filters;
 }
 
 async function searchOnePage(

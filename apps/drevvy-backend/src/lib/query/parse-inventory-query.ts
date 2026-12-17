@@ -40,6 +40,10 @@ export interface ParsedFilters {
   drivetrain?: string;
   fuelType?: string;
   seatingCapacity?: number;
+  /** Third-row seating. Sent as MarketCheck seating_capacity 7,8. */
+  thirdRow?: boolean;
+  /** Shopper radius in miles. Omitted means the search default. */
+  radiusMiles?: number;
   powertrainType?: string;
   locationText?: string;
 }
@@ -64,6 +68,9 @@ export interface ApiCompatibleFilters {
   bodyType?: string;
   exteriorColor?: string;
   seatingCapacity?: number;
+  thirdRow?: boolean;
+  radiusMiles?: number;
+  drivetrain?: string;
   powertrainType?: string;
   trim?: string;
   fuelType?: string;
@@ -104,8 +111,27 @@ function normalizeColor(color: string): string {
     purple: 'Purple',
   };
   if (colorMap[normalized]) return colorMap[normalized];
-  // Title-case fallback for any other color word
+  // Title-case fallback for an exact paint name such as "Oxford White".
   return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+}
+
+/** Broad colors become MarketCheck base names. Exact paints stay title-cased. */
+export function canonicalExteriorColor(color: string): string {
+  return normalizeColor(color);
+}
+
+const DRIVETRAIN_VALUES = new Set(['AWD', '4WD', 'FWD', 'RWD']);
+
+/** Shopper wording to the drivetrain string MarketCheck searches. */
+export function canonicalDrivetrain(value: string): 'AWD' | '4WD' | 'FWD' | 'RWD' | undefined {
+  const text = value.toLowerCase().replace(/[_]+/g, ' ').trim();
+  if (/\bawd\b|all[\s-]?wheel/.test(text)) return 'AWD';
+  if (/\b4\s?wd\b|\b4x4\b|four[\s-]?wheel/.test(text)) return '4WD';
+  if (/\bfwd\b|front[\s-]?wheel/.test(text)) return 'FWD';
+  if (/\brwd\b|rear[\s-]?wheel/.test(text)) return 'RWD';
+  const upper = value.trim().toUpperCase();
+  if (DRIVETRAIN_VALUES.has(upper)) return upper as 'AWD' | '4WD' | 'FWD' | 'RWD';
+  return undefined;
 }
 
 // Brands that MarketCheck stores as all-caps (case-insensitive lookup)
@@ -412,7 +438,14 @@ export function validateAndNormalize(
   } else { normalized.trim = undefined; }
 
   if (explicitSet.has('drivetrain') && normalized.drivetrain) {
-    parsedFields.push('drivetrain');
+    const drive = canonicalDrivetrain(normalized.drivetrain);
+    if (drive) {
+      normalized.drivetrain = drive;
+      apiCompatible.drivetrain = drive;
+      parsedFields.push('drivetrain');
+    } else {
+      normalized.drivetrain = undefined;
+    }
   } else { normalized.drivetrain = undefined; }
 
   if (explicitSet.has('fuelType') && normalized.fuelType) {
@@ -423,10 +456,28 @@ export function validateAndNormalize(
   } else { normalized.fuelType = undefined; }
 
   if (explicitSet.has('seatingCapacity') && normalized.seatingCapacity != null) {
-    normalized.seatingCapacity = Math.max(1, Math.min(15, normalized.seatingCapacity));
+    normalized.seatingCapacity = Math.max(1, Math.min(15, Math.round(normalized.seatingCapacity)));
     apiCompatible.seatingCapacity = normalized.seatingCapacity;
     parsedFields.push('seatingCapacity');
   } else { normalized.seatingCapacity = undefined; }
+
+  if (explicitSet.has('thirdRow') && normalized.thirdRow === true) {
+    apiCompatible.thirdRow = true;
+    parsedFields.push('thirdRow');
+    normalized.seatingCapacity = undefined;
+    delete apiCompatible.seatingCapacity;
+  } else { normalized.thirdRow = undefined; }
+
+  if (explicitSet.has('radiusMiles') && normalized.radiusMiles != null) {
+    const miles = Math.round(normalized.radiusMiles);
+    if (miles >= 1 && miles <= 100) {
+      normalized.radiusMiles = miles;
+      apiCompatible.radiusMiles = miles;
+      parsedFields.push('radiusMiles');
+    } else {
+      normalized.radiusMiles = undefined;
+    }
+  } else { normalized.radiusMiles = undefined; }
 
   if (explicitSet.has('powertrainType') && normalized.powertrainType) {
     normalized.powertrainType = normalizePowertrainType(normalized.powertrainType);
@@ -525,7 +576,7 @@ export async function geocodeLocation(
 const FILTER_FIELDS = [
   'minPrice', 'maxPrice', 'make', 'model', 'year', 'minYear', 'maxYear', 'condition', 'maxMiles',
   'bodyType', 'exteriorColor', 'interiorColor', 'trim', 'drivetrain', 'fuelType', 'seatingCapacity',
-  'powertrainType', 'locationText',
+  'thirdRow', 'radiusMiles', 'powertrainType', 'locationText',
 ] as const;
 
 function nullableType(type: 'string' | 'number', description: string): Record<string, unknown> {
@@ -570,7 +621,12 @@ export const VEHICLE_FILTER_SCHEMA: Record<string, unknown> = {
         trim: nullableType('string', 'Trim level. Return null if not mentioned.'),
         drivetrain: nullableType('string', 'Drivetrain (AWD, FWD, etc.). Return null if not mentioned.'),
         fuelType: nullableType('string', 'Fuel type (electric, hybrid, diesel). Return null if not mentioned.'),
-        seatingCapacity: nullableType('number', 'Number of seats explicitly mentioned. Return null if not mentioned.'),
+        seatingCapacity: nullableType('number', 'Number of seats explicitly mentioned. Return null if not mentioned. Return null for a third row with no exact count.'),
+        thirdRow: {
+          anyOf: [{ type: 'boolean' }, { type: 'null' }],
+          description: 'True when the shopper asked for a third row without an exact seat count. Return null otherwise.',
+        },
+        radiusMiles: nullableType('number', 'Search radius in miles, from "within 10 miles" or "10 mile radius". Return null if not mentioned. Do not use this for mileage.'),
         powertrainType: nullableType('string', 'Powertrain. Map electric/EV to BEV, hybrid to HEV, plug-in hybrid to PHEV, gas to Combustion. Return null if not mentioned.'),
         locationText: nullableType('string', 'Location from query (city, ZIP). Return null if not mentioned.'),
       },
@@ -597,7 +653,10 @@ Rules for filters:
 - For prices: "$40k" -> 40000, "under $50000" -> maxPrice: 50000
 - For years: "2023 or newer" -> minYear: 2023. "older than 2020" -> maxYear: 2019
 - For condition: "new" -> "new", "used" -> "used", "certified" or "CPO" -> "certified"
-- For miles: "under 50k miles" -> maxMiles: 50000
+- For miles: "under 50k miles" -> maxMiles: 50000. "within 10 miles" or "10 mile radius" is radiusMiles, not mileage.
+- For drivetrain: "AWD" or "all-wheel drive" -> "AWD", "4WD" or "4x4" -> "4WD", "FWD" -> "FWD", "RWD" -> "RWD"
+- For exteriorColor: "white" -> "White". "all colors" or "any color" means the shopper cleared the color, so return null.
+- For thirdRow: "third row" or "3rd row" with no exact seat count -> true. "7-seat" is seatingCapacity 7 and thirdRow null.
 - For make and model: return every named value as an array, in the shopper's order. "Honda and Toyota" or "Honda or Toyota" or "Hondas, Toyotas" -> make ["Honda", "Toyota"]. "CR-V or RAV4" -> model ["CR-V", "RAV4"]. One name is a one-item array. Return null when that name is absent.
 - For body types: Use SUV, Sedan, Pickup, Coupe, Hatchback, or Minivan. A pickup or truck is Pickup, never Truck.
 - For seatingCapacity: Extract the number from "7-seat", "seats 8", "fits 6 people", "8-passenger" etc.
@@ -641,6 +700,16 @@ function definedFilters(value: unknown): ParsedFilters | null {
       const named = namedList(field);
       if (!named) continue;
       filters[key] = named;
+      continue;
+    }
+    if (key === 'thirdRow') {
+      if (field === true) filters.thirdRow = true;
+      continue;
+    }
+    if (key === 'radiusMiles') {
+      if (typeof field === 'number' && Number.isFinite(field) && field > 0) {
+        filters.radiusMiles = Math.round(field);
+      }
       continue;
     }
     filters[key as keyof ParsedFilters] = field as never;

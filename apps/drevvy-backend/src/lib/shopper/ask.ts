@@ -35,7 +35,7 @@ import { createHash, createHmac, hkdfSync, randomUUID, timingSafeEqual } from 'n
 import { NextResponse } from 'next/server';
 
 import { ConsumerAuthError, requireConsumerAuth } from '@/lib/consumer/auth';
-import { searchActiveCarsMcp, type LiveSearchFilters, type LiveVehicle } from '@/lib/marketcheck/mcp-adapter';
+import { marketCheckFilterArgs, searchActiveCarsMcp, type LiveSearchFilters, type LiveVehicle } from '@/lib/marketcheck/mcp-adapter';
 import { payloadContainsSecret } from '@/lib/marketcheck/secrets';
 import { assertPublicListing, publicListingFromSearchVehicle, type PublicListing } from '@/lib/public-discover/allowlist';
 import { discoverClientIp } from '@/lib/public-discover/client-ip';
@@ -43,7 +43,7 @@ import { DISCOVER_BODY_TYPES, DISCOVER_DAY_MS, DISCOVER_MINUTE_MS, DISCOVER_SEAR
 import type { RateLimitStore } from '@/lib/public-discover/rate-limit';
 import { discoverFiltersSchema, type DiscoverFiltersInput } from '@/lib/public-discover/schema';
 import { searchResolvedInventory, type InventorySearchFailure } from '@/lib/query/inventory-search';
-import { parseAskQuery } from '@/lib/query/deterministic-parse';
+import { askTextNamesVehicle, parseAskQuery } from '@/lib/query/deterministic-parse';
 import { canonicalBodyType, geocodeLocation, toMapboxPlace, type LocationData, type ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
 import { catalogMakeName, isCatalogModelName, joinSearchValues, splitSearchValues, spokenSearchList } from '@/lib/query/vehicle-lexicon';
 import { completeShopperText, logParserFallback } from '@/lib/query/shopper-openai';
@@ -54,10 +54,19 @@ import { callAskModel, type AskModelContext, type AskModelResult } from './ask-m
 import {
   mergeAskTurn,
   messageForAskParse,
+  messageResetsAskFilters,
   readAskFilterCache,
+  readAskRecommendations,
   writeAskFilterCache,
   type AskCarriedFilters,
 } from './ask-context';
+import {
+  discoveryReply,
+  messageNeedsVehicleHelp,
+  recommendationReference,
+  recommendationsForNeed,
+  type AskRecommendation,
+} from './ask-recommendations';
 import { DurableRateLimitUnavailable, takeDurableLimits, type DurableWindow } from './durable-rate-limit';
 import { hashShopperIp } from './market-lookup-guard';
 import { redactShopperDealerIdentity } from './redact-dealer';
@@ -527,7 +536,10 @@ export function publicAskFilters(canonical: CanonicalFilters, location?: string)
     ['powertrainType', canonical.powertrainType],
     ['fuelType', canonical.fuelType],
     ['trim', canonical.trim],
-    ['seatingCapacity', canonical.seatingCapacity],
+    ['seatingCapacity', canonical.thirdRow ? undefined : canonical.seatingCapacity],
+    ['drivetrain', canonical.drivetrain],
+    ['radiusMiles', canonical.radiusMiles],
+    ['thirdRow', canonical.thirdRow ? 1 : undefined],
   ];
   for (const [key, value] of entries) {
     if (typeof value === 'number' && Number.isFinite(value)) filters[key] = value;
@@ -593,6 +605,11 @@ export function sanitizeCarriedAskFilters(input: object): AskCarriedFilters {
   if (powertrain && ASK_POWERTRAINS.has(powertrain)) filters.powertrainType = powertrain;
   const fuel = carriedFilterText(ownValue(input, 'fuelType'));
   if (fuel && ASK_FUELS.has(fuel)) filters.fuelType = fuel;
+  const drive = carriedFilterText(ownValue(input, 'drivetrain'));
+  if (drive === 'AWD' || drive === '4WD' || drive === 'FWD' || drive === 'RWD') filters.drivetrain = drive;
+  const radius = carriedFiniteNumber(ownValue(input, 'radiusMiles'));
+  if (radius != null && Number.isInteger(radius) && radius >= 1 && radius <= 100) filters.radiusMiles = radius;
+  if (ownValue(input, 'thirdRow') === 1 || ownValue(input, 'thirdRow') === true) filters.thirdRow = 1;
   const seats = carriedFiniteNumber(ownValue(input, 'seatingCapacity'));
   if (seats != null && Number.isInteger(seats) && seats >= 1 && seats <= 15) {
     filters.seatingCapacity = seats;
@@ -632,28 +649,57 @@ function money(value: number): string {
   return `$${value.toLocaleString('en-US')}`;
 }
 
-function describeAskSearch(filters: Record<string, string | number>, location?: string): string | null {
+const UNVERIFIED_NOTE: Record<string, string> = {
+  exteriorColor: 'Exterior color isn\'t on these listings, so I\'m not calling them a color match.',
+  drivetrain: 'Drivetrain isn\'t on these listings, so I\'m not calling them a drivetrain match.',
+  powertrainType: 'Fuel type isn\'t on these listings, so I\'m not calling them a fuel match.',
+  fuelType: 'Fuel type isn\'t on these listings, so I\'m not calling them a fuel match.',
+  seatingCapacity: 'Seat count isn\'t on these listings, so I\'m not calling them a seating match.',
+  thirdRow: 'Seat count isn\'t on these listings, so I\'m not calling them third-row matches.',
+  trim: 'Trim isn\'t on these listings, so I\'m not calling them a trim match.',
+  maxMiles: 'Mileage isn\'t on these listings, so I\'m not calling them a mileage match.',
+};
+
+function describeAskSearch(
+  filters: Record<string, string | number>,
+  location?: string,
+  unverified: ReadonlySet<string> = new Set(),
+): string | null {
+  const skip = (key: string) => unverified.has(key);
   const parts: string[] = [];
   if (typeof filters.condition === 'string') parts.push(filters.condition);
-  if (typeof filters.year === 'number') parts.push(String(filters.year));
-  else if (typeof filters.minYear === 'number' && typeof filters.maxYear === 'number') {
+  if (!skip('year') && typeof filters.year === 'number') parts.push(String(filters.year));
+  else if (!skip('minYear') && !skip('maxYear') && typeof filters.minYear === 'number' && typeof filters.maxYear === 'number') {
     parts.push(`${filters.minYear}-${filters.maxYear}`);
-  } else if (typeof filters.minYear === 'number') parts.push(`${filters.minYear} or newer`);
-  else if (typeof filters.maxYear === 'number') parts.push(`${filters.maxYear} or older`);
+  } else if (!skip('minYear') && typeof filters.minYear === 'number') parts.push(`${filters.minYear} or newer`);
+  else if (!skip('maxYear') && typeof filters.maxYear === 'number') parts.push(`${filters.maxYear} or older`);
+  if (!skip('exteriorColor') && typeof filters.exteriorColor === 'string') {
+    parts.push(filters.exteriorColor.toLowerCase());
+  }
+  if (!skip('drivetrain') && typeof filters.drivetrain === 'string') parts.push(filters.drivetrain);
+  if (!skip('thirdRow') && filters.thirdRow === 1) parts.push('third row');
+  else if (!skip('seatingCapacity') && typeof filters.seatingCapacity === 'number') {
+    parts.push(`${filters.seatingCapacity}-seat`);
+  }
   if (typeof filters.make === 'string') parts.push(spokenSearchList(filters.make));
   if (typeof filters.model === 'string') parts.push(spokenSearchList(filters.model, true));
   else if (typeof filters.make === 'string') parts[parts.length - 1] = spokenSearchList(filters.make, true);
-  if (typeof filters.trim === 'string') parts.push(filters.trim);
-  if (filters.powertrainType === 'BEV') parts.push('electric');
-  else if (filters.powertrainType === 'HEV') parts.push('hybrid');
-  else if (filters.powertrainType === 'PHEV') parts.push('plug-in hybrid');
-  if (filters.fuelType === 'Diesel') parts.push('diesel');
+  if (!skip('trim') && typeof filters.trim === 'string') parts.push(filters.trim);
+  if (!skip('powertrainType') && filters.powertrainType === 'BEV') parts.push('electric');
+  else if (!skip('powertrainType') && filters.powertrainType === 'HEV') parts.push('hybrid');
+  else if (!skip('powertrainType') && filters.powertrainType === 'PHEV') parts.push('plug-in hybrid');
+  if (!skip('fuelType') && filters.fuelType === 'Diesel') parts.push('diesel');
   if (typeof filters.bodyType === 'string' && typeof filters.model !== 'string') {
     parts.push(pluralWord(filters.bodyType.toLowerCase()));
   }
-  if (typeof filters.maxPrice === 'number') parts.push(`under ${money(filters.maxPrice)}`);
-  else if (typeof filters.minPrice === 'number') parts.push(`over ${money(filters.minPrice)}`);
-  if (typeof filters.maxMiles === 'number') parts.push(`under ${filters.maxMiles.toLocaleString('en-US')} miles`);
+  if (!skip('price') && typeof filters.minPrice === 'number' && typeof filters.maxPrice === 'number') {
+    parts.push(`between ${money(filters.minPrice)} and ${money(filters.maxPrice)}`);
+  } else if (!skip('price') && typeof filters.maxPrice === 'number') parts.push(`under ${money(filters.maxPrice)}`);
+  else if (!skip('price') && typeof filters.minPrice === 'number') parts.push(`over ${money(filters.minPrice)}`);
+  if (!skip('maxMiles') && typeof filters.maxMiles === 'number') {
+    parts.push(`under ${filters.maxMiles.toLocaleString('en-US')} miles`);
+  }
+  if (typeof filters.radiusMiles === 'number') parts.push(`within ${filters.radiusMiles} miles`);
   const place = (location ?? (typeof filters.location === 'string' ? filters.location : ''))
     .replace(/^near\s+/i, '')
     .trim();
@@ -663,9 +709,20 @@ function describeAskSearch(filters: Record<string, string | number>, location?: 
   return parts.join(' ');
 }
 
-function fallbackReply(total: number, location: string | undefined, filters: Record<string, string | number>): string {
+function honestyNote(unverified: readonly string[]): string {
+  const notes = [...new Set(unverified.map((key) => UNVERIFIED_NOTE[key]).filter((note): note is string => Boolean(note)))];
+  return notes.join(' ');
+}
+
+function fallbackReply(
+  total: number,
+  location: string | undefined,
+  filters: Record<string, string | number>,
+  unverified: readonly string[] = [],
+): string {
   const place = location?.replace(/^near\s+/i, '').trim();
-  const described = describeAskSearch(filters, place);
+  const described = describeAskSearch(filters, place, new Set(unverified));
+  const note = honestyNote(unverified);
   if (!described) {
     const where = place ? ` near ${place}` : '';
     return `What make or model should I look for${where}?`;
@@ -673,7 +730,8 @@ function fallbackReply(total: number, location: string | undefined, filters: Rec
   if (total === 0) {
     return `No ${described} matched. Try a wider budget or a nearby city.`;
   }
-  return `Found ${total} ${described}.`;
+  const sentence = `Found ${total} ${described}.`;
+  return note ? `${sentence} ${note}` : sentence;
 }
 
 const DEALER_CONTACT_REPLY = /\b(?:contact|call|e-?mail|text)(?:\/(?:call|e-?mail|text)){0,2}\b(?:\s+\w+){0,4}\s+dealers?\b/i;
@@ -698,12 +756,15 @@ async function groundedReply(input: {
   total: number;
   location?: string;
   filters: Record<string, string | number>;
+  unverified?: readonly string[];
   vehicles: LiveVehicle[];
   env?: Record<string, string | undefined>;
   complete?: (context: string) => Promise<string>;
   askModel?: AskModelCaller;
 }): Promise<{ text: string; provider: AskProvider }> {
-  const fallback = fallbackReply(input.total, input.location, input.filters);
+  const unverified = input.unverified ?? [];
+  const fallback = fallbackReply(input.total, input.location, input.filters, unverified);
+  if (unverified.length > 0) return { text: fallback, provider: 'parser' };
   if (!describeAskSearch(input.filters, input.location)) {
     return { text: fallback, provider: 'parser' };
   }
@@ -780,6 +841,50 @@ export type AskHandlerDeps = {
   log?: (line: string) => void;
   origin?: string;
 };
+
+function logAppliedAskFilters(
+  filters: Record<string, string | number>,
+  write: (line: string) => void,
+): void {
+  write(JSON.stringify({ event: 'ask_filters_applied', filters }));
+}
+
+function askHasSearchTarget(filters: ParseOpenAIResult['filters']): boolean {
+  return Boolean(
+    filters.make || filters.model || filters.bodyType || filters.trim
+    || filters.year != null || filters.minYear != null || filters.maxYear != null
+    || filters.minPrice != null || filters.maxPrice != null || filters.maxMiles != null
+    || filters.exteriorColor || filters.drivetrain || filters.condition
+    || filters.fuelType || filters.powertrainType
+    || filters.seatingCapacity != null || filters.thirdRow,
+  );
+}
+
+function stripUnnamedVehicle(parsed: ParseOpenAIResult): void {
+  for (const field of ['make', 'model', 'trim', 'bodyType'] as const) {
+    delete parsed.filters[field];
+  }
+  parsed.explicitFields = parsed.explicitFields.filter(
+    (field) => field !== 'make' && field !== 'model' && field !== 'trim' && field !== 'bodyType',
+  );
+}
+
+function applyRecommendation(parsed: ParseOpenAIResult, car: AskRecommendation): void {
+  parsed.filters.make = car.make;
+  parsed.filters.model = car.model;
+  delete parsed.filters.bodyType;
+  if (car.year != null) {
+    parsed.filters.year = car.year;
+    delete parsed.filters.minYear;
+    delete parsed.filters.maxYear;
+  }
+  if (car.trim) parsed.filters.trim = car.trim;
+  for (const field of ['make', 'model'] as const) {
+    if (!parsed.explicitFields.includes(field)) parsed.explicitFields.push(field);
+  }
+  if (car.year != null && !parsed.explicitFields.includes('year')) parsed.explicitFields.push('year');
+  if (car.trim && !parsed.explicitFields.includes('trim')) parsed.explicitFields.push('trim');
+}
 
 export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps = {}): Promise<NextResponse> {
   const started = Date.now();
@@ -894,6 +999,48 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       prior: carried,
       requestHasLocation: (ask.lat != null && ask.lng != null) || Boolean(ask.zip),
     }));
+    const answerWithoutSearch = (
+      reply: string,
+      filters: Record<string, string | number>,
+      recommendations?: AskRecommendation[],
+    ) => {
+      logAppliedAskFilters({}, write);
+      const payload = { reply, conversationId, filters, listings: [] as PublicListing[], total: 0 };
+      if (payloadContainsSecret(payload)) {
+        return finish(askErrorResponse(new AskError(UNAVAILABLE, 503, 'ask_unavailable')));
+      }
+      writeAskFilterCache(auth.userId, conversationId, filters, nowMs, recommendations);
+      return finish(NextResponse.json(payload));
+    };
+
+    if (
+      messageNeedsVehicleHelp(ask.message)
+      && !askTextNamesVehicle(ask.message)
+      && !messageResetsAskFilters(ask.message)
+    ) {
+      stripUnnamedVehicle(parsed);
+      const cars = recommendationsForNeed(ask.message);
+      const remembered = publicAskFilters(parsed.filters, parsed.filters.locationText);
+      return answerWithoutSearch(discoveryReply(cars), remembered, cars);
+    }
+
+    const pick = recommendationReference(ask.message);
+    if (pick != null && !messageResetsAskFilters(ask.message)) {
+      const remembered = verifiedConversationId
+        ? readAskRecommendations(auth.userId, verifiedConversationId, nowMs)
+        : [];
+      const chosen = remembered[pick];
+      if (chosen) applyRecommendation(parsed, chosen);
+      else if (!askHasSearchTarget(parsed.filters)) {
+        return answerWithoutSearch('Which make and model should I look for?', {});
+      }
+    }
+
+    if (messageResetsAskFilters(ask.message) && !askHasSearchTarget(parsed.filters)) {
+      const where = parsed.filters.locationText ?? ask.zip;
+      return answerWithoutSearch(fallbackReply(0, where, {}), {}, []);
+    }
+
     const hasFilters = parsed.explicitFields.length > 0;
     const hasPlace = Boolean(parsed.filters.locationText) || (ask.lat != null && ask.lng != null) || Boolean(ask.zip);
     if (!hasFilters && !hasPlace) {
@@ -950,7 +1097,23 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
         if (typeof seats === 'number' && Number.isInteger(seats) && seats >= 1 && seats <= 15) {
           safe.seatingCapacity = seats;
         }
-        const result = await (deps.search ?? searchActiveCarsMcp)({ ...params, filters: safe });
+        const drive = params.filters?.drivetrain;
+        if (drive === 'AWD' || drive === '4WD' || drive === 'FWD' || drive === 'RWD') safe.drivetrain = drive;
+        if (params.filters?.thirdRow) {
+          safe.thirdRow = true;
+          delete safe.seatingCapacity;
+        }
+        const wire = { ...params, filters: safe };
+        logAppliedAskFilters(
+          marketCheckFilterArgs({
+            latitude: wire.latitude,
+            longitude: wire.longitude,
+            radiusMiles: wire.radiusMiles,
+            filters: wire.filters,
+          }),
+          write,
+        );
+        const result = await (deps.search ?? searchActiveCarsMcp)(wire);
         return {
           vehicles: result.vehicles,
           numFound: result.numFound,
@@ -985,6 +1148,7 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
       total: searched.total,
       location: place,
       filters,
+      unverified: searched.unverifiedFilters,
       vehicles: searched.liveVehicles,
       env: deps.env,
       complete: deps.reply,
@@ -1003,7 +1167,13 @@ export async function handleConsumerAsk(request: Request, deps: AskHandlerDeps =
     if (payloadContainsSecret(payload)) {
       return finish(askErrorResponse(new AskError(UNAVAILABLE, 503, 'ask_unavailable')));
     }
-    writeAskFilterCache(auth.userId, conversationId, filters, nowMs);
+    writeAskFilterCache(
+      auth.userId,
+      conversationId,
+      filters,
+      nowMs,
+      messageResetsAskFilters(ask.message) ? [] : undefined,
+    );
     return finish(NextResponse.json(payload));
   } catch (error) {
     if (error instanceof AskError) return finish(askErrorResponse(error));

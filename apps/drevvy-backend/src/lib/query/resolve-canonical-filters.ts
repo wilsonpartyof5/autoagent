@@ -41,6 +41,9 @@ export interface CanonicalFilters {
   seatingCapacity?: number;
   trim?: string;
   fuelType?: string;
+  drivetrain?: string;
+  thirdRow?: boolean;
+  radiusMiles?: number;
 }
 
 export interface ResolutionField {
@@ -374,6 +377,9 @@ export async function resolveCanonicalFilters(
     ...(apiFilters.powertrainType && { powertrainType: apiFilters.powertrainType }),
     ...(apiFilters.trim && { trim: apiFilters.trim }),
     ...(apiFilters.fuelType && { fuelType: apiFilters.fuelType }),
+    ...(apiFilters.drivetrain && { drivetrain: apiFilters.drivetrain }),
+    ...(apiFilters.thirdRow ? { thirdRow: true } : {}),
+    ...(apiFilters.radiusMiles != null ? { radiusMiles: apiFilters.radiusMiles } : {}),
   };
 
   // Identify which categorical fields we actually have intent for

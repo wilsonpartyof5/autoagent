@@ -417,9 +417,21 @@ test('ask logs a user hash, status, and latency only', async () => {
     console.warn = originals.warn;
   }
   assert.equal(response.status, 200);
-  assert.equal(lines.length, 1);
-  const line = lines[0] ?? '';
-  assert.equal(line.includes(message), false);
+  const line = lines.find((entry) => {
+    try { return (JSON.parse(entry) as { event?: string }).event === 'consumer_ask'; }
+    catch { return false; }
+  }) ?? '';
+  const applied = lines.find((entry) => entry.includes('"ask_filters_applied"')) ?? '';
+  assert.equal(line.length > 0, true);
+  assert.equal(applied.includes('latitude'), false);
+  assert.equal(applied.includes('longitude'), false);
+  const logged = lines.join('\n');
+  assert.equal(logged.includes(message), false);
+  assert.equal(logged.includes('Dana'), false);
+  assert.equal(logged.includes('jane@example.com'), false);
+  assert.equal(logged.includes('41.40338'), false);
+  assert.equal(logged.includes('-81.90944'), false);
+  assert.equal(logged.includes('44114'), false);
   assert.equal(line.includes('Dana'), false);
   assert.equal(line.includes('jane@example.com'), false);
   assert.equal(line.includes('eyJhbGciOi-secret-jwt'), false);
@@ -990,7 +1002,7 @@ test('ask uses OpenAI direct, then the parser', async () => {
     assert.equal(openaiResponse.status, 200);
     const openaiBody = await openaiResponse.json() as { reply: string };
     assert.match(openaiBody.reply, /Three trucks are listed nearby/);
-    assert.equal(JSON.parse(openai.lines[0] ?? '{}').provider, 'openai');
+    assert.equal(openai.lines.map((entry) => JSON.parse(entry) as { event?: string; provider?: string }).find((entry) => entry.event === 'consumer_ask')?.provider, 'openai');
     const openaiAttempts = openaiCalls.filter((call) => call.kind === 'attempt');
     assert.deepEqual(openaiAttempts.map((call) => call.model), ['gpt-6-astra', 'gpt-6-astra']);
     assert.deepEqual(openaiAttempts.map((call) => call.baseURL), [ASK_OPENAI_BASE_URL, ASK_OPENAI_BASE_URL]);
@@ -1009,7 +1021,7 @@ test('ask uses OpenAI direct, then the parser', async () => {
     const failedBody = await failedResponse.json() as { reply: string };
     assert.match(failedBody.reply, /Ford F-150/);
     assert.equal(failedBody.reply.includes('42182'), false);
-    assert.equal(JSON.parse(failed.lines[0] ?? '{}').provider, 'parser');
+    assert.equal(failed.lines.map((entry) => JSON.parse(entry) as { event?: string; provider?: string }).find((entry) => entry.event === 'consumer_ask')?.provider, 'parser');
     const providerError = warnings.map((line) => {
       try { return JSON.parse(line) as { event?: string; code?: string; model?: string; provider?: string }; }
       catch { return null; }
