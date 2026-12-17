@@ -7,7 +7,14 @@
  */
 
 import type { ParsedFilters, ParseOpenAIResult } from './parse-inventory-query';
-import { canonicalBodyType, parseQueryWithOpenAI, scrubShopperMessage, toMapboxPlace } from './parse-inventory-query';
+import {
+  canonicalBodyType,
+  canonicalDrivetrain,
+  canonicalExteriorColor,
+  parseQueryWithOpenAI,
+  scrubShopperMessage,
+  toMapboxPlace,
+} from './parse-inventory-query';
 import { logParserFallback } from './shopper-openai';
 import {
   joinSearchValues,
@@ -139,6 +146,68 @@ const CITY_STATE = new RegExp(
 
 const NEAR_ZIP = /\bnear\s+(\d{5})(?:-\d{4})?\b/i;
 
+const OF_CITY = new RegExp(
+  `\\b(?:within|inside)\\s+\\d{1,3}\\s*(?:miles|mi)\\s+of\\s+([a-z][a-z.'-]*(?:\\s+[a-z][a-z.'-]*){0,3})\\s*,?\\s+(${STATE_ALTERNATION})\\b`,
+  'i',
+);
+
+const OF_ZIP = /\b(?:within|inside)\s+\d{1,3}\s*(?:miles|mi)\s+of\s+(\d{5})(?:-\d{4})?\b/i;
+
+/** "Show me all colors" drops a carried exterior color. It is not a color name. */
+export function messageClearsExteriorColor(message: string): boolean {
+  return /\b(?:any|all|every|no|whatever)\s+colou?rs?\b/i.test(message)
+    || /\b(?:no|without)\s+(?:a\s+)?colou?r\s+(?:filter|preference)\b/i.test(message);
+}
+
+function parseColor(text: string): string | undefined {
+  if (messageClearsExteriorColor(text)) return undefined;
+  const match = /\b(white|black|red|blue|silver|gr[ae]y|green|brown|beige|orange|yellow|purple|gold|tan)\b/i.exec(text);
+  if (!match?.[1]) return undefined;
+  return canonicalExteriorColor(match[1]);
+}
+
+function parseDrivetrain(text: string): string | undefined {
+  if (/\ball[\s-]?wheel(?:\s+drive)?\b|\bawd\b/i.test(text)) return 'AWD';
+  if (/\b4\s?wd\b|\b4x4\b|\bfour[\s-]?wheel(?:\s+drive)?\b/i.test(text)) return '4WD';
+  if (/\bfront[\s-]?wheel(?:\s+drive)?\b|\bfwd\b/i.test(text)) return 'FWD';
+  if (/\brear[\s-]?wheel(?:\s+drive)?\b|\brwd\b/i.test(text)) return 'RWD';
+  return undefined;
+}
+
+function parseSeats(text: string): number | undefined {
+  const patterns = [
+    /\b(\d{1,2})\s*[- ]?(?:seaters?|seats|passengers?)\b/i,
+    /\bseats?\s+(\d{1,2})\b/i,
+    /\bfits\s+(\d{1,2})\b/i,
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(text);
+    if (!match?.[1]) continue;
+    const seats = Number(match[1]);
+    if (seats >= 2 && seats <= 15) return seats;
+  }
+  return undefined;
+}
+
+function parseThirdRow(text: string): boolean {
+  return /\b(?:third|3rd)\s+rows?\b|\bthree[\s-]rows?\b/i.test(text);
+}
+
+function parseRadius(text: string): number | undefined {
+  const patterns = [
+    /\b(?:within|inside)\s+(\d{1,3})\s*(?:miles|mi)\b/i,
+    /\b(\d{1,3})\s*[- ]?mile\s+radius\b/i,
+    /\bradius(?:\s+of)?\s+(\d{1,3})\s*(?:miles|mi)?\b/i,
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(text);
+    if (!match?.[1]) continue;
+    const miles = Number(match[1]);
+    if (miles >= 1 && miles <= 100) return miles;
+  }
+  return undefined;
+}
+
 function titleCase(value: string): string {
   return value
     .split(/\s+/)
@@ -198,7 +267,7 @@ function parsePrices(text: string): { minPrice?: number; maxPrice?: number } {
 }
 
 function parseYears(text: string): { year?: number; minYear?: number; maxYear?: number } {
-  const range = text.match(/\b((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})\b/);
+  const range = text.match(/\b((?:19|20)\d{2})\s*(?:[-–]|to)\s*((?:19|20)\d{2})\b/i);
   if (range) {
     let minYear = Number(range[1]);
     let maxYear = Number(range[2]);
@@ -250,6 +319,13 @@ function parseCondition(text: string): ParsedFilters['condition'] | undefined {
 }
 
 function parseLocation(text: string): string | undefined {
+  const ofCity = OF_CITY.exec(text);
+  if (ofCity?.[1] && ofCity[2]) {
+    const abbr = STATE_ABBR[ofCity[2].toLowerCase()];
+    if (abbr) return `${titleCase(ofCity[1])}, ${abbr}`;
+  }
+  const ofZip = OF_ZIP.exec(text);
+  if (ofZip?.[1]) return ofZip[1];
   const city = CITY_STATE.exec(text);
   if (city?.[1] && city[2]) {
     const abbr = STATE_ABBR[city[2].toLowerCase()];
@@ -291,6 +367,21 @@ export function deterministicParse(message: string): ParseOpenAIResult {
   const fuel = parseFuel(text);
   putFilter(filters, explicitFields, 'powertrainType', fuel.powertrainType);
   putFilter(filters, explicitFields, 'fuelType', fuel.fuelType);
+
+  const drive = canonicalDrivetrain(parseDrivetrain(text) ?? '');
+  putFilter(filters, explicitFields, 'drivetrain', drive);
+
+  putFilter(filters, explicitFields, 'exteriorColor', parseColor(text));
+
+  const seats = parseSeats(text);
+  if (seats != null) {
+    putFilter(filters, explicitFields, 'seatingCapacity', seats);
+  } else if (parseThirdRow(text)) {
+    filters.thirdRow = true;
+    explicitFields.push('thirdRow');
+  }
+
+  putFilter(filters, explicitFields, 'radiusMiles', parseRadius(text));
 
   const years = parseYears(text);
   putFilter(filters, explicitFields, 'year', years.year);
@@ -394,6 +485,26 @@ export function mergeAskParses(
       explicit.add('bodyType');
       continue;
     }
+    if (
+      field === 'exteriorColor'
+      || field === 'drivetrain'
+      || field === 'seatingCapacity'
+      || field === 'radiusMiles'
+      || field === 'thirdRow'
+      || field === 'condition'
+      || field === 'maxMiles'
+      || field === 'year'
+      || field === 'minYear'
+      || field === 'maxYear'
+      || field === 'fuelType'
+      || field === 'powertrainType'
+      || field === 'trim'
+    ) {
+      // The shopper's words name these. A model value does not replace them.
+      filters[key] = value as never;
+      explicit.add(field);
+      continue;
+    }
     if (field === 'make' || field === 'model') {
       const fromText = expandVehicleNames(String(value));
       const fromModel = llmHas(filters, explicit, field) ? expandVehicleNames(String(filters[key] ?? '')) : [];
@@ -435,6 +546,10 @@ export function mergeAskParses(
   }
   if (typeof filters.bodyType === 'string' && filters.bodyType.trim()) {
     filters.bodyType = canonicalBodyType(filters.bodyType);
+  }
+  if (filters.thirdRow === true) {
+    delete filters.seatingCapacity;
+    explicit.delete('seatingCapacity');
   }
   if (explicit.size === 0) return null;
   return {

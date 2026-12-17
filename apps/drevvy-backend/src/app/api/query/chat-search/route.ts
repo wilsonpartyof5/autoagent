@@ -18,7 +18,7 @@ import {
 import { type CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 import { spokenSearchList } from '@/lib/query/vehicle-lexicon';
 
-import { type LiveVehicle } from '@/lib/marketcheck/mcp-adapter';
+import { marketCheckFilterArgs, type LiveVehicle } from '@/lib/marketcheck/mcp-adapter';
 import { payloadContainsSecret } from '@/lib/marketcheck/secrets';
 import { redactShopperDealerIdentity } from '@/lib/shopper/redact-dealer';
 
@@ -323,6 +323,7 @@ export async function POST(request: NextRequest) {
     searchFilters,
     liveVehicles,
     total,
+    radiusMiles,
   } = searched;
 
   // ---------------------------------------------------------------------------
@@ -375,18 +376,12 @@ export async function POST(request: NextRequest) {
     incomingFilters: apiCompatibleFilters,
     mergedFilters,
     canonicalFilters,
-    marketCheckArgs: {
-      body_type: searchFilters.bodyType,
-      make: searchFilters.make,
-      model: searchFilters.model,
-      car_type: searchFilters.condition,
-      price_range: searchFilters.minPrice || searchFilters.maxPrice
-        ? `${searchFilters.minPrice ?? 0}-${searchFilters.maxPrice ?? 9999999}`
-        : undefined,
-      base_ext_color: searchFilters.exteriorColor,
-      powertrain_type: searchFilters.powertrainType,
-      seating_capacity: searchFilters.seatingCapacity,
-    },
+    marketCheckArgs: marketCheckFilterArgs({
+      latitude: center.latitude,
+      longitude: center.longitude,
+      radiusMiles,
+      filters: searchFilters,
+    }),
   }));
 
   const responseData: ChatSearchResponseData = {

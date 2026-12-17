@@ -24,6 +24,7 @@ import {
   type ParseOpenAIResult,
 } from './parse-inventory-query';
 import { joinSearchValues, splitSearchValues } from './vehicle-lexicon';
+import { matchListingsToFilters } from './listing-filter';
 import {
   resolveCanonicalFilters,
   upstreamErrorLog,
@@ -61,6 +62,9 @@ export type InventorySearchSuccess = {
   searchFilters: LiveSearchFilters;
   liveVehicles: LiveVehicle[];
   total: number;
+  radiusMiles: number;
+  /** Filters sent to MarketCheck that the returned rows could not confirm. */
+  unverifiedFilters: string[];
   /** True when MarketCheck returned no search envelope. Chat-search ignores this. */
   upstreamFailed: boolean;
 };
@@ -172,7 +176,11 @@ export async function searchResolvedInventory(input: {
     ...(explicitSet.has('powertrainType') && apiCompatibleFilters.powertrainType !== undefined ? { powertrainType: apiCompatibleFilters.powertrainType } : {}),
     ...(explicitSet.has('trim') && apiCompatibleFilters.trim !== undefined ? { trim: apiCompatibleFilters.trim } : {}),
     ...(explicitSet.has('fuelType') && apiCompatibleFilters.fuelType !== undefined ? { fuelType: apiCompatibleFilters.fuelType } : {}),
+    ...(explicitSet.has('drivetrain') && apiCompatibleFilters.drivetrain !== undefined ? { drivetrain: apiCompatibleFilters.drivetrain } : {}),
+    ...(explicitSet.has('thirdRow') && apiCompatibleFilters.thirdRow ? { thirdRow: true as const } : {}),
+    ...(explicitSet.has('radiusMiles') && apiCompatibleFilters.radiusMiles !== undefined ? { radiusMiles: apiCompatibleFilters.radiusMiles } : {}),
   };
+  if (mergedFilters.thirdRow) delete mergedFilters.seatingCapacity;
   if (makeMerge?.grew && !modelMerge) {
     delete mergedFilters.model;
     if (!explicitSet.has('trim')) delete mergedFilters.trim;
@@ -187,12 +195,13 @@ export async function searchResolvedInventory(input: {
     }));
   }
 
+  const radiusMiles = mergedFilters.radiusMiles ?? DEFAULT_SEARCH_RADIUS_MILES;
   let canonicalFilters: CanonicalFilters = { ...mergedFilters };
   try {
     const resolved = await (input.resolveCanonical ?? resolveCanonicalFilters)(mergedFilters, {
       latitude: center.latitude,
       longitude: center.longitude,
-      radiusMiles: DEFAULT_SEARCH_RADIUS_MILES,
+      radiusMiles,
       quiet: input.quiet,
       ...(input.upstreamTimeoutMs ? { timeoutMs: input.upstreamTimeoutMs } : {}),
     });
@@ -219,6 +228,11 @@ export async function searchResolvedInventory(input: {
   if (canonicalFilters.trim) searchFilters.trim = canonicalFilters.trim;
   if (canonicalFilters.fuelType) searchFilters.fuelType = canonicalFilters.fuelType;
   if (canonicalFilters.exteriorColor) searchFilters.exteriorColor = canonicalFilters.exteriorColor;
+  if (canonicalFilters.drivetrain) searchFilters.drivetrain = canonicalFilters.drivetrain;
+  if (canonicalFilters.thirdRow) {
+    searchFilters.thirdRow = true;
+    delete searchFilters.seatingCapacity;
+  }
 
   const subject = input.subjectUserId
     ? marketCheckSubject(input.subjectUserId, null)
@@ -231,7 +245,7 @@ export async function searchResolvedInventory(input: {
       () => (input.search ?? searchActiveCarsMcp)({
         latitude: center.latitude,
         longitude: center.longitude,
-        radiusMiles: DEFAULT_SEARCH_RADIUS_MILES,
+        radiusMiles,
         filters: searchFilters,
         rows: input.rows ?? 25,
         start: 0,
@@ -278,8 +292,16 @@ export async function searchResolvedInventory(input: {
     };
   }
 
-  const liveVehicles = searchResult.vehicles;
-  const total = searchResult.numFound > 0 ? searchResult.numFound : liveVehicles.length;
+  const checked = matchListingsToFilters({
+    vehicles: searchResult.vehicles,
+    filters: searchFilters,
+    center,
+    radiusMiles,
+  });
+  const trustUpstreamTotal = !checked.dropped && checked.unverified.length === 0;
+  const total = trustUpstreamTotal
+    ? (searchResult.numFound > 0 ? searchResult.numFound : checked.vehicles.length)
+    : checked.vehicles.length;
   return {
     ok: true,
     location,
@@ -288,8 +310,10 @@ export async function searchResolvedInventory(input: {
     mergedFilters,
     canonicalFilters,
     searchFilters,
-    liveVehicles,
+    liveVehicles: checked.vehicles,
     total,
+    radiusMiles,
+    unverifiedFilters: checked.unverified,
     upstreamFailed: searchResult.upstreamFailed === true,
   };
 }

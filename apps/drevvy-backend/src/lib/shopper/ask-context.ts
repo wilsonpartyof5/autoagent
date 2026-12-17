@@ -16,12 +16,15 @@
  *
  * "Actually show me pickup trucks" is a new search. "Actually make it
  * under $28,000" is not: a pivot counts only when the words after it
- * name a make, model, or body.
+ * name a make, model, or body. "Show me all colors" clears only color.
+ * The cache also keeps the ordered vehicles from a needs recommendation
+ * so a later turn can say "the second one".
  */
 
 import { createHash } from 'node:crypto';
 
-import { askMessageAddsVehicle, askTextNamesVehicle } from '@/lib/query/deterministic-parse';
+import { askMessageAddsVehicle, askTextNamesVehicle, messageClearsExteriorColor } from '@/lib/query/deterministic-parse';
+import type { AskRecommendation } from '@/lib/shopper/ask-recommendations';
 import type { ParsedFilters, ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
 import { joinSearchValues, splitSearchValues } from '@/lib/query/vehicle-lexicon';
 
@@ -42,16 +45,21 @@ export type AskCarriedFilters = {
   condition?: 'new' | 'used' | 'certified';
   bodyType?: string;
   exteriorColor?: string;
+  drivetrain?: string;
   powertrainType?: string;
   fuelType?: string;
   seatingCapacity?: number;
+  /** 1 when the shopper asked for a third row. */
+  thirdRow?: number;
+  radiusMiles?: number;
   location?: string;
 };
 
 const PARSED_FIELDS = [
   'make', 'model', 'trim', 'year', 'minYear', 'maxYear', 'minPrice', 'maxPrice',
   'maxMiles', 'condition', 'bodyType', 'exteriorColor', 'interiorColor',
-  'drivetrain', 'fuelType', 'powertrainType', 'seatingCapacity', 'locationText',
+  'drivetrain', 'fuelType', 'powertrainType', 'seatingCapacity', 'thirdRow',
+  'radiusMiles', 'locationText',
 ] as const satisfies readonly (keyof ParsedFilters)[];
 
 /** Shopper text that means the next parse stands alone. */
@@ -151,6 +159,10 @@ export function mergeAskTurn(input: {
     result[field] = value as never;
   }
 
+  if (explicitValue(input.current, 'thirdRow') === true) delete result.seatingCapacity;
+  else if (explicitValue(input.current, 'seatingCapacity') != null) delete result.thirdRow;
+  if (messageClearsExteriorColor(input.message)) delete result.exteriorColor;
+
   const explicitFields: string[] = [];
   for (const field of PARSED_FIELDS) {
     const value = result[field];
@@ -183,9 +195,12 @@ function parsedFromCarried(prior: AskCarriedFilters): ParsedFilters {
   if (prior.condition) filters.condition = prior.condition;
   if (prior.bodyType) filters.bodyType = prior.bodyType;
   if (prior.exteriorColor) filters.exteriorColor = prior.exteriorColor;
+  if (prior.drivetrain) filters.drivetrain = prior.drivetrain;
   if (prior.powertrainType) filters.powertrainType = prior.powertrainType;
   if (prior.fuelType) filters.fuelType = prior.fuelType;
   if (prior.seatingCapacity != null) filters.seatingCapacity = prior.seatingCapacity;
+  if (prior.thirdRow === 1) filters.thirdRow = true;
+  if (prior.radiusMiles != null) filters.radiusMiles = prior.radiusMiles;
   if (prior.location) filters.locationText = prior.location;
   return filters;
 }
@@ -224,12 +239,20 @@ function sameFilterValue(left: string | number | undefined, right: string | numb
 
 type CacheEntry = {
   filters: AskCarriedFilters;
+  recommendations: AskRecommendation[];
   storedAt: number;
 };
 
 export type AskFilterCache = {
   read(userId: string, conversationId: string, nowMs: number): AskCarriedFilters | undefined;
-  write(userId: string, conversationId: string, filters: Record<string, string | number>, nowMs: number): void;
+  recommendations(userId: string, conversationId: string, nowMs: number): AskRecommendation[];
+  write(
+    userId: string,
+    conversationId: string,
+    filters: Record<string, string | number>,
+    nowMs: number,
+    recommendations?: AskRecommendation[],
+  ): void;
   reset(): void;
   size(): number;
   keys(): string[];
@@ -265,8 +288,22 @@ export function createAskFilterCache(options?: { max?: number; ttlMs?: number })
       cache.set(key, entry);
       return { ...entry.filters };
     },
-    write(userId, conversationId, filters, nowMs) {
+    recommendations(userId, conversationId, nowMs) {
       const key = askFilterCacheKey(userId, conversationId);
+      const entry = cache.get(key);
+      if (!entry) return [];
+      if (nowMs - entry.storedAt >= ttlMs) {
+        cache.delete(key);
+        return [];
+      }
+      cache.delete(key);
+      cache.set(key, entry);
+      return entry.recommendations.map((car) => ({ ...car }));
+    },
+    write(userId, conversationId, filters, nowMs, recommendations) {
+      const key = askFilterCacheKey(userId, conversationId);
+      const existing = cache.get(key);
+      const previous = existing && nowMs - existing.storedAt < ttlMs ? existing.recommendations : [];
       evictExpired(nowMs);
       if (cache.has(key)) cache.delete(key);
       while (cache.size >= max) {
@@ -274,7 +311,12 @@ export function createAskFilterCache(options?: { max?: number; ttlMs?: number })
         if (oldest == null) break;
         cache.delete(oldest);
       }
-      cache.set(key, { filters: carriedFromPublic(filters), storedAt: nowMs });
+      const kept = recommendations ?? previous;
+      cache.set(key, {
+        filters: carriedFromPublic(filters),
+        recommendations: kept.map((car) => ({ ...car })),
+        storedAt: nowMs,
+      });
     },
     reset() {
       cache.clear();
@@ -302,13 +344,22 @@ export function readAskFilterCache(
   return sharedAskFilterCache.read(userId, conversationId, nowMs);
 }
 
+export function readAskRecommendations(
+  userId: string,
+  conversationId: string,
+  nowMs: number,
+): AskRecommendation[] {
+  return sharedAskFilterCache.recommendations(userId, conversationId, nowMs);
+}
+
 export function writeAskFilterCache(
   userId: string,
   conversationId: string,
   filters: Record<string, string | number>,
   nowMs: number,
+  recommendations?: AskRecommendation[],
 ): void {
-  sharedAskFilterCache.write(userId, conversationId, filters, nowMs);
+  sharedAskFilterCache.write(userId, conversationId, filters, nowMs, recommendations);
 }
 
 export function resetAskFilterCacheForTests(): void {
@@ -336,7 +387,7 @@ function carriedFromPublic(filters: Record<string, string | number>): AskCarried
   number('maxPrice');
   number('maxMiles');
   number('seatingCapacity');
-  const text = (key: 'make' | 'model' | 'trim' | 'bodyType' | 'exteriorColor' | 'powertrainType' | 'fuelType' | 'location') => {
+  const text = (key: 'make' | 'model' | 'trim' | 'bodyType' | 'exteriorColor' | 'drivetrain' | 'powertrainType' | 'fuelType' | 'location') => {
     const value = filters[key];
     if (typeof value === 'string' && value.trim()) carried[key] = value.trim();
   };
@@ -345,9 +396,15 @@ function carriedFromPublic(filters: Record<string, string | number>): AskCarried
   text('trim');
   text('bodyType');
   text('exteriorColor');
+  text('drivetrain');
   text('powertrainType');
   text('fuelType');
   text('location');
+  const radius = filters.radiusMiles;
+  if (typeof radius === 'number' && Number.isInteger(radius) && radius >= 1 && radius <= 100) {
+    carried.radiusMiles = radius;
+  }
+  if (filters.thirdRow === 1) carried.thirdRow = 1;
   if (filters.condition === 'new' || filters.condition === 'used' || filters.condition === 'certified') {
     carried.condition = filters.condition;
   }
