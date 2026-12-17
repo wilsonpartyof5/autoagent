@@ -45,6 +45,7 @@ import { discoverFiltersSchema, type DiscoverFiltersInput } from '@/lib/public-d
 import { searchResolvedInventory, type InventorySearchFailure } from '@/lib/query/inventory-search';
 import { parseAskQuery } from '@/lib/query/deterministic-parse';
 import { canonicalBodyType, geocodeLocation, toMapboxPlace, type LocationData, type ParseOpenAIResult } from '@/lib/query/parse-inventory-query';
+import { catalogMakeName, isCatalogModelName, joinSearchValues, splitSearchValues, spokenSearchList } from '@/lib/query/vehicle-lexicon';
 import { completeShopperText, logParserFallback } from '@/lib/query/shopper-openai';
 import type { CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 import { createAdminClient } from '@/lib/supabase/admin';
@@ -448,11 +449,20 @@ export function roundAskCoordinate(value: number): number {
   return Number(value.toFixed(2));
 }
 
+function acceptedNameList(value: string | undefined, known: (part: string) => boolean): string | undefined {
+  if (!value || !value.includes(',')) return undefined;
+  const parts = splitSearchValues(value);
+  if (parts.length < 2 || parts.some((part) => !known(part))) return undefined;
+  return joinSearchValues(parts);
+}
+
 function discoverSafeFilters(filters: LiveSearchFilters | undefined): LiveSearchFilters {
   if (!filters) return {};
+  const makeList = acceptedNameList(filters.make, (part) => catalogMakeName(part) != null);
+  const modelList = acceptedNameList(filters.model, isCatalogModelName);
   const candidate: Record<string, unknown> = {};
-  if (filters.make) candidate.make = filters.make;
-  if (filters.model) candidate.model = filters.model;
+  if (filters.make && !filters.make.includes(',')) candidate.make = filters.make;
+  if (filters.model && !filters.model.includes(',')) candidate.model = filters.model;
   if (filters.trim) candidate.trim = filters.trim;
   if (filters.year != null) candidate.year = filters.year;
   if (filters.year == null && filters.minYear != null) candidate.year_min = filters.minYear;
@@ -478,7 +488,10 @@ function discoverSafeFilters(filters: LiveSearchFilters | undefined): LiveSearch
     parsed = discoverFiltersSchema.safeParse(kept);
   }
   if (!parsed.success) return {};
-  return liveFiltersFromDiscover(parsed.data);
+  const safe = liveFiltersFromDiscover(parsed.data);
+  if (makeList) safe.make = makeList;
+  if (modelList) safe.model = modelList;
+  return safe;
 }
 
 function liveFiltersFromDiscover(input: DiscoverFiltersInput): LiveSearchFilters {
@@ -627,9 +640,9 @@ function describeAskSearch(filters: Record<string, string | number>, location?: 
     parts.push(`${filters.minYear}-${filters.maxYear}`);
   } else if (typeof filters.minYear === 'number') parts.push(`${filters.minYear} or newer`);
   else if (typeof filters.maxYear === 'number') parts.push(`${filters.maxYear} or older`);
-  if (typeof filters.make === 'string') parts.push(filters.make);
-  if (typeof filters.model === 'string') parts.push(pluralWord(filters.model));
-  else if (typeof filters.make === 'string') parts[parts.length - 1] = pluralWord(filters.make);
+  if (typeof filters.make === 'string') parts.push(spokenSearchList(filters.make));
+  if (typeof filters.model === 'string') parts.push(spokenSearchList(filters.model, true));
+  else if (typeof filters.make === 'string') parts[parts.length - 1] = spokenSearchList(filters.make, true);
   if (typeof filters.trim === 'string') parts.push(filters.trim);
   if (filters.powertrainType === 'BEV') parts.push('electric');
   else if (filters.powertrainType === 'HEV') parts.push('hybrid');

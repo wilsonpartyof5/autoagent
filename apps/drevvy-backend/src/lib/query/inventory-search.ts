@@ -15,6 +15,7 @@ import {
 } from '@/lib/marketcheck/mcp-adapter';
 import { redactSecrets } from '@/lib/marketcheck/secrets';
 
+import { askMessageAddsVehicle } from './deterministic-parse';
 import {
   geocodeLocation,
   validateAndNormalize,
@@ -22,6 +23,7 @@ import {
   type LocationData,
   type ParseOpenAIResult,
 } from './parse-inventory-query';
+import { joinSearchValues, splitSearchValues } from './vehicle-lexicon';
 import {
   resolveCanonicalFilters,
   upstreamErrorLog,
@@ -29,6 +31,25 @@ import {
 } from './resolve-canonical-filters';
 
 export const DEFAULT_SEARCH_RADIUS_MILES = 25;
+
+/**
+ * A follow-up that adds one make or model keeps the names already searched.
+ * Any other new name replaces the previous one.
+ */
+function addedSearchName(
+  query: string,
+  prior: string | undefined,
+  next: string,
+): { value: string; grew: boolean } {
+  if (!prior || !askMessageAddsVehicle(query)) return { value: next, grew: false };
+  const nextParts = splitSearchValues(next);
+  if (nextParts.length !== 1) return { value: next, grew: false };
+  const priorParts = splitSearchValues(prior);
+  if (priorParts.some((part) => part.toLowerCase() === nextParts[0].toLowerCase())) {
+    return { value: prior, grew: false };
+  }
+  return { value: joinSearchValues([...priorParts, ...nextParts]), grew: true };
+}
 
 export type InventorySearchSuccess = {
   ok: true;
@@ -128,10 +149,16 @@ export async function searchResolvedInventory(input: {
   }
 
   const explicitSet = new Set(input.parseResult.explicitFields);
+  const makeMerge = explicitSet.has('make') && apiCompatibleFilters.make !== undefined
+    ? addedSearchName(input.query, prev.make, apiCompatibleFilters.make)
+    : undefined;
+  const modelMerge = explicitSet.has('model') && apiCompatibleFilters.model !== undefined
+    ? addedSearchName(input.query, prev.model, apiCompatibleFilters.model)
+    : undefined;
   const mergedFilters: ApiCompatibleFilters = {
     ...prev,
-    ...(explicitSet.has('make') && apiCompatibleFilters.make !== undefined ? { make: apiCompatibleFilters.make } : {}),
-    ...(explicitSet.has('model') && apiCompatibleFilters.model !== undefined ? { model: apiCompatibleFilters.model } : {}),
+    ...(makeMerge ? { make: makeMerge.value } : {}),
+    ...(modelMerge ? { model: modelMerge.value } : {}),
     ...(explicitSet.has('bodyType') && apiCompatibleFilters.bodyType !== undefined ? { bodyType: apiCompatibleFilters.bodyType } : {}),
     ...(explicitSet.has('condition') && apiCompatibleFilters.condition !== undefined ? { condition: apiCompatibleFilters.condition } : {}),
     ...(explicitSet.has('minPrice') && apiCompatibleFilters.minPrice !== undefined ? { minPrice: apiCompatibleFilters.minPrice } : {}),
@@ -146,6 +173,10 @@ export async function searchResolvedInventory(input: {
     ...(explicitSet.has('trim') && apiCompatibleFilters.trim !== undefined ? { trim: apiCompatibleFilters.trim } : {}),
     ...(explicitSet.has('fuelType') && apiCompatibleFilters.fuelType !== undefined ? { fuelType: apiCompatibleFilters.fuelType } : {}),
   };
+  if (makeMerge?.grew && !modelMerge) {
+    delete mergedFilters.model;
+    if (!explicitSet.has('trim')) delete mergedFilters.trim;
+  }
 
   if (!input.quiet) {
     console.log(JSON.stringify({

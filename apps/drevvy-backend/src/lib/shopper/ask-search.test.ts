@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url';
 import type { LiveSearchFilters, LiveVehicle } from '@/lib/marketcheck/mcp-adapter';
 import { MemoryRateLimitStore } from '@/lib/public-discover/rate-limit';
 import { deterministicParse, mergeAskParses, parseAskQuery } from '@/lib/query/deterministic-parse';
-import { parseQueryWithOpenAI } from '@/lib/query/parse-inventory-query';
-import type { CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
+import { parseQueryWithOpenAI, VEHICLE_FILTER_SCHEMA } from '@/lib/query/parse-inventory-query';
+import { resolveCanonicalFilters, type CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
 
 import { handleConsumerAsk, type AskHandlerDeps } from './ask';
 
@@ -34,7 +34,7 @@ function vehicle(): LiveVehicle {
   };
 }
 
-function request(message: string): Request {
+function request(message: string, previousFilters?: Record<string, string | number>): Request {
   return new Request('https://api.drevvy.com/api/consumer/ask', {
     method: 'POST',
     headers: {
@@ -43,7 +43,12 @@ function request(message: string): Request {
       'x-vercel-forwarded-for': '203.0.113.10',
       'x-forwarded-for': '203.0.113.10',
     },
-    body: JSON.stringify({ message, lat: 35.0075, lng: -80.9453 }),
+    body: JSON.stringify({
+      message,
+      lat: 35.0075,
+      lng: -80.9453,
+      ...(previousFilters ? { previousFilters } : {}),
+    }),
   });
 }
 
@@ -51,7 +56,8 @@ async function searchPhrase(
   message: string,
   mode: 'unavailable' | 'partial',
   numFound = 3,
-): Promise<{ filters: LiveSearchFilters; location?: string; reply: string; total: number }> {
+  previousFilters?: Record<string, string | number>,
+): Promise<{ filters: LiveSearchFilters; location?: string; reply: string; total: number; searches: number }> {
   const calls: LiveSearchFilters[] = [];
   const deps: AskHandlerDeps = {
     requireAuth: async () => ({ userId: USER }),
@@ -81,7 +87,7 @@ async function searchPhrase(
       }
       : {}),
   };
-  const response = await handleConsumerAsk(request(message), deps);
+  const response = await handleConsumerAsk(request(message, previousFilters), deps);
   assert.equal(response.status, 200, message);
   const body = await response.json() as {
     filters: { location?: string };
@@ -93,6 +99,7 @@ async function searchPhrase(
     location: body.filters.location,
     reply: body.reply,
     total: body.total,
+    searches: calls.length,
   };
 }
 
@@ -145,6 +152,165 @@ for (const mode of ['unavailable', 'partial'] as const) {
     }
   });
 }
+
+test('several makes and models are one MarketCheck search', async () => {
+  const cases: Array<{ phrase: string; filters: LiveSearchFilters; previousFilters?: Record<string, string | number> }> = [
+    { phrase: 'Honda and Toyota SUVs', filters: { make: 'Honda,Toyota', bodyType: 'SUV' } },
+    { phrase: 'Honda or Toyota', filters: { make: 'Honda,Toyota' } },
+    { phrase: 'CR-V or RAV4', filters: { make: 'Honda,Toyota', model: 'CR-V,RAV4' } },
+    { phrase: 'Hondas, Toyotas', filters: { make: 'Honda,Toyota' } },
+    {
+      phrase: 'Honda and Toyota SUVs',
+      filters: { make: 'Honda,Toyota', bodyType: 'SUV' },
+      previousFilters: { make: 'Ford', bodyType: 'Sedan' },
+    },
+    {
+      phrase: 'and Toyota',
+      filters: { make: 'Honda,Toyota', bodyType: 'SUV' },
+      previousFilters: { make: 'Honda', bodyType: 'SUV' },
+    },
+    {
+      phrase: 'Toyotas too',
+      filters: { make: 'Honda,Toyota', bodyType: 'SUV' },
+      previousFilters: { make: 'Honda', model: 'CR-V', bodyType: 'SUV' },
+    },
+    {
+      phrase: 'or RAV4',
+      filters: { make: 'Honda,Toyota', model: 'CR-V,RAV4' },
+      previousFilters: { make: 'Honda', model: 'CR-V' },
+    },
+  ];
+  for (const mode of ['unavailable', 'partial'] as const) {
+    for (const item of cases) {
+      const result = await searchPhrase(item.phrase, mode, 1683, item.previousFilters);
+      assert.deepEqual(result.filters, item.filters, `${mode}: ${item.phrase}`);
+      assert.equal(result.searches, 1, `${mode}: ${item.phrase}`);
+      assert.equal(result.total, 1683, `${mode}: ${item.phrase}`);
+      assert.match(result.reply, /Honda/i, `${mode}: ${item.phrase}`);
+      assert.match(result.reply, /Toyota/i, `${mode}: ${item.phrase}`);
+      assert.match(result.reply, /1,683|1683/, `${mode}: ${item.phrase}`);
+    }
+  }
+});
+
+test('the model schema returns every named make and the text still wins', async () => {
+  const schema = JSON.stringify(VEHICLE_FILTER_SCHEMA);
+  assert.match(schema, /Every vehicle make the shopper named/);
+  assert.match(schema, /"type":\["array","null"\]/);
+  const parsed = await parseQueryWithOpenAI('Honda and Toyota SUVs', {
+    client: {
+      responses: {
+        create: async () => ({
+          output_text: JSON.stringify({
+            filters: {
+              make: ['Honda'],
+              model: null,
+              minPrice: null,
+              maxPrice: null,
+              year: null,
+              minYear: null,
+              maxYear: null,
+              condition: null,
+              maxMiles: null,
+              bodyType: 'SUV',
+              exteriorColor: null,
+              interiorColor: null,
+              trim: null,
+              drivetrain: null,
+              fuelType: null,
+              seatingCapacity: null,
+              powertrainType: null,
+              locationText: null,
+            },
+            explicitFields: ['make', 'bodyType'],
+          }),
+        }),
+      },
+    } as never,
+    model: 'gpt-6-astra',
+  });
+  assert.equal(parsed.filters.make, 'Honda');
+  const merged = mergeAskParses(deterministicParse('Honda and Toyota SUVs'), parsed);
+  assert.equal(merged?.filters.make, 'Honda,Toyota');
+  assert.equal(merged?.filters.bodyType, 'SUV');
+  assert.equal(merged?.filters.model, undefined);
+
+  const listed = await parseQueryWithOpenAI('CR-V or RAV4', {
+    client: {
+      responses: {
+        create: async () => ({
+          output_text: JSON.stringify({
+            filters: {
+              make: ['Honda', 'Toyota'],
+              model: ['CR-V', 'RAV4'],
+              minPrice: null,
+              maxPrice: null,
+              year: null,
+              minYear: null,
+              maxYear: null,
+              condition: null,
+              maxMiles: null,
+              bodyType: null,
+              exteriorColor: null,
+              interiorColor: null,
+              trim: null,
+              drivetrain: null,
+              fuelType: null,
+              seatingCapacity: null,
+              powertrainType: null,
+              locationText: null,
+            },
+            explicitFields: ['make', 'model'],
+          }),
+        }),
+      },
+    } as never,
+    model: 'gpt-6-astra',
+  });
+  assert.equal(listed.filters.make, 'Honda,Toyota');
+  assert.equal(listed.filters.model, 'CR-V,RAV4');
+});
+
+test('a multi-make filter is not split into extra MarketCheck facet calls', async () => {
+  const original = globalThis.fetch;
+  const calls: Array<Record<string, unknown>> = [];
+  process.env.MARKETCHECK_API_KEY = 'test-marketcheck-key';
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { params?: { arguments?: Record<string, unknown> } };
+    calls.push(body.params?.arguments ?? {});
+    return new Response(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({ data: { facets: { body_type: [{ item: 'SUV', count: 10 }] } } }),
+        }],
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+  try {
+    const both = await resolveCanonicalFilters(
+      { make: 'Honda,Toyota', model: 'CR-V,RAV4' },
+      { latitude: 35.01, longitude: -80.95, radiusMiles: 25, quiet: true },
+    );
+    assert.equal(calls.length, 0);
+    assert.equal(both.canonicalFilters.make, 'Honda,Toyota');
+    assert.equal(both.canonicalFilters.model, 'CR-V,RAV4');
+
+    const withBody = await resolveCanonicalFilters(
+      { make: 'Honda,Toyota', bodyType: 'SUV' },
+      { latitude: 35.01, longitude: -80.95, radiusMiles: 25, quiet: true },
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.make, undefined);
+    assert.equal(withBody.canonicalFilters.make, 'Honda,Toyota');
+    assert.equal(withBody.canonicalFilters.bodyType, 'SUV');
+  } finally {
+    globalThis.fetch = original;
+    delete process.env.MARKETCHECK_API_KEY;
+  }
+});
 
 test('a location-only ask does not quote the unfiltered total', async () => {
   for (const mode of ['unavailable', 'partial'] as const) {
@@ -257,6 +423,33 @@ test('a mocked OpenAI responses body parses to Ford Explorer', async () => {
   assert.equal(seen.current?.text?.format?.strict, true);
   assert.equal(JSON.stringify(seen.current?.text?.format?.schema).includes('nullable'), false);
   assert.equal(signalAborted, false);
+});
+
+test('a make conflict keeps every make both parsers named', () => {
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+  try {
+    const text = deterministicParse('Honda and Toyota SUVs');
+    assert.equal(text.filters.make, 'Honda,Toyota');
+    assert.equal(text.filters.bodyType, 'SUV');
+
+    const dropped = mergeAskParses(
+      { filters: { make: 'Honda', bodyType: 'SUV' }, explicitFields: ['make', 'bodyType'], confidence: 0.8 },
+      { filters: { make: 'Honda,Toyota', bodyType: 'SUV' }, explicitFields: ['make', 'bodyType'], confidence: 0.9 },
+    );
+    assert.equal(dropped?.filters.make, 'Honda,Toyota');
+    assert.equal(dropped?.filters.bodyType, 'SUV');
+
+    const spoken = mergeAskParses(
+      { filters: { make: 'Honda', bodyType: 'SUV' }, explicitFields: ['make', 'bodyType'], confidence: 0.8 },
+      { filters: { make: 'Honda and Toyota', bodyType: 'SUV' }, explicitFields: ['make', 'bodyType'], confidence: 0.9 },
+    );
+    assert.equal(spoken?.filters.make, 'Honda,Toyota');
+    assert.equal(warnings.some((line) => line.includes('ask_parse_conflict')), false);
+  } finally {
+    console.warn = original;
+  }
 });
 
 test('OpenAI keeps its price and only loses a contradicted make or model', async () => {

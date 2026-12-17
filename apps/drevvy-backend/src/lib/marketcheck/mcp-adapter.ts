@@ -570,6 +570,7 @@ function buildSearchArgs(params: LiveSearchParams, rows: number, start: number):
   if (f.condition === 'new') args.car_type = 'new';
   else if (f.condition === 'used') args.car_type = 'used';
   else if (f.condition === 'certified') args.car_type = 'cpo';
+  // MarketCheck ORs comma-separated makes and models in one search.
   if (f.make) args.make = f.make;
   if (f.model) args.model = f.model;
   if (f.trim) args.trim = f.trim;

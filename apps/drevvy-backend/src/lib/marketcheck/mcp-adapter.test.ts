@@ -139,6 +139,30 @@ test('search results do not cache and never return the API key', async () => {
   });
 });
 
+test('a multi-make search is one comma-separated MarketCheck call', async () => {
+  process.env.MARKETCHECK_API_KEY = SECRET;
+  resetMarketCheckCacheForTests();
+  await withFetch((call) => {
+    const body = JSON.parse(call.body) as { params: { name: string; arguments: Record<string, unknown> } };
+    assert.equal(body.params.name, 'search_active_cars');
+    assert.equal(body.params.arguments.make, 'Honda,Toyota');
+    assert.equal(body.params.arguments.model, 'CR-V,RAV4');
+    assert.equal(body.params.arguments.body_type, 'SUV');
+    return jsonRpc(listingPayload('https://images.marketcheck.com/crv.jpg'));
+  }, async (calls) => {
+    const found = await searchActiveCarsMcp({
+      latitude: 35.01,
+      longitude: -80.95,
+      radiusMiles: 25,
+      rows: 20,
+      start: 0,
+      filters: { make: 'Honda,Toyota', model: 'CR-V,RAV4', bodyType: 'SUV' },
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(found.numFound, 1);
+  });
+});
+
 test('simultaneous identical searches share one upstream call', async () => {
   process.env.MARKETCHECK_API_KEY = SECRET;
   resetMarketCheckCacheForTests();

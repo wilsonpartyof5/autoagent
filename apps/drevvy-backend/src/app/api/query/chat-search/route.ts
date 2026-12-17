@@ -16,6 +16,7 @@ import {
 } from '@/lib/query/shopper-openai';
 
 import { type CanonicalFilters } from '@/lib/query/resolve-canonical-filters';
+import { spokenSearchList } from '@/lib/query/vehicle-lexicon';
 
 import { type LiveVehicle } from '@/lib/marketcheck/mcp-adapter';
 import { payloadContainsSecret } from '@/lib/marketcheck/secrets';
@@ -150,8 +151,8 @@ function buildGroundingContext(
   const filterSummary: string[] = [];
   if (canonicalFilters.exteriorColor) filterSummary.push(canonicalFilters.exteriorColor);
   if (canonicalFilters.bodyType) filterSummary.push(canonicalFilters.bodyType);
-  if (canonicalFilters.make) filterSummary.push(canonicalFilters.make);
-  if (canonicalFilters.model) filterSummary.push(canonicalFilters.model);
+  if (canonicalFilters.make) filterSummary.push(spokenSearchList(canonicalFilters.make));
+  if (canonicalFilters.model) filterSummary.push(spokenSearchList(canonicalFilters.model));
   if (canonicalFilters.maxPrice) filterSummary.push(`under $${canonicalFilters.maxPrice.toLocaleString()}`);
   if (canonicalFilters.minPrice) filterSummary.push(`over $${canonicalFilters.minPrice.toLocaleString()}`);
   if (canonicalFilters.condition) filterSummary.push(canonicalFilters.condition);
@@ -224,15 +225,25 @@ Rules:
   }
 }
 
-function buildFallbackMessage(total: number, locationRaw: string | undefined): string {
+function buildFallbackMessage(
+  total: number,
+  locationRaw: string | undefined,
+  filters?: CanonicalFilters,
+): string {
   // Strip leading "near " so we don't say "near near Charlotte"
   const cleanLocation = locationRaw?.toLowerCase().startsWith('near ')
     ? locationRaw.substring(5)
     : locationRaw;
   const locStr = cleanLocation ? ` near ${cleanLocation}` : '';
+  const named = [filters?.make, filters?.model]
+    .filter((value): value is string => Boolean(value && value.includes(',')))
+    .map((value) => spokenSearchList(value))
+    .join(' ');
   if (total === 0) {
+    if (named) return `No ${named} matched your search${locStr}. Try broadening your budget, body type, or search area.`;
     return `No vehicles matched your search${locStr}. Try broadening your budget, body type, or search area.`;
   }
+  if (named) return `Found ${total} ${named}${locStr}. Tap any card to see details and photos.`;
   return `Found ${total} vehicle${total === 1 ? '' : 's'}${locStr}. Tap any card to see details and photos.`;
 }
 
@@ -325,7 +336,7 @@ export async function POST(request: NextRequest) {
   }
   // Fall back to a template if AI generation failed or returned nothing
   if (!assistantMessage) {
-    assistantMessage = buildFallbackMessage(total, location?.raw);
+    assistantMessage = buildFallbackMessage(total, location?.raw, canonicalFilters);
   }
 
   // ---------------------------------------------------------------------------

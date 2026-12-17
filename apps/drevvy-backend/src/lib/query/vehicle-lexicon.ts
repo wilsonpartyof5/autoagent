@@ -286,6 +286,49 @@ function makePresent(source: string[], make: string): boolean {
   return MAKE_PHRASES.some((phrase) => phrase.make === make && source.some((_, index) => matchAt(source, index, phrase.tokens)));
 }
 
+/** MarketCheck make and model take a comma-separated list, with no spaces. */
+export function splitSearchValues(value: string): string[] {
+  return value.split(',').map((part) => part.trim()).filter(Boolean);
+}
+
+export function joinSearchValues(values: Array<string | undefined>): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const value of values) {
+    if (!value) continue;
+    for (const part of splitSearchValues(value)) {
+      const key = part.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(part);
+    }
+  }
+  return out.join(',');
+}
+
+/** "Honda,Toyota" reads as "Honda and Toyota". Plural applies to each name. */
+export function spokenSearchList(value: string, plural = false): string {
+  const words = splitSearchValues(value).map((part) => {
+    if (!plural || /s$/i.test(part)) return part;
+    return `${part}s`;
+  });
+  if (words.length <= 1) return words[0] ?? value;
+  if (words.length === 2) return `${words[0]} and ${words[1]}`;
+  return `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}`;
+}
+
+export function catalogMakeName(value: string): string | undefined {
+  const key = tokensOf(value).join(' ');
+  if (!key) return undefined;
+  return MAKE_BY_KEY.get(key);
+}
+
+export function isCatalogModelName(value: string): boolean {
+  const key = tokensOf(value).join(' ');
+  if (!key) return false;
+  return (MODEL_BY_KEY.get(key)?.length ?? 0) > 0;
+}
+
 function findTrim(source: string[], start: number): string | undefined {
   const window = source.slice(start, start + 3).join(' ');
   for (const trim of TRIMS) {
@@ -294,7 +337,11 @@ function findTrim(source: string[], start: number): string | undefined {
   return undefined;
 }
 
-export function matchVehicle(text: string): VehicleMatch | null {
+/**
+ * One vehicle in a clause. Ambiguous models use `makeSource`, which is the
+ * whole shopper message when a make was named in another clause.
+ */
+function matchOneVehicle(text: string, makeSource = tokensOf(text)): VehicleMatch | null {
   const source = tokensOf(text);
   if (source.length === 0) return null;
   let best: { start: number; phrase: Phrase } | null = null;
@@ -302,7 +349,7 @@ export function matchVehicle(text: string): VehicleMatch | null {
     for (const phrase of MODEL_PHRASES) {
       if (best && phrase.tokens.length < best.phrase.tokens.length) break;
       if (!matchAt(source, index, phrase.tokens)) continue;
-      if (phrase.ambiguous && !makePresent(source, phrase.make)) continue;
+      if (phrase.ambiguous && !makePresent(makeSource, phrase.make)) continue;
       const longer = !best || phrase.tokens.length > best.phrase.tokens.length;
       const earlier = best && phrase.tokens.length === best.phrase.tokens.length && index < best.start;
       if (longer || earlier || !best) best = { start: index, phrase };
@@ -316,13 +363,61 @@ export function matchVehicle(text: string): VehicleMatch | null {
       trim: findTrim(source, best.start + best.phrase.tokens.length),
     };
   }
-  for (let index = 0; index < source.length; index += 1) {
+  const makes: string[] = [];
+  let index = 0;
+  while (index < source.length) {
+    let found: Phrase | null = null;
     for (const phrase of MAKE_PHRASES) {
       if (!matchAt(source, index, phrase.tokens)) continue;
-      return { make: phrase.make };
+      found = phrase;
+      break;
     }
+    if (found) {
+      if (!makes.includes(found.make)) makes.push(found.make);
+      index += found.tokens.length;
+      continue;
+    }
+    index += 1;
   }
-  return null;
+  if (makes.length === 0) return null;
+  return { make: joinSearchValues(makes) };
+}
+
+/**
+ * Split "Honda and Toyota" without cutting "2020 or newer" or "45,000".
+ * A single clause stays intact so one make or model parses as before.
+ */
+function vehicleClauses(text: string): string[] {
+  const masked = text
+    .replace(/\b((?:19|20)\d{2})\s+or\s+(newer|later|older|earlier)\b/gi, '$1 $2')
+    .replace(/(\d),(\d{3})(?!\d)/g, '$1$2');
+  return masked.split(/\s*(?:,|&|\band\b|\bor\b)\s*/i).map((part) => part.trim()).filter(Boolean);
+}
+
+function combineMatches(matches: VehicleMatch[]): VehicleMatch | null {
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0];
+  const make = joinSearchValues(matches.map((match) => match.make));
+  const model = joinSearchValues(matches.map((match) => match.model));
+  const bodies = [...new Set(matches.map((match) => match.bodyType).filter((body): body is string => Boolean(body)))];
+  const trims = [...new Set(matches.map((match) => match.trim).filter((trim): trim is string => Boolean(trim)))];
+  const modelCount = model ? splitSearchValues(model).length : 0;
+  return {
+    make,
+    ...(model ? { model } : {}),
+    ...(trims.length === 1 && modelCount === 1 ? { trim: trims[0] } : {}),
+    ...(bodies.length === 1 ? { bodyType: bodies[0] } : {}),
+  };
+}
+
+export function matchVehicle(text: string): VehicleMatch | null {
+  const clauses = vehicleClauses(text);
+  if (clauses.length <= 1) return matchOneVehicle(text);
+  const makeSource = tokensOf(text);
+  const matches = clauses
+    .map((clause) => matchOneVehicle(clause, makeSource))
+    .filter((match): match is VehicleMatch => match != null);
+  return combineMatches(matches);
 }
 
 export function canonicalMakeName(make: string): string {
