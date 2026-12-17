@@ -65,6 +65,12 @@ export type InventorySearchSuccess = {
   radiusMiles: number;
   /** Filters sent to MarketCheck that the returned rows could not confirm. */
   unverifiedFilters: string[];
+  /**
+   * True when no row was dropped and every sent filter was visible, so
+   * MarketCheck numFound is a real match count. Otherwise the reply may
+   * only count the listings it returns.
+   */
+  numFoundQuotable: boolean;
   /** True when MarketCheck returned no search envelope. Chat-search ignores this. */
   upstreamFailed: boolean;
 };
@@ -314,6 +320,7 @@ export async function searchResolvedInventory(input: {
     total,
     radiusMiles,
     unverifiedFilters: checked.unverified,
+    numFoundQuotable: trustUpstreamTotal && searchResult.numFound > 0,
     upstreamFailed: searchResult.upstreamFailed === true,
   };
 }
